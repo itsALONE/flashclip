@@ -45,7 +45,8 @@ use crate::config::{AudioMode, FlashClipConfig, MonitorMode};
 use crate::control_window::UiWakeHandle;
 use crate::display::{
     ActiveGameTracker, DisplayCandidate, DisplayResolution, EligibleGameWindow, GameIdentity,
-    MonitorSpec, enumerate_displays, resolve_display_from_candidates,
+    MonitorSpec, display_topology_matches, enumerate_displays, is_exe_eligible_for_policy,
+    resolve_display_from_candidates,
 };
 use crate::encoder::HardwareH264Encoder;
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
@@ -462,6 +463,105 @@ pub struct ResolvedEpochAudioTarget {
     pub pinned_exe_stem: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayRefreshOutcome {
+    pub topology_changed: bool,
+    pub force_rebuild: bool,
+}
+
+/// Evaluates a debounced display refresh (`manual == false` for automatic `WM_DISPLAYCHANGE` / WGC events;
+/// `manual == true` for explicit user `RefreshDisplays`):
+/// - Automatic + identical topology fingerprint: complete no-op (`force_rebuild = false`, `recovery_attempt` & `Faulted` untouched).
+/// - Automatic + changed topology: updates `prev_displays` and rebuilds for the new layout when not `Faulted`,
+///   WITHOUT resetting `recovery_attempt` and WITHOUT clearing `RuntimePhase::Faulted`.
+/// - Manual (`RefreshDisplays`): updates `prev_displays`, calls `reset_phase_for_retry` (resetting `recovery_attempt = 0`
+///   and exiting `Faulted`), and forces a clean rebuild (`force_rebuild = true`).
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_display_refresh(
+    manual: bool,
+    prev_displays: &mut Vec<DisplayCandidate>,
+    fresh_displays: Vec<DisplayCandidate>,
+    active_pipeline_display: Option<&DisplayCandidate>,
+    current_phase: &mut RuntimePhase,
+    recovery_attempt: &mut u32,
+    retry_after: &mut Option<Instant>,
+    last_error: &mut Option<String>,
+) -> DisplayRefreshOutcome {
+    let active_changed = active_pipeline_display.is_some_and(|active| {
+        !fresh_displays
+            .iter()
+            .any(|d| d.same_topology_fingerprint(active))
+    });
+    let topology_changed = active_changed || !display_topology_matches(prev_displays, &fresh_displays);
+    *prev_displays = fresh_displays;
+
+    if manual {
+        reset_phase_for_retry(current_phase, recovery_attempt, retry_after, last_error);
+        return DisplayRefreshOutcome {
+            topology_changed,
+            force_rebuild: true,
+        };
+    }
+
+    if !topology_changed {
+        return DisplayRefreshOutcome {
+            topology_changed: false,
+            force_rebuild: false,
+        };
+    }
+
+    // Automatic topology change: rebuild cleanly for the new display layout ONLY if not `Faulted`,
+    // preserving `recovery_attempt`, `retry_after`, and `RuntimePhase::Faulted` untouched!
+    let is_faulted = matches!(*current_phase, RuntimePhase::Faulted(_));
+    DisplayRefreshOutcome {
+        topology_changed: true,
+        force_rebuild: !is_faulted,
+    }
+}
+
+/// Clears the active game pin (`ClearPinnedGame`) along with `accepted_game`, `active_game_identity`,
+/// and any stale pin-derived freeze or game attribution state so subsequent polls re-evaluate strictly against `game_exes`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_clear_pinned_game(
+    monitor_mode: MonitorMode,
+    audio_mode: AudioMode,
+    game_tracker: &mut ActiveGameTracker,
+    active_game_identity: &mut Option<GameIdentity>,
+    frozen_unfocused_game: &mut Option<String>,
+    current_phase: &mut RuntimePhase,
+    recovery_attempt: &mut u32,
+    retry_after: &mut Option<Instant>,
+    last_error: &mut Option<String>,
+    ring_buffer: &Mutex<ReplayRingBuffer>,
+) -> bool {
+    let was_faulted = matches!(
+        *current_phase,
+        RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
+    );
+    if !game_tracker.clear_pin() {
+        return false;
+    }
+
+    *active_game_identity = None;
+    let had_frozen_flag = frozen_unfocused_game.take().is_some();
+    {
+        let mut rb = ring_buffer.lock();
+        if had_frozen_flag || rb.is_frozen() {
+            rb.unfreeze_requiring_idr();
+        }
+        rb.set_current_game_name("Desktop");
+    }
+    if matches!(
+        *current_phase,
+        RuntimePhase::Paused(PauseReason::GameUnfocusedLastAvailable { .. })
+    ) {
+        *current_phase = RuntimePhase::Starting;
+    }
+
+    reset_phase_for_retry(current_phase, recovery_attempt, retry_after, last_error);
+    monitor_mode == MonitorMode::ActiveGame || audio_mode == AudioMode::GameOnly || was_faulted
+}
+
 /// Fail-closed `AudioMode::GameOnly` target resolver for epoch start/rebuild:
 /// - Rejects any unverified candidate (`pid == 0` or `create_time_100ns == 0`) or exited process (`!is_alive`).
 /// - When `pinned_exe_stem` is `Some(pin)`, strictly restricts audio targeting to a live verified process
@@ -470,6 +570,28 @@ pub struct ResolvedEpochAudioTarget {
 ///   so `GameOnly` stays muted until the user unpins, pins a new game, relaunches the pinned game, or switches audio mode.
 pub fn resolve_epoch_game_audio_target<F>(
     pinned_exe_stem: Option<&str>,
+    active_game_identity: &mut Option<GameIdentity>,
+    bound_identity: Option<&GameIdentity>,
+    last_seen_eligible: Option<&EligibleGameWindow>,
+    is_alive: F,
+) -> ResolvedEpochAudioTarget
+where
+    F: FnMut(u32, u64) -> bool,
+{
+    resolve_epoch_game_audio_target_for_policy(
+        pinned_exe_stem,
+        &[],
+        active_game_identity,
+        bound_identity,
+        last_seen_eligible,
+        is_alive,
+    )
+}
+
+/// Policy-aware `AudioMode::GameOnly` target resolver enforcing both `pinned_exe_stem` AND `configured_game_exes`.
+pub fn resolve_epoch_game_audio_target_for_policy<F>(
+    pinned_exe_stem: Option<&str>,
+    configured_game_exes: &[String],
     active_game_identity: &mut Option<GameIdentity>,
     bound_identity: Option<&GameIdentity>,
     last_seen_eligible: Option<&EligibleGameWindow>,
@@ -483,13 +605,15 @@ where
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    let mut verify_alive_and_pin = |cand: &GameIdentity| -> bool {
+    let mut verify_alive_and_policy = |cand: &GameIdentity| -> bool {
         if !cand.is_verified() {
             return false;
         }
-        if let Some(ref pin) = pin_opt
-            && !cand.exe_stem.eq_ignore_ascii_case(pin)
-        {
+        if !is_exe_eligible_for_policy(
+            &cand.exe_stem,
+            pin_opt.as_deref(),
+            configured_game_exes,
+        ) {
             return false;
         }
         is_alive(cand.pid, cand.create_time_100ns)
@@ -497,13 +621,13 @@ where
 
     if active_game_identity
         .as_ref()
-        .is_some_and(|id| !verify_alive_and_pin(id))
+        .is_some_and(|id| !verify_alive_and_policy(id))
     {
         *active_game_identity = None;
     }
 
     if let Some(bid) = bound_identity
-        && verify_alive_and_pin(bid)
+        && verify_alive_and_policy(bid)
     {
         *active_game_identity = Some(bid.clone());
     }
@@ -512,7 +636,7 @@ where
         aid.try_to_audio_target()
     } else if let Some(last_win) = last_seen_eligible {
         let lid = last_win.identity();
-        if verify_alive_and_pin(&lid) {
+        if verify_alive_and_policy(&lid) {
             let t = lid.try_to_audio_target();
             *active_game_identity = Some(lid);
             t
@@ -629,10 +753,12 @@ pub fn reconcile_foreground_game_poll(
             game_tracker.record_eligible_foreground(fg_win.clone());
             let new_id = fg_win.identity();
 
-            let blocked_by_pin = game_tracker
-                .pinned_exe_stem()
-                .is_some_and(|pin| !pin.eq_ignore_ascii_case(&new_id.exe_stem));
-            if !blocked_by_pin {
+            let eligible_for_policy = is_exe_eligible_for_policy(
+                &new_id.exe_stem,
+                game_tracker.pinned_exe_stem(),
+                configured_game_exes,
+            );
+            if eligible_for_policy {
                 {
                     let mut rb = ring_buffer.lock();
                     if rb.current_game_name() != new_id.game_name {
@@ -649,14 +775,35 @@ pub fn reconcile_foreground_game_poll(
                         decision.rebuild_epoch = true;
                     }
                 }
-            } else if let Some(pin) = game_tracker.pinned_exe_stem()
-                && active_game_identity
-                    .as_ref()
-                    .is_some_and(|cur| !cur.exe_stem.eq_ignore_ascii_case(pin))
-            {
-                *active_game_identity = None;
-                if audio_mode == AudioMode::GameOnly && !is_hard_paused {
-                    decision.rebuild_epoch = true;
+            } else if game_tracker.pinned_exe_stem().is_some() {
+                // Active pin is in effect and foreground app is a different game:
+                // keep pipeline & attribution completely stable without thrashing; only purge if `active_game_identity` violated the pin.
+                if let Some(pin) = game_tracker.pinned_exe_stem()
+                    && active_game_identity
+                        .as_ref()
+                        .is_some_and(|cur| !cur.exe_stem.eq_ignore_ascii_case(pin))
+                {
+                    *active_game_identity = None;
+                    if audio_mode == AudioMode::GameOnly && !is_hard_paused {
+                        decision.rebuild_epoch = true;
+                    }
+                }
+            } else {
+                // Unpinned, and foreground app is excluded by non-empty `configured_game_exes`:
+                if active_pipeline_monitor.is_some() {
+                    let mut rb = ring_buffer.lock();
+                    if !rb.current_game_name().eq_ignore_ascii_case("Desktop") {
+                        rb.set_current_game_name("Desktop");
+                        decision.request_keyframe = true;
+                    }
+                }
+                if active_game_identity.as_ref().is_some_and(|cur| {
+                    !is_exe_eligible_for_policy(&cur.exe_stem, None, configured_game_exes)
+                }) {
+                    *active_game_identity = None;
+                    if audio_mode == AudioMode::GameOnly && !is_hard_paused {
+                        decision.rebuild_epoch = true;
+                    }
                 }
             }
         }
@@ -770,6 +917,15 @@ fn run_supervisor_loop(
                         &mut game_tracker,
                         &ring_buffer,
                     );
+                    if game_tracker.accepted_game().is_some_and(|g| {
+                        !is_exe_eligible_for_policy(
+                            &g.exe_stem,
+                            game_tracker.pinned_exe_stem(),
+                            &cfg.game_exes,
+                        )
+                    }) {
+                        game_tracker.clear_accepted();
+                    }
 
                     // Replan RAM budget adding already-charged replay bytes back so in-place replan never self-shrinks!
                     if let Ok(sys_mem) = probe_system_memory() {
@@ -836,6 +992,11 @@ fn run_supervisor_loop(
                     {
                         pipe.request_immediate_idr();
                     }
+                }
+                SupervisorCmd::DisplayTopologyChanged => {
+                    // Automatic OS `WM_DISPLAYCHANGE`: debounce topology check WITHOUT resetting `recovery_attempt`
+                    // or clearing `RuntimePhase::Faulted`!
+                    topology_debounce_until = Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
                 }
                 SupervisorCmd::RefreshDisplays => {
                     reset_phase_for_retry(
@@ -935,24 +1096,19 @@ fn run_supervisor_loop(
                     }
                 }
                 SupervisorCmd::ClearPinnedGame => {
-                    let was_faulted = matches!(
-                        current_phase,
-                        RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
-                    );
-                    if game_tracker.clear_pin() {
-                        active_game_identity = None;
-                        reset_phase_for_retry(
-                            &mut current_phase,
-                            &mut recovery_attempt,
-                            &mut retry_after,
-                            &mut last_error,
-                        );
-                        if cfg.monitor_mode == MonitorMode::ActiveGame
-                            || cfg.audio_mode == AudioMode::GameOnly
-                            || was_faulted
-                        {
-                            force_rebuild = true;
-                        }
+                    if apply_clear_pinned_game(
+                        cfg.monitor_mode,
+                        cfg.audio_mode,
+                        &mut game_tracker,
+                        &mut active_game_identity,
+                        &mut frozen_unfocused_game,
+                        &mut current_phase,
+                        &mut recovery_attempt,
+                        &mut retry_after,
+                        &mut last_error,
+                        &ring_buffer,
+                    ) {
+                        force_rebuild = true;
                     }
                 }
                 SupervisorCmd::CancelActiveSave => {
@@ -1043,42 +1199,31 @@ fn run_supervisor_loop(
             break;
         }
 
-        // 2. Debounced display topology refresh (`WM_DISPLAYCHANGE`):
+        // 2. Debounced display topology refresh (`WM_DISPLAYCHANGE` vs manual `RefreshDisplays`):
         if topology_debounce_until.is_some_and(|t| Instant::now() >= t) {
             topology_debounce_until = None;
             let user_refresh = std::mem::replace(&mut user_requested_display_refresh, false);
             let fresh_displays = enumerate_displays();
-            let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(fresh_displays.clone()));
-            if let Some(ref w) = wake {
-                w.wake();
-            }
+            let active_disp_ref = pipeline_opt.as_ref().map(|p| &p.display);
 
-            // Re-verify active pipeline's monitor identity & geometry; rebuild only if changed!
-            let active_changed = pipeline_opt.as_ref().is_some_and(|pipe| {
-                !fresh_displays.iter().any(|d| {
-                    d.hmonitor_raw == pipe.display.hmonitor_raw
-                        && d.width == pipe.display.width
-                        && d.height == pipe.display.height
-                        && d.is_primary == pipe.display.is_primary
-                        && d.device_path == pipe.display.device_path
-                })
-            });
-            let topology_differs = displays.len() != fresh_displays.len()
-                || displays.iter().zip(fresh_displays.iter()).any(|(a, b)| {
-                    a.hmonitor_raw != b.hmonitor_raw
-                        || a.width != b.width
-                        || a.height != b.height
-                        || a.is_primary != b.is_primary
-                        || a.device_path != b.device_path
-                });
-            displays = fresh_displays;
-            if user_refresh || active_changed || topology_differs {
-                reset_phase_for_retry(
-                    &mut current_phase,
-                    &mut recovery_attempt,
-                    &mut retry_after,
-                    &mut last_error,
-                );
+            let outcome = reconcile_display_refresh(
+                user_refresh,
+                &mut displays,
+                fresh_displays,
+                active_disp_ref,
+                &mut current_phase,
+                &mut recovery_attempt,
+                &mut retry_after,
+                &mut last_error,
+            );
+
+            if user_refresh || outcome.topology_changed {
+                let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(displays.clone()));
+                if let Some(ref w) = wake {
+                    w.wake();
+                }
+            }
+            if outcome.force_rebuild {
                 force_rebuild = true;
             }
         }
@@ -1251,7 +1396,14 @@ fn run_supervisor_loop(
             && !matches!(current_phase, RuntimePhase::Faulted(_))
         {
             retry_after = None;
-            displays = enumerate_displays();
+            let fresh_enum = enumerate_displays();
+            if !display_topology_matches(&displays, &fresh_enum) {
+                displays = fresh_enum;
+                let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(displays.clone()));
+                if let Some(ref w) = wake {
+                    w.wake();
+                }
+            }
 
             let resolution = match cfg.monitor_mode {
                 MonitorMode::Primary | MonitorMode::Specific => {
@@ -1260,7 +1412,7 @@ fn run_supervisor_loop(
                 }
                 MonitorMode::ActiveGame => {
                     if let Some(accepted) = game_tracker.accepted_game()
-                        && game_tracker.is_accepted_game_still_foreground()
+                        && game_tracker.is_accepted_game_still_foreground_for_policy(&cfg.game_exes)
                         && let Some(disp) = displays
                             .iter()
                             .find(|d| d.hmonitor_raw == accepted.hmonitor_raw)
@@ -1288,7 +1440,14 @@ fn run_supervisor_loop(
                         if cfg.monitor_mode == MonitorMode::ActiveGame {
                             let id = game_tracker
                                 .accepted_game()
-                                .filter(|g| g.is_verified())
+                                .filter(|g| {
+                                    g.is_verified()
+                                        && is_exe_eligible_for_policy(
+                                            &g.exe_stem,
+                                            game_tracker.pinned_exe_stem(),
+                                            &cfg.game_exes,
+                                        )
+                                })
                                 .map(|g| g.identity());
                             let label = id
                                 .as_ref()
@@ -1296,17 +1455,27 @@ fn run_supervisor_loop(
                                 .unwrap_or_else(|| "Desktop".to_string());
                             (label, id)
                         } else if let Some(fg) = game_tracker.refresh_last_seen_foreground() {
-                            let id = fg.identity();
-                            (id.game_name.clone(), Some(id))
+                            if is_exe_eligible_for_policy(
+                                &fg.exe_stem,
+                                game_tracker.pinned_exe_stem(),
+                                &cfg.game_exes,
+                            ) {
+                                let id = fg.identity();
+                                (id.game_name.clone(), Some(id))
+                            } else {
+                                ("Desktop".to_string(), None)
+                            }
                         } else if crate::config::is_transient_shell_or_self_foreground() {
                             let fallback_id = active_game_identity
                                 .clone()
                                 .or_else(|| game_tracker.last_seen_eligible().map(|g| g.identity()))
                                 .filter(|id| {
                                     id.is_verified()
-                                        && game_tracker
-                                            .pinned_exe_stem()
-                                            .is_none_or(|pin| id.exe_stem.eq_ignore_ascii_case(pin))
+                                        && is_exe_eligible_for_policy(
+                                            &id.exe_stem,
+                                            game_tracker.pinned_exe_stem(),
+                                            &cfg.game_exes,
+                                        )
                                         && is_process_still_alive_with_creation_time(
                                             id.pid,
                                             id.create_time_100ns,
@@ -1327,11 +1496,10 @@ fn run_supervisor_loop(
                             ("Desktop".to_string(), None)
                         };
 
-                    // Fail-closed GameOnly audio target resolution:
-                    // When a game is pinned and exits, `resolved_audio.game_target` is strictly `None`
-                    // (NEVER falling back to another foreground app while the pin is active!).
-                    let resolved_audio = resolve_epoch_game_audio_target(
+                    // Fail-closed GameOnly audio target resolution enforcing both `pinned_exe_stem` and `cfg.game_exes`:
+                    let resolved_audio = resolve_epoch_game_audio_target_for_policy(
                         game_tracker.pinned_exe_stem(),
+                        &cfg.game_exes,
                         &mut active_game_identity,
                         bound_identity_opt.as_ref(),
                         game_tracker.last_seen_eligible(),
@@ -1709,7 +1877,7 @@ fn run_supervisor_loop(
         {
             // While frozen after Active Game grace closed resources, check at 4 Hz if a new/returning game stabilized:
             if game_tracker.accepted_game().is_some()
-                && game_tracker.is_accepted_game_still_foreground()
+                && game_tracker.is_accepted_game_still_foreground_for_policy(&cfg.game_exes)
             {
                 frozen_unfocused_game = None;
                 next_wait_ms = 5;

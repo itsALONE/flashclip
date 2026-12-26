@@ -78,6 +78,31 @@ impl DisplayCandidate {
         }
     }
 
+    /// Compares all capture-relevant topology attributes (device path, GDI/HMONITOR identity, physical bounds/size,
+    /// primary flag, exact rational refresh rate, adapter LUID, target ID, and HDR state).
+    pub fn same_topology_fingerprint(&self, other: &Self) -> bool {
+        self.hmonitor_raw == other.hmonitor_raw
+            && self.gdi_name.trim().eq_ignore_ascii_case(other.gdi_name.trim())
+            && self
+                .device_path
+                .trim()
+                .eq_ignore_ascii_case(other.device_path.trim())
+            && self.rect.left == other.rect.left
+            && self.rect.top == other.rect.top
+            && self.rect.right == other.rect.right
+            && self.rect.bottom == other.rect.bottom
+            && self.width == other.width
+            && self.height == other.height
+            && self.is_primary == other.is_primary
+            && normalized_rational(self.refresh_num, self.refresh_den)
+                == normalized_rational(other.refresh_num, other.refresh_den)
+            && self.adapter_luid.LowPart == other.adapter_luid.LowPart
+            && self.adapter_luid.HighPart == other.adapter_luid.HighPart
+            && self.target_id == other.target_id
+            && self.hdr_capable == other.hdr_capable
+            && self.hdr_active == other.hdr_active
+    }
+
     pub fn display_label(&self) -> String {
         let model = if self.friendly_name.trim().is_empty() {
             self.gdi_name
@@ -105,6 +130,71 @@ impl DisplayCandidate {
         let tag = if self.is_primary { "Primary " } else { "" };
         format!("{tag}{model} ({}×{})", self.width, self.height)
     }
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
+}
+
+fn normalized_rational(num: u32, den: u32) -> (u32, u32) {
+    if num == 0 || den == 0 {
+        (0, 0)
+    } else {
+        let g = gcd_u32(num, den);
+        (num / g, den / g)
+    }
+}
+
+/// Order-independent topology fingerprint comparison between two enumerated display snapshots.
+pub fn display_topology_matches(a: &[DisplayCandidate], b: &[DisplayCandidate]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut used = vec![false; b.len()];
+    for item_a in a {
+        let Some(pos) = b
+            .iter()
+            .enumerate()
+            .position(|(idx, item_b)| !used[idx] && item_a.same_topology_fingerprint(item_b))
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+/// Canonical game-eligibility predicate shared across `ActiveGame` monitor selection,
+/// foreground attribution, and `AudioMode::GameOnly` process targeting:
+/// - When `pinned_exe_stem` is `Some(pin)`: ONLY `exe_stem == pin` (case-insensitive) is eligible.
+/// - When `pinned_exe_stem` is `None` and `configured_game_exes` is non-empty: ONLY stems in `configured_game_exes` are eligible.
+/// - When both are unset/empty: any verified non-shell/non-chat/non-launcher top-level window is eligible.
+pub fn is_exe_eligible_for_policy(
+    exe_stem: &str,
+    pinned_exe_stem: Option<&str>,
+    configured_game_exes: &[String],
+) -> bool {
+    let clean_stem = strip_exe_suffix(exe_stem.trim()).trim();
+    if clean_stem.is_empty() {
+        return false;
+    }
+    if let Some(pin) = pinned_exe_stem
+        .map(|p| strip_exe_suffix(p.trim()).trim())
+        .filter(|p| !p.is_empty())
+    {
+        return clean_stem.eq_ignore_ascii_case(pin);
+    }
+    if !configured_game_exes.is_empty() {
+        return configured_game_exes
+            .iter()
+            .any(|g| strip_exe_suffix(g.trim()).trim().eq_ignore_ascii_case(clean_stem));
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,23 +666,33 @@ impl ActiveGameTracker {
     }
 
     pub fn set_pinned_exe_stem(&mut self, stem: Option<String>) {
-        self.pinned_exe_stem = stem
+        let normalized = stem
             .map(|s| strip_exe_suffix(s.trim()).trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        if let Some(ref pin) = self.pinned_exe_stem {
-            if self
-                .accepted_game
-                .as_ref()
-                .is_some_and(|g| !g.exe_stem.eq_ignore_ascii_case(pin))
-            {
+        self.pinned_exe_stem = normalized;
+
+        match &self.pinned_exe_stem {
+            None => {
+                // Unpinning (`None`): unconditionally clear `accepted_game` and `pending_candidate`
+                // so a previously pinned app outside `game_exes` can never stay accepted or resume after unpinning!
                 self.accepted_game = None;
-            }
-            if self
-                .pending_candidate
-                .as_ref()
-                .is_some_and(|(g, _)| !g.exe_stem.eq_ignore_ascii_case(pin))
-            {
                 self.pending_candidate = None;
+            }
+            Some(pin) => {
+                if self
+                    .accepted_game
+                    .as_ref()
+                    .is_some_and(|g| !g.exe_stem.eq_ignore_ascii_case(pin))
+                {
+                    self.accepted_game = None;
+                }
+                if self
+                    .pending_candidate
+                    .as_ref()
+                    .is_some_and(|(g, _)| !g.exe_stem.eq_ignore_ascii_case(pin))
+                {
+                    self.pending_candidate = None;
+                }
             }
         }
     }
@@ -602,7 +702,9 @@ impl ActiveGameTracker {
     }
 
     pub fn clear_pin(&mut self) -> bool {
-        self.pinned_exe_stem.take().is_some()
+        let was_pinned = self.pinned_exe_stem.is_some();
+        self.set_pinned_exe_stem(None);
+        was_pinned
     }
 
     pub fn last_seen_eligible(&self) -> Option<&EligibleGameWindow> {
@@ -630,12 +732,22 @@ impl ActiveGameTracker {
 
     /// Cheap per-frame foreground check against the currently accepted game window (`true` if still focused).
     pub fn is_accepted_game_still_foreground(&self) -> bool {
+        self.is_accepted_game_still_foreground_for_policy(&[])
+    }
+
+    /// Policy-checked foreground verification ensuring `accepted_game` ALSO still satisfies `pinned_exe_stem` / `configured_game_exes`.
+    pub fn is_accepted_game_still_foreground_for_policy(
+        &self,
+        configured_game_exes: &[String],
+    ) -> bool {
         let Some(ref accepted) = self.accepted_game else {
             return false;
         };
-        if let Some(ref pin) = self.pinned_exe_stem
-            && !accepted.exe_stem.eq_ignore_ascii_case(pin)
-        {
+        if !is_exe_eligible_for_policy(
+            &accepted.exe_stem,
+            self.pinned_exe_stem(),
+            configured_game_exes,
+        ) {
             return false;
         }
         self.is_identity_and_hwnd_still_foreground(&accepted.identity(), Some(accepted.hwnd_raw))
@@ -752,20 +864,14 @@ impl ActiveGameTracker {
         }
         self.last_seen_eligible = Some(candidate.clone());
 
-        let stem_lower = candidate.exe_stem.to_ascii_lowercase();
-
-        // Single consistent pinning invariant:
-        // When `pinned_exe_stem` is active, ONLY that pinned executable is eligible in `ActiveGame`
-        // (another game present in `configured_game_exes` MUST NOT override the pin or trigger rebuild thrashing!).
-        let eligible = if let Some(ref pin) = self.pinned_exe_stem {
-            pin.eq_ignore_ascii_case(&stem_lower)
-        } else if !configured_game_exes.is_empty() {
-            configured_game_exes
-                .iter()
-                .any(|g| strip_exe_suffix(g).eq_ignore_ascii_case(&stem_lower))
-        } else {
-            true
-        };
+        // Single consistent pinning & game-list invariant:
+        // When `pinned_exe_stem` is active, ONLY that pinned executable is eligible;
+        // when unpinned (`None`), `configured_game_exes` (if non-empty) is strictly enforced.
+        let eligible = is_exe_eligible_for_policy(
+            &candidate.exe_stem,
+            self.pinned_exe_stem(),
+            configured_game_exes,
+        );
 
         if !eligible {
             self.pending_candidate = None;

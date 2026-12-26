@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
 use parking_lot::Mutex;
-use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Foundation::{LUID, RECT, WAIT_OBJECT_0};
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -27,7 +27,10 @@ use flashclip::config::{AudioMode, FlashClipConfig, MonitorMode, parse_hotkey};
 use flashclip::control_window::{
     ControlWindow, ControlWindowEvent, HotkeyBindings, attach_userdata_on_nccreate,
 };
-use flashclip::display::{ActiveGameTracker, EligibleGameWindow, GameIdentity};
+use flashclip::display::{
+    ActiveGameTracker, DisplayCandidate, EligibleGameWindow, GameIdentity,
+    display_topology_matches,
+};
 use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder};
 use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
@@ -42,9 +45,10 @@ use flashclip::timeline::{
     EpochTimeline, VIDEO_DISCONTINUITY_HNS, VideoTickDecision, qpc_now_hns, slot_to_pts_hns,
 };
 use flashclip::{
-    ForegroundFocusSample, idle_audio_route_for_mode, reconcile_foreground_game_poll,
-    reconcile_monitor_mode_transition, reset_phase_for_retry, resolve_epoch_game_audio_target,
-    schedule_pipeline_recovery,
+    ForegroundFocusSample, apply_clear_pinned_game, idle_audio_route_for_mode,
+    reconcile_display_refresh, reconcile_foreground_game_poll, reconcile_monitor_mode_transition,
+    reset_phase_for_retry, resolve_epoch_game_audio_target,
+    resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
 };
 
 static MF_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -1866,4 +1870,387 @@ fn regression_r4_2_persistent_encoder_failed_escalates_to_faulted_and_healthy_or
     assert!(gate_excl_muted.check_ready_to_reset_recovery(
         t_disc_muted + Duration::from_millis(30) + EPOCH_HEALTH_STABILITY_WINDOW
     ));
+}
+
+// ============================================================================
+// Review-5 Fix #1 (P1): Unpinning clears accepted_game & blocks non-game_exes apps
+// ============================================================================
+#[test]
+fn regression_r5_1_unpinning_clears_accepted_game_and_blocks_non_game_exes_while_allowing_listed_game() {
+    let configured_game_exes = vec!["eldenring".to_string()];
+    let unlisted_pinned = EligibleGameWindow {
+        hwnd_raw: 0x6100,
+        pid: 9100,
+        create_time_100ns: 133_610_000_111,
+        exe_stem: "indiegame".to_string(), // NOT in `configured_game_exes`!
+        game_name: "indiegame".to_string(),
+        hmonitor_raw: 201,
+    };
+    let listed_game = EligibleGameWindow {
+        hwnd_raw: 0x6200,
+        pid: 9200,
+        create_time_100ns: 133_620_000_222,
+        exe_stem: "eldenring".to_string(), // Listed in `configured_game_exes`!
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 201,
+    };
+
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "Desktop");
+
+    let mut tracker = ActiveGameTracker::new();
+    let mut active_id: Option<GameIdentity> = None;
+    let mut frozen_unfocused: Option<String> = None;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut last_error = None;
+    let t0 = Instant::now();
+
+    // 1. User pins `unlisted_pinned` ("indiegame", outside `game_exes`):
+    tracker.set_pinned_exe_stem(Some("indiegame".to_string()));
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0,
+        ForegroundFocusSample::EligibleGame(unlisted_pinned.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let d_pinned = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(800),
+        ForegroundFocusSample::EligibleGame(unlisted_pinned.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_pinned.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&unlisted_pinned));
+    assert_eq!(active_id, Some(unlisted_pinned.identity()));
+    rb.lock().set_current_game_name("indiegame");
+    frozen_unfocused = Some("indiegame".to_string());
+    let mut current_phase = RuntimePhase::Paused(PauseReason::GameUnfocusedLastAvailable {
+        game_name: "indiegame".to_string(),
+    });
+
+    // 2. Unpin via `apply_clear_pinned_game` (`ClearPinnedGame` / `set_pinned_exe_stem(None)`):
+    let should_rebuild = apply_clear_pinned_game(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut tracker,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut current_phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+        &rb,
+    );
+    assert!(should_rebuild);
+    assert!(tracker.pinned_exe_stem().is_none());
+    assert!(
+        tracker.accepted_game().is_none(),
+        "accepted_game MUST be cleared when unpinning!"
+    );
+    assert!(active_id.is_none());
+    assert!(frozen_unfocused.is_none());
+    assert_eq!(rb.lock().current_game_name(), "Desktop");
+    assert_eq!(current_phase, RuntimePhase::Starting);
+
+    // 3. Keep `unlisted_pinned` ("indiegame", NOT in `game_exes`) in foreground across 10 consecutive 250ms polls:
+    //    Must NOT be resumed or captured under either `ActiveGame` OR `Primary` + `GameOnly`!
+    for step in 0..10u64 {
+        let now = t0 + Duration::from_millis(2_000 + step * 250);
+        let dec_ag = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(unlisted_pinned.clone()),
+            None,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec_ag.rebuild_epoch,
+            "Unpinned game outside game_exes must NEVER be accepted in ActiveGame"
+        );
+        assert!(tracker.accepted_game().is_none());
+        assert!(active_id.is_none());
+
+        let dec_pri = reconcile_foreground_game_poll(
+            MonitorMode::Primary,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(unlisted_pinned.clone()),
+            Some(201),
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(!dec_pri.rebuild_epoch);
+        assert!(active_id.is_none());
+        assert_eq!(rb.lock().current_game_name(), "Desktop");
+
+        let resolved_audio = resolve_epoch_game_audio_target_for_policy(
+            tracker.pinned_exe_stem(),
+            &configured_game_exes,
+            &mut active_id,
+            Some(&unlisted_pinned.identity()),
+            tracker.last_seen_eligible(),
+            |_pid, _ct| true, // `indiegame` is alive, yet excluded by `configured_game_exes`!
+        );
+        assert!(
+            resolved_audio.game_target.is_none(),
+            "GameOnly audio must NOT target unpinned app outside game_exes!"
+        );
+    }
+
+    // 4. Focus `listed_game` ("eldenring", present in `game_exes`): cleanly accepted after 750ms stability!
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_secs(10),
+        ForegroundFocusSample::EligibleGame(listed_game.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let d_listed = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(10_800),
+        ForegroundFocusSample::EligibleGame(listed_game.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_listed.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&listed_game));
+    let resolved_listed = resolve_epoch_game_audio_target_for_policy(
+        tracker.pinned_exe_stem(),
+        &configured_game_exes,
+        &mut active_id,
+        tracker.accepted_game().map(|g| g.identity()).as_ref(),
+        tracker.last_seen_eligible(),
+        |pid, ct| (pid, ct) == (listed_game.pid, listed_game.create_time_100ns),
+    );
+    assert_eq!(
+        resolved_listed
+            .game_target
+            .as_ref()
+            .map(|t| (t.pid, t.exe_stem.as_str())),
+        Some((listed_game.pid, "eldenring"))
+    );
+
+    // Direct `set_pinned_exe_stem(None)` also clears `accepted_game` immediately:
+    tracker.set_pinned_exe_stem(None);
+    assert!(tracker.accepted_game().is_none());
+}
+
+fn make_test_display(
+    hmon: isize,
+    gdi: &str,
+    path: &str,
+    rect: (i32, i32, i32, i32),
+    hz_num: u32,
+    primary: bool,
+    hdr_active: bool,
+) -> DisplayCandidate {
+    DisplayCandidate {
+        hmonitor_raw: hmon,
+        gdi_name: gdi.to_string(),
+        friendly_name: "TestPanel".to_string(),
+        device_path: path.to_string(),
+        rect: RECT {
+            left: rect.0,
+            top: rect.1,
+            right: rect.2,
+            bottom: rect.3,
+        },
+        width: (rect.2 - rect.0) as u32,
+        height: (rect.3 - rect.1) as u32,
+        refresh_num: hz_num,
+        refresh_den: 1,
+        is_primary: primary,
+        adapter_luid: LUID {
+            LowPart: 81714,
+            HighPart: 0,
+        },
+        target_id: hmon as u32,
+        hdr_capable: true,
+        hdr_active,
+    }
+}
+
+// ============================================================================
+// Review-5 Fix #2 (P1): Separate automatic WM_DISPLAYCHANGE from manual RefreshDisplays
+// ============================================================================
+#[test]
+fn regression_r5_2_automatic_wm_displaychange_vs_manual_refresh_displays() {
+    let mon_primary = make_test_display(
+        1,
+        r"\\.\DISPLAY1",
+        r"\\?\DISPLAY#MSI6CD7#UID4355",
+        (0, 0, 2560, 1440),
+        500,
+        true,
+        false,
+    );
+    let mon_secondary = make_test_display(
+        2,
+        r"\\.\DISPLAY2",
+        r"\\?\DISPLAY#SAM71DA#UID4357",
+        (-1920, 113, 0, 1193),
+        165,
+        false,
+        false,
+    );
+
+    let mut displays = vec![mon_primary.clone(), mon_secondary.clone()];
+    let swapped_identical = vec![mon_secondary.clone(), mon_primary.clone()];
+    assert!(display_topology_matches(&displays, &swapped_identical));
+
+    // Seed buffered GOPs in ring buffer so we verify zero wipe when `force_rebuild == false`:
+    let mut rb = ReplayRingBuffer::new(60, 32 * MIB);
+    rb.start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+    assert!(rb.push_video_packet_epoch(1, pkt(30_000, 0.0, 0.5, true)));
+    assert!(rb.push_video_packet_epoch(1, pkt(15_000, 0.5, 0.5, false)));
+    assert_eq!(rb.gop_count(), 1);
+
+    // 1. Automatic `WM_DISPLAYCHANGE` (`manual = false`) with IDENTICAL topology:
+    //    Complete no-op (zero rebuild, zero ring wipe, `recovery_attempt` & `Faulted` untouched)!
+    let mut phase = RuntimePhase::Ready;
+    let mut recovery_attempt = 5u32;
+    let mut retry_after = Some(Instant::now() + Duration::from_secs(4));
+    let mut last_error = Some("prior transient warning".to_string());
+
+    let out_noop = reconcile_display_refresh(
+        false,
+        &mut displays,
+        swapped_identical.clone(),
+        Some(&mon_primary),
+        &mut phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert!(!out_noop.topology_changed);
+    assert!(!out_noop.force_rebuild);
+    assert_eq!(recovery_attempt, 5);
+    assert!(retry_after.is_some());
+    assert!(last_error.is_some());
+    assert_eq!(phase, RuntimePhase::Ready);
+    assert_eq!(rb.gop_count(), 1);
+
+    // Automatic `WM_DISPLAYCHANGE` with identical topology while `Faulted`: keeps `Faulted` untouched!
+    let mut faulted_phase = RuntimePhase::Faulted("Audio encoder failure: AAC".to_string());
+    let mut faulted_attempts = 8u32;
+    let out_faulted_noop = reconcile_display_refresh(
+        false,
+        &mut displays,
+        swapped_identical,
+        None,
+        &mut faulted_phase,
+        &mut faulted_attempts,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert!(!out_faulted_noop.topology_changed);
+    assert!(!out_faulted_noop.force_rebuild);
+    assert_eq!(faulted_attempts, 8);
+    assert!(matches!(faulted_phase, RuntimePhase::Faulted(_)));
+
+    // 2. Automatic `WM_DISPLAYCHANGE` (`manual = false`) with ACTUAL topology change (e.g. primary switched to 1920x1080 @ 240 Hz):
+    let mon_primary_resized = make_test_display(
+        1,
+        r"\\.\DISPLAY1",
+        r"\\?\DISPLAY#MSI6CD7#UID4355",
+        (0, 0, 1920, 1080),
+        240,
+        true,
+        true,
+    );
+    let changed_topology = vec![mon_primary_resized.clone(), mon_secondary.clone()];
+
+    // 2a. When healthy (`Ready`), automatic topology change rebuilds for new geometry WITHOUT resetting `recovery_attempt`:
+    let out_auto_changed = reconcile_display_refresh(
+        false,
+        &mut displays,
+        changed_topology.clone(),
+        Some(&mon_primary),
+        &mut phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert!(out_auto_changed.topology_changed);
+    assert!(out_auto_changed.force_rebuild);
+    assert_eq!(
+        recovery_attempt, 5,
+        "Automatic WM_DISPLAYCHANGE must NOT reset recovery_attempt!"
+    );
+
+    // 2b. When `RuntimePhase::Faulted` (e.g. persistent AAC failure), even a real automatic `WM_DISPLAYCHANGE`
+    //     MUST NOT clear `Faulted` or reset `recovery_attempt`!
+    let mut displays_before_fault_change = vec![mon_primary.clone(), mon_secondary.clone()];
+    let out_faulted_changed = reconcile_display_refresh(
+        false,
+        &mut displays_before_fault_change,
+        changed_topology.clone(),
+        None,
+        &mut faulted_phase,
+        &mut faulted_attempts,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert!(out_faulted_changed.topology_changed);
+    assert!(
+        !out_faulted_changed.force_rebuild,
+        "Automatic WM_DISPLAYCHANGE must not bypass RuntimePhase::Faulted"
+    );
+    assert_eq!(faulted_attempts, 8);
+    assert!(matches!(faulted_phase, RuntimePhase::Faulted(_)));
+
+    // 3. Manual user `RefreshDisplays` (`manual = true`):
+    //    Rebuilds, resets `recovery_attempt = 0`, and cleanly exits `RuntimePhase::Faulted`!
+    let out_manual = reconcile_display_refresh(
+        true,
+        &mut displays_before_fault_change,
+        changed_topology,
+        None,
+        &mut faulted_phase,
+        &mut faulted_attempts,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert!(out_manual.force_rebuild);
+    assert_eq!(faulted_attempts, 0);
+    assert!(retry_after.is_none());
+    assert!(last_error.is_none());
+    assert_eq!(faulted_phase, RuntimePhase::Starting);
 }

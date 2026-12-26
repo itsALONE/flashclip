@@ -598,7 +598,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     }
                 }
                 ControlWindowEvent::DisplayChanged => {
-                    engine.send_cmd(SupervisorCmd::RefreshDisplays);
+                    engine.send_cmd(SupervisorCmd::DisplayTopologyChanged);
                 }
                 ControlWindowEvent::SessionLocked => {
                     privacy_gate.bump();

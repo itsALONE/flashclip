@@ -469,6 +469,11 @@ pub enum SupervisorCmd {
         revision: u64,
         config: Box<FlashClipConfig>,
     },
+    /// Automatic OS `WM_DISPLAYCHANGE` notification: re-enumerates displays, performs a strict no-op when
+    /// the topology fingerprint is unchanged, and never resets `recovery_attempt` or clears `RuntimePhase::Faulted`.
+    DisplayTopologyChanged,
+    /// Explicit user-triggered manual refresh from the tray/UI: re-enumerates displays, resets `recovery_attempt`,
+    /// exits `RuntimePhase::Faulted`, and forces a clean pipeline rebuild.
     RefreshDisplays,
     Pause(PauseReason),
     Resume(PauseReason),
