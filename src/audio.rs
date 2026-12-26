@@ -1,96 +1,221 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use crossbeam_channel::Sender;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use anyhow::{Context, Result, anyhow, bail};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use windows::Win32::Foundation::{FILETIME, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE, EDataFlow,
+    ERole, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc,
-    CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows_core::{GUID, HRESULT, Interface, Ref, implement};
+use windows_core::{GUID, HRESULT, Interface, PCWSTR, Ref, implement};
 
-const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
-const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
-const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+use crate::config::AudioMode;
+use crate::encoder::AudioAacEncoder;
+use crate::ring_buffer::{AudioCodecConfig, EncodedPacket};
+use crate::runtime::{ComThreadGuard, EffectiveAudioRoute, OwnedHandle};
+use crate::timeline::{AudioSampleGrid, FractionalStereoResampler, qpc_now_hns};
 
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_CHANNELS: u16 = 2;
 pub const TARGET_BITS_PER_SAMPLE: u16 = 16;
 
-/// Stereo 48 kHz 16-bit PCM chunk captured from WASAPI loopback.
-pub struct PcmAudioChunk {
-    pub samples_i16: Vec<i16>,
-    pub frames: usize,
+const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
+const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+const DISCORD_RESCAN_INTERVAL: Duration = Duration::from_secs(2);
+
+static ACTIVATION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessNode {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+    pub creation_time_100ns: Option<u64>,
 }
 
-#[implement(IActivateAudioInterfaceCompletionHandler)]
-struct AudioActivationHandler {
-    state: Arc<(Mutex<Option<HRESULT>>, Condvar)>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordRootResolution {
+    SingleRoot {
+        pid: u32,
+        creation_time_100ns: u64,
+    },
+    NotRunning,
+    MultipleRoots {
+        pids: Vec<u32>,
+    },
+    Unverifiable {
+        reason: String,
+    },
 }
 
-impl IActivateAudioInterfaceCompletionHandler_Impl for AudioActivationHandler_Impl {
-    fn ActivateCompleted(
-        &self,
-        activateoperation: Ref<IActivateAudioInterfaceAsyncOperation>,
-    ) -> windows_core::Result<()> {
-        let hr = unsafe {
-            if let Some(op) = activateoperation.as_ref() {
-                let mut activate_hr = HRESULT(0);
-                let mut unk = None;
-                let call_res = op.GetActivateResult(&mut activate_hr, &mut unk);
-                if let Err(e) = call_res {
-                    e.code()
-                } else {
-                    activate_hr
-                }
-            } else {
-                HRESULT(-1)
-            }
-        };
+fn is_discord_exe_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Discord.exe")
+        || name.eq_ignore_ascii_case("DiscordPTB.exe")
+        || name.eq_ignore_ascii_case("DiscordCanary.exe")
+}
 
-        let (lock, cvar) = &*self.state;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(hr);
-            cvar.notify_all();
+/// Pure, unit-testable Discord root resolver implementing strict privacy validation:
+/// - Accepts ONLY a single unambiguous root Discord tree with a verified process creation timestamp.
+/// - Returns `NotRunning`, `MultipleRoots`, or `Unverifiable` otherwise so `ExcludeDiscord` mutes safely rather than broadening capture.
+pub fn resolve_single_discord_root(processes: &[ProcessNode]) -> DiscordRootResolution {
+    let mut discord_map: HashMap<u32, &ProcessNode> = HashMap::new();
+    for p in processes {
+        if p.pid != 0 && is_discord_exe_name(p.exe_name.trim()) {
+            discord_map.insert(p.pid, p);
         }
-        Ok(())
+    }
+
+    if discord_map.is_empty() {
+        return DiscordRootResolution::NotRunning;
+    }
+
+    let mut roots: Vec<&ProcessNode> = discord_map
+        .values()
+        .copied()
+        .filter(|node| !discord_map.contains_key(&node.parent_pid))
+        .collect();
+    roots.sort_by_key(|n| n.pid);
+
+    match roots.as_slice() {
+        [] => DiscordRootResolution::Unverifiable {
+            reason: "Discord process tree cycle could not identify root".to_string(),
+        },
+        [root] => match root.creation_time_100ns {
+            Some(ct) if ct > 0 => DiscordRootResolution::SingleRoot {
+                pid: root.pid,
+                creation_time_100ns: ct,
+            },
+            _ => DiscordRootResolution::Unverifiable {
+                reason: format!("Cannot verify process creation time for Discord PID {}", root.pid),
+            },
+        },
+        many => DiscordRootResolution::MultipleRoots {
+            pids: many.iter().map(|n| n.pid).collect(),
+        },
     }
 }
 
-/// Finds the root `Discord.exe` process ID (whose parent process is not `Discord.exe`),
-/// allowing Windows 11 Process Loopback to exclude the entire Discord process tree cleanly.
-fn find_root_discord_pid() -> Option<u32> {
+pub fn query_process_creation_time_100ns(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let _guard = OwnedHandle::new(handle)?;
+        let mut create_ft = FILETIME::default();
+        let mut exit_ft = FILETIME::default();
+        let mut kernel_ft = FILETIME::default();
+        let mut user_ft = FILETIME::default();
+        GetProcessTimes(
+            handle,
+            &mut create_ft,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        )
+        .ok()?;
+        let ticks = ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64);
+        if ticks > 0 { Some(ticks) } else { None }
+    }
+}
+
+fn is_process_still_alive_with_creation_time(pid: u32, expected_creation_100ns: u64) -> bool {
+    unsafe {
+        let Ok(h_sync) = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        ) else {
+            // If SYNCHRONIZE isn't granted, fall back to creation time + exit_ft == 0 check.
+            return query_process_alive_via_times(pid, expected_creation_100ns);
+        };
+        let Some(guard) = OwnedHandle::new(h_sync) else {
+            return false;
+        };
+        if WaitForSingleObject(guard.raw(), 0) == WAIT_OBJECT_0 {
+            return false; // Process signaled exit!
+        }
+        query_process_alive_via_times(pid, expected_creation_100ns)
+    }
+}
+
+fn query_process_alive_via_times(pid: u32, expected_creation_100ns: u64) -> bool {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let Some(_guard) = OwnedHandle::new(handle) else {
+            return false;
+        };
+        let mut create_ft = FILETIME::default();
+        let mut exit_ft = FILETIME::default();
+        let mut kernel_ft = FILETIME::default();
+        let mut user_ft = FILETIME::default();
+        if GetProcessTimes(
+            handle,
+            &mut create_ft,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let ct = ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64);
+        let et = ((exit_ft.dwHighDateTime as u64) << 32) | (exit_ft.dwLowDateTime as u64);
+        ct == expected_creation_100ns && et == 0
+    }
+}
+
+pub fn scan_live_discord_root() -> DiscordRootResolution {
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return DiscordRootResolution::Unverifiable {
+                reason: "Toolhelp snapshot unavailable".to_string(),
+            };
+        };
+        let Some(_snap_guard) = OwnedHandle::new(snap) else {
+            return DiscordRootResolution::Unverifiable {
+                reason: "Invalid Toolhelp handle".to_string(),
+            };
+        };
+
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
 
-        let mut discord_procs: HashMap<u32, u32> = HashMap::new();
+        let mut nodes = Vec::new();
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let nul_pos = entry
@@ -98,27 +223,91 @@ fn find_root_discord_pid() -> Option<u32> {
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
-                if exe.eq_ignore_ascii_case("Discord.exe")
-                    || exe.eq_ignore_ascii_case("DiscordPTB.exe")
-                    || exe.eq_ignore_ascii_case("DiscordCanary.exe")
-                {
-                    discord_procs.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
+                if is_discord_exe_name(exe_name.trim()) {
+                    let ct = query_process_creation_time_100ns(entry.th32ProcessID);
+                    nodes.push(ProcessNode {
+                        pid: entry.th32ProcessID,
+                        parent_pid: entry.th32ParentProcessID,
+                        exe_name,
+                        creation_time_100ns: ct,
+                    });
                 }
                 if Process32NextW(snap, &mut entry).is_err() {
                     break;
                 }
             }
         }
-        let _ = CloseHandle(snap);
 
-        // Pick a Discord PID whose parent is NOT also in discord_procs (root process of the tree).
-        for (&pid, &ppid) in &discord_procs {
-            if pid != 0 && !discord_procs.contains_key(&ppid) {
-                return Some(pid);
-            }
+        resolve_single_discord_root(&nodes)
+    }
+}
+
+/// Generation-tagged completion handler that ONLY signals readiness; `GetActivateResult` is retrieved
+/// strictly ONCE on the owning audio worker thread (ignoring late completions after timeout).
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct GenerationActivationHandler {
+    generation: u64,
+    shared: Arc<(Mutex<Option<u64>>, Condvar)>,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for GenerationActivationHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _activateoperation: Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows_core::Result<()> {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(self.generation);
+            cvar.notify_all();
         }
-        discord_procs.keys().copied().next()
+        Ok(())
+    }
+}
+
+/// Notification client detecting default render audio endpoint switches so fallback loopback reopens cleanly.
+#[implement(IMMNotificationClient)]
+struct EndpointChangeMonitor {
+    changed_flag: Arc<AtomicBool>,
+}
+
+impl IMMNotificationClient_Impl for EndpointChangeMonitor_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        self.changed_flag.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        self.changed_flag.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.changed_flag.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
     }
 }
 
@@ -135,27 +324,27 @@ fn target_pcm_waveformat() -> WAVEFORMATEX {
     }
 }
 
-/// Attempts Windows 11 Process Loopback excluding `target_exclude_pid` (e.g., Discord voice chat).
-fn try_activate_win11_process_loopback(exclude_pid: u32) -> Result<IAudioClient> {
+fn activate_process_loopback_client(
+    target_pid: u32,
+    mode: PROCESS_LOOPBACK_MODE,
+) -> Result<IAudioClient> {
     unsafe {
         let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             ..Default::default()
         };
         params.Anonymous.ProcessLoopbackParams = AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-            TargetProcessId: exclude_pid,
-            ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            TargetProcessId: target_pid,
+            ProcessLoopbackMode: mode,
         };
 
         let blob_size = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
         let blob_ptr = CoTaskMemAlloc(blob_size);
         if blob_ptr.is_null() {
-            return Err(anyhow!("CoTaskMemAlloc failed for AUDIOCLIENT_ACTIVATION_PARAMS"));
+            bail!("CoTaskMemAlloc failed for AUDIOCLIENT_ACTIVATION_PARAMS");
         }
         ptr::write_unaligned(blob_ptr as *mut AUDIOCLIENT_ACTIVATION_PARAMS, params);
 
-        // Note: `windows` PROPVARIANT implements Drop via PropVariantClear, which automatically
-        // calls CoTaskMemFree(pBlobData) when `propvar` goes out of scope.
         let mut propvar = PROPVARIANT::default();
         {
             let inner = &mut *propvar.Anonymous.Anonymous;
@@ -164,9 +353,11 @@ fn try_activate_win11_process_loopback(exclude_pid: u32) -> Result<IAudioClient>
             inner.Anonymous.blob.pBlobData = blob_ptr.cast();
         }
 
-        let state = Arc::new((Mutex::new(None), Condvar::new()));
-        let handler: IActivateAudioInterfaceCompletionHandler = AudioActivationHandler {
-            state: Arc::clone(&state),
+        let generation = ACTIVATION_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new((Mutex::new(None), Condvar::new()));
+        let handler: IActivateAudioInterfaceCompletionHandler = GenerationActivationHandler {
+            generation,
+            shared: Arc::clone(&shared),
         }
         .into();
 
@@ -176,25 +367,31 @@ fn try_activate_win11_process_loopback(exclude_pid: u32) -> Result<IAudioClient>
             Some(&propvar),
             &handler,
         )
-        .context("ActivateAudioInterfaceAsync call failed")?;
+        .context("ActivateAudioInterfaceAsync failed")?;
 
-        let (lock, cvar) = &*state;
-        let mut guard = lock.lock().map_err(|_| anyhow!("Mutex poisoned"))?;
-        let wait_res = cvar
-            .wait_timeout_while(guard, Duration::from_secs(2), |res| res.is_none())
-            .map_err(|_| anyhow!("Condvar poisoned"))?;
-        guard = wait_res.0;
+        let (lock, cvar) = &*shared;
+        let guard = lock.lock().map_err(|_| anyhow!("Activation mutex poisoned"))?;
+        let (guard, timeout) = cvar
+            .wait_timeout_while(guard, Duration::from_millis(1500), |done_gen| {
+                *done_gen != Some(generation)
+            })
+            .map_err(|_| anyhow!("Activation condvar poisoned"))?;
 
-        let hr = guard.ok_or_else(|| anyhow!("Process Loopback activation timed out"))?;
-        hr.ok().context("Process Loopback ActivateCompleted returned failure HRESULT")?;
+        if timeout.timed_out() || *guard != Some(generation) {
+            bail!("Process loopback activation timed out");
+        }
+        drop(guard);
 
+        // Retrieve GetActivateResult strictly ONCE on this owning audio worker thread:
         let mut activate_hr = HRESULT(0);
         let mut activated_unk = None;
         op.GetActivateResult(&mut activate_hr, &mut activated_unk)
-            .context("GetActivateResult failed")?;
-        activate_hr.ok().context("GetActivateResult inner HRESULT failed")?;
+            .context("IActivateAudioInterfaceAsyncOperation::GetActivateResult failed")?;
+        activate_hr
+            .ok()
+            .context("Process loopback activation returned inner failure HRESULT")?;
 
-        let unk = activated_unk.context("GetActivateResult returned null IUnknown")?;
+        let unk = activated_unk.context("GetActivateResult returned null interface")?;
         unk.cast::<IAudioClient>()
             .context("Failed casting activated interface to IAudioClient")
     }
@@ -224,10 +421,9 @@ fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<SourceAudioFormat> {
         let bytes_per_frame = base.nBlockAlign as usize;
 
         if channels == 0 || sample_rate == 0 || bytes_per_frame == 0 {
-            return Err(anyhow!("Invalid WAVEFORMATEX dimensions"));
+            bail!("Invalid WAVEFORMATEX dimensions");
         }
 
-        // WAVE_FORMAT_IEEE_FLOAT == 3
         let kind = if tag == WAVE_FORMAT_PCM && bits == 16 {
             SourceSampleKind::I16
         } else if tag == 3 && bits == 32 {
@@ -240,10 +436,10 @@ fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<SourceAudioFormat> {
             } else if sub == SUBTYPE_PCM && bits == 16 {
                 SourceSampleKind::I16
             } else {
-                return Err(anyhow!("Unsupported WAVEFORMATEXTENSIBLE subtype/bits ({bits})"));
+                bail!("Unsupported WAVEFORMATEXTENSIBLE subtype/bits ({bits})");
             }
         } else {
-            return Err(anyhow!("Unsupported WAVEFORMATEX tag={tag} bits={bits}"));
+            bail!("Unsupported WAVEFORMATEX tag={tag} bits={bits}");
         };
 
         Ok(SourceAudioFormat {
@@ -255,10 +451,8 @@ fn parse_waveformat(wf: *const WAVEFORMATEX) -> Result<SourceAudioFormat> {
     }
 }
 
-/// Converts arbitrary shared-mode WASAPI loopback PCM/Float frames into 48 kHz Stereo i16.
-fn convert_to_target_i16(raw: &[u8], frames: usize, fmt: SourceAudioFormat) -> Vec<i16> {
-    let mut stereo_in = Vec::with_capacity(frames * 2);
-
+fn decode_raw_to_stereo_i16(raw: &[u8], frames: usize, fmt: SourceAudioFormat) -> Vec<i16> {
+    let mut stereo = Vec::with_capacity(frames * 2);
     for f in 0..frames {
         let frame_slice = &raw[f * fmt.bytes_per_frame..(f + 1) * fmt.bytes_per_frame];
         let (l, r) = match fmt.kind {
@@ -288,98 +482,110 @@ fn convert_to_target_i16(raw: &[u8], frames: usize, fmt: SourceAudioFormat) -> V
                 } else {
                     f0
                 };
-                let s0 = (f0.clamp(-1.0, 1.0) * 32767.0) as i16;
-                let s1 = (f1.clamp(-1.0, 1.0) * 32767.0) as i16;
-                (s0, s1)
+                (
+                    (f0.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                    (f1.clamp(-1.0, 1.0) * 32767.0).round() as i16,
+                )
             }
         };
-        stereo_in.push(l);
-        stereo_in.push(r);
+        stereo.push(l);
+        stereo.push(r);
     }
-
-    if fmt.sample_rate == TARGET_SAMPLE_RATE {
-        return stereo_in;
-    }
-
-    // Linear stereo resampler to 48 kHz when driver fallback runs at 44.1 kHz / 96 kHz.
-    let out_frames =
-        ((frames as u64 * TARGET_SAMPLE_RATE as u64) / fmt.sample_rate as u64).max(1) as usize;
-    let mut out = Vec::with_capacity(out_frames * 2);
-    let ratio = (fmt.sample_rate as f64) / (TARGET_SAMPLE_RATE as f64);
-
-    for i in 0..out_frames {
-        let src_pos = (i as f64) * ratio;
-        let idx0 = (src_pos as usize).min(frames.saturating_sub(1));
-        let idx1 = (idx0 + 1).min(frames.saturating_sub(1));
-        let frac = (src_pos - idx0 as f64) as f32;
-
-        let l0 = stereo_in[idx0 * 2] as f32;
-        let r0 = stereo_in[idx0 * 2 + 1] as f32;
-        let l1 = stereo_in[idx1 * 2] as f32;
-        let r1 = stereo_in[idx1 * 2 + 1] as f32;
-
-        out.push((l0 + (l1 - l0) * frac).clamp(-32768.0, 32767.0) as i16);
-        out.push((r0 + (r1 - r0) * frac).clamp(-32768.0, 32767.0) as i16);
-    }
-
-    out
+    stereo
 }
 
-fn init_loopback_client(
-    exclude_discord: bool,
-) -> Result<(IAudioClient, IAudioCaptureClient, SourceAudioFormat, HANDLE)> {
+struct ActiveWasapiStream {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    fmt: SourceAudioFormat,
+    event: OwnedHandle,
+    watched_pid: Option<(u32, u64)>,
+    uses_default_endpoint: bool,
+}
+
+impl Drop for ActiveWasapiStream {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+fn initialize_started_process_client(
+    client: IAudioClient,
+    watched_pid: Option<(u32, u64)>,
+) -> Result<ActiveWasapiStream> {
     unsafe {
+        let raw_ev = CreateEventW(None, false, false, None)
+            .context("CreateEventW for WASAPI loopback failed")?;
+        let event = OwnedHandle::new(raw_ev)
+            .ok_or_else(|| anyhow!("CreateEventW returned invalid HANDLE"))?;
+
+        let desired_fmt = target_pcm_waveformat();
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                200_000, // 20 ms buffer in hns
+                0,
+                &desired_fmt,
+                None,
+            )
+            .context("Process Loopback IAudioClient::Initialize failed")?;
+        client
+            .SetEventHandle(event.raw())
+            .context("Process Loopback SetEventHandle failed")?;
+        let capture: IAudioCaptureClient = client
+            .GetService()
+            .context("Process Loopback GetService<IAudioCaptureClient> failed")?;
+
+        // Explicitly confirm Start() before reporting route active!
+        client
+            .Start()
+            .context("Process Loopback IAudioClient::Start failed")?;
+
+        Ok(ActiveWasapiStream {
+            client,
+            capture,
+            fmt: SourceAudioFormat {
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: TARGET_CHANNELS as usize,
+                bytes_per_frame: 4,
+                kind: SourceSampleKind::I16,
+            },
+            event,
+            watched_pid,
+            uses_default_endpoint: false,
+        })
+    }
+}
+
+fn initialize_default_endpoint_stream() -> Result<ActiveWasapiStream> {
+    unsafe {
+        let raw_ev = CreateEventW(None, false, false, None)
+            .context("CreateEventW for endpoint loopback failed")?;
+        let event = OwnedHandle::new(raw_ev)
+            .ok_or_else(|| anyhow!("CreateEventW returned invalid HANDLE"))?;
+
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
+        let endpoint = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .context("No default audio render endpoint")?;
+
         let desired_fmt = target_pcm_waveformat();
         let autoconvert_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
             | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
             | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
             | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-        let event = CreateEventW(None, false, false, None)
-            .context("Failed creating WASAPI audio wake event")?;
-
-        // 1. Try Windows 11 Process Loopback (excluding Discord tree) when Discord is active.
-        if exclude_discord
-            && let Some(discord_pid) = find_root_discord_pid()
-            && let Ok(client) = try_activate_win11_process_loopback(discord_pid)
-            && client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    autoconvert_flags,
-                    200_000, // 20 ms buffer in hns
-                    0,
-                    &desired_fmt,
-                    None,
-                )
-                .is_ok()
-            && client.SetEventHandle(event).is_ok()
-            && let Ok(capture) = client.GetService::<IAudioCaptureClient>()
-        {
-            log::info!(
-                "WASAPI Windows 11 Process Loopback active (excluding Discord PID {})",
-                discord_pid
-            );
-            let src_fmt = SourceAudioFormat {
-                sample_rate: TARGET_SAMPLE_RATE,
-                channels: TARGET_CHANNELS as usize,
-                bytes_per_frame: 4,
-                kind: SourceSampleKind::I16,
-            };
-            return Ok((client, capture, src_fmt, event));
-        }
-
-        // 2. Clean fallback: Standard system WASAPI default render endpoint loopback.
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .context("CoCreateInstance(MMDeviceEnumerator) failed")?;
-        let endpoint = enumerator
-            .GetDefaultAudioEndpoint(eRender, eConsole)
-            .context("No default audio render endpoint available")?;
-        let client: IAudioClient = endpoint
-            .Activate(CLSCTX_ALL, None)
-            .context("IMMDevice::Activate(IAudioClient) failed")?;
-
-        // First try WASAPI built-in AUTOCONVERTPCM directly to 48 kHz stereo i16:
+        let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
         if client
             .Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -390,22 +596,29 @@ fn init_loopback_client(
                 None,
             )
             .is_ok()
+            && client.SetEventHandle(event.raw()).is_ok()
+            && let Ok(capture) = client.GetService::<IAudioCaptureClient>()
+            && client.Start().is_ok()
         {
-            client.SetEventHandle(event)?;
-            let capture: IAudioCaptureClient = client.GetService()?;
-            let src_fmt = SourceAudioFormat {
-                sample_rate: TARGET_SAMPLE_RATE,
-                channels: TARGET_CHANNELS as usize,
-                bytes_per_frame: 4,
-                kind: SourceSampleKind::I16,
-            };
-            return Ok((client, capture, src_fmt, event));
+            return Ok(ActiveWasapiStream {
+                client,
+                capture,
+                fmt: SourceAudioFormat {
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    channels: TARGET_CHANNELS as usize,
+                    bytes_per_frame: 4,
+                    kind: SourceSampleKind::I16,
+                },
+                event,
+                watched_pid: None,
+                uses_default_endpoint: true,
+            });
         }
 
-        // Fallback to native endpoint MixFormat with pure-Rust conversion:
+        // Native MixFormat fallback with continuous fractional resampler:
         let client: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
-        let mix_ptr = client.GetMixFormat().context("IAudioClient::GetMixFormat failed")?;
-        let src_fmt_res = parse_waveformat(mix_ptr);
+        let mix_ptr = client.GetMixFormat()?;
+        let fmt_res = parse_waveformat(mix_ptr);
         let init_res = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -416,156 +629,676 @@ fn init_loopback_client(
         );
         CoTaskMemFree(Some(mix_ptr.cast()));
 
-        let src_fmt = src_fmt_res?;
-        init_res.context("IAudioClient::Initialize with MixFormat failed")?;
-        client.SetEventHandle(event)?;
+        let fmt = fmt_res?;
+        init_res.context("Endpoint MixFormat Initialize failed")?;
+        client.SetEventHandle(event.raw())?;
         let capture: IAudioCaptureClient = client.GetService()?;
+        client.Start()?;
 
-        Ok((client, capture, src_fmt, event))
+        Ok(ActiveWasapiStream {
+            client,
+            capture,
+            fmt,
+            event,
+            watched_pid: None,
+            uses_default_endpoint: true,
+        })
     }
 }
 
-/// Dedicated background WASAPI loopback capture worker that delivers continuous 48 kHz stereo PCM
-/// (automatically inserting zeroed silence packets when no Windows apps are emitting sound).
-pub struct WasapiLoopbackWorker {
-    stop_flag: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl WasapiLoopbackWorker {
-    pub fn spawn(tx: Sender<PcmAudioChunk>, exclude_discord: bool) -> Self {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-
-        let handle = thread::Builder::new()
-            .name("flashclip-wasapi".into())
-            .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                run_audio_loop(&stop_clone, tx, exclude_discord);
-                CoUninitialize();
-            })
-            .expect("Failed spawning WASAPI audio thread");
-
-        Self {
-            stop_flag,
-            handle: Some(handle),
+/// Opens the requested `AudioMode` strictly adhering to the Section 2.4 privacy rules:
+/// - `ExcludeDiscord` NEVER falls back to unrestricted endpoint capture; if Discord is closed, ambiguous, or activation fails, render audio is muted (`MutedExclusionUnavailable`).
+/// - `IncludeAll` prefers process loopback excluding FlashClip's own PID (capturing across playback devices while omitting FlashClip's chime), with labeled `DefaultEndpointLoopback` fallback.
+/// - `GameOnly` captures ONLY the verified pinned/active game PID tree, muting (`WaitingForGameAudio`) when absent.
+/// - `VideoOnly` opens no audio devices.
+fn open_route(
+    mode: AudioMode,
+    game_target: Option<&(u32, String)>,
+) -> (Option<ActiveWasapiStream>, EffectiveAudioRoute) {
+    match mode {
+        AudioMode::VideoOnly => (None, EffectiveAudioRoute::VideoOnly),
+        AudioMode::ExcludeDiscord => match scan_live_discord_root() {
+            DiscordRootResolution::SingleRoot {
+                pid,
+                creation_time_100ns,
+            } => {
+                match activate_process_loopback_client(
+                    pid,
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                )
+                .and_then(|c| initialize_started_process_client(c, Some((pid, creation_time_100ns))))
+                {
+                    Ok(stream) => (Some(stream), EffectiveAudioRoute::ExcludingDiscord { pid }),
+                    Err(e) => {
+                        log::warn!("Discord exclusion activation failed (muting render): {e:#}");
+                        (
+                            None,
+                            EffectiveAudioRoute::MutedExclusionUnavailable {
+                                reason: "Exclusion activation failed".to_string(),
+                            },
+                        )
+                    }
+                }
+            }
+            DiscordRootResolution::NotRunning => (
+                None,
+                EffectiveAudioRoute::MutedExclusionUnavailable {
+                    reason: "Discord not running".to_string(),
+                },
+            ),
+            DiscordRootResolution::MultipleRoots { .. } => (
+                None,
+                EffectiveAudioRoute::MutedExclusionUnavailable {
+                    reason: "Multiple Discord roots".to_string(),
+                },
+            ),
+            DiscordRootResolution::Unverifiable { reason } => (
+                None,
+                EffectiveAudioRoute::MutedExclusionUnavailable { reason },
+            ),
+        },
+        AudioMode::IncludeAll => {
+            let self_pid = std::process::id();
+            if let Ok(client) = activate_process_loopback_client(
+                self_pid,
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            ) && let Ok(stream) = initialize_started_process_client(client, None)
+            {
+                return (Some(stream), EffectiveAudioRoute::IncludingAllExcludingSelf);
+            }
+            match initialize_default_endpoint_stream() {
+                Ok(stream) => (Some(stream), EffectiveAudioRoute::DefaultEndpointLoopback),
+                Err(_) => (
+                    None,
+                    EffectiveAudioRoute::MutedExclusionUnavailable {
+                        reason: "No playback device".to_string(),
+                    },
+                ),
+            }
+        }
+        AudioMode::GameOnly => {
+            if let Some((pid, game_name)) = game_target
+                && *pid != 0
+                && let Some(ct) = query_process_creation_time_100ns(*pid)
+                && let Ok(client) = activate_process_loopback_client(
+                    *pid,
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                )
+                && let Ok(stream) = initialize_started_process_client(client, Some((*pid, ct)))
+            {
+                return (
+                    Some(stream),
+                    EffectiveAudioRoute::GameOnly {
+                        pid: *pid,
+                        game_name: game_name.clone(),
+                    },
+                );
+            }
+            (None, EffectiveAudioRoute::WaitingForGameAudio)
         }
     }
 }
 
-impl Drop for WasapiLoopbackWorker {
+#[derive(Debug, Clone)]
+pub enum AudioWorkerCmd {
+    StartEpoch {
+        epoch: u64,
+        mode: AudioMode,
+        bitrate_bps: u32,
+        game_target: Option<(u32, String)>,
+    },
+    SetVideoOrigin {
+        epoch: u64,
+        origin_qpc_hns: i64,
+    },
+    SetFocusGracePaused {
+        epoch: u64,
+        paused: bool,
+        added_paused_delta_hns: i64,
+    },
+    StopStream,
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioWorkerEvent {
+    EpochFormat {
+        epoch: u64,
+        config: Option<AudioCodecConfig>,
+        route: EffectiveAudioRoute,
+    },
+    Packet {
+        epoch: u64,
+        packet: EncodedPacket,
+    },
+    RouteInvalidated {
+        epoch: u64,
+        reason: String,
+    },
+    EncoderFailed {
+        epoch: u64,
+        error: String,
+    },
+}
+
+pub struct AudioCaptureController {
+    cmd_tx: Sender<AudioWorkerCmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl AudioCaptureController {
+    pub fn spawn(event_tx: Sender<AudioWorkerEvent>) -> Self {
+        let (cmd_tx, cmd_rx) = bounded::<AudioWorkerCmd>(64);
+        let handle = thread::Builder::new()
+            .name("flashclip-audio-worker".into())
+            .spawn(move || {
+                let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
+                run_audio_worker(cmd_rx, event_tx);
+            })
+            .expect("Failed spawning audio worker thread");
+
+        Self {
+            cmd_tx,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn send(&self, cmd: AudioWorkerCmd) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+}
+
+impl Drop for AudioCaptureController {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(AudioWorkerCmd::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 }
 
-fn run_audio_loop(
-    stop: &AtomicBool,
-    tx: Sender<PcmAudioChunk>,
-    exclude_discord: bool,
-) {
-    let loopback = init_loopback_client(exclude_discord).ok();
-    if let Some((ref client, _, _, _)) = loopback {
-        let _ = unsafe { client.Start() };
+struct EpochAudioSession {
+    epoch: u64,
+    mode: AudioMode,
+    stream: Option<ActiveWasapiStream>,
+    route: EffectiveAudioRoute,
+    aac_encoder: Option<AudioAacEncoder>,
+    resampler: FractionalStereoResampler,
+    grid: AudioSampleGrid,
+    origin_qpc_hns: Option<i64>,
+    paused_accum_hns: i64,
+    focus_paused: bool,
+    pre_origin_staging: VecDeque<(Vec<i16>, i64, bool)>,
+    staging_frames: usize,
+    last_discord_rescan: Instant,
+    route_invalidated_sent: bool,
+}
+
+fn run_audio_worker(cmd_rx: Receiver<AudioWorkerCmd>, event_tx: Sender<AudioWorkerEvent>) {
+    let endpoint_changed = Arc::new(AtomicBool::new(false));
+    let mut notif_enumerator: Option<(IMMDeviceEnumerator, IMMNotificationClient)> = None;
+    unsafe {
+        if let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            let client: IMMNotificationClient = EndpointChangeMonitor {
+                changed_flag: Arc::clone(&endpoint_changed),
+            }
+            .into();
+            if en.RegisterEndpointNotificationCallback(&client).is_ok() {
+                notif_enumerator = Some((en, client));
+            }
+        }
     }
 
-    // 10 ms silence frame quantum = 480 stereo frames at 48 kHz.
-    const SILENCE_FRAMES_10MS: usize = (TARGET_SAMPLE_RATE as usize) / 100;
-    let mut last_audio_instant = Instant::now();
+    let mut session_opt: Option<EpochAudioSession> = None;
 
-    while !stop.load(Ordering::Relaxed) {
-        if let Some((_, ref capture, src_fmt, event)) = loopback {
-            let wait_rc = unsafe { WaitForSingleObject(event, 10) };
-            let mut got_frames = false;
-
-            if wait_rc == WAIT_OBJECT_0 {
-                while let Ok(packet_frames) = unsafe { capture.GetNextPacketSize() } {
-                    if packet_frames == 0 {
-                        break;
+    loop {
+        // Process all pending control messages first:
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(AudioWorkerCmd::Shutdown) => {
+                    drop(session_opt);
+                    if let Some((en, client)) = notif_enumerator.take() {
+                        unsafe {
+                            let _ = en.UnregisterEndpointNotificationCallback(&client);
+                        }
                     }
-                    let mut data_ptr: *mut u8 = ptr::null_mut();
-                    let mut num_frames: u32 = 0;
-                    let mut flags: u32 = 0;
+                    return;
+                }
+                Ok(AudioWorkerCmd::StopStream) => {
+                    session_opt = None;
+                }
+                Ok(AudioWorkerCmd::StartEpoch {
+                    epoch,
+                    mode,
+                    bitrate_bps,
+                    game_target,
+                }) => {
+                    // Drop old stream BEFORE opening new route!
+                    session_opt = None;
+                    endpoint_changed.store(false, Ordering::Release);
 
-                    if unsafe {
+                    if mode == AudioMode::VideoOnly {
+                        let _ = event_tx.send(AudioWorkerEvent::EpochFormat {
+                            epoch,
+                            config: None,
+                            route: EffectiveAudioRoute::VideoOnly,
+                        });
+                        continue;
+                    }
+
+                    let aac_encoder = match AudioAacEncoder::new(bitrate_bps) {
+                        Ok(enc) => enc,
+                        Err(e) => {
+                            let _ = event_tx.send(AudioWorkerEvent::EncoderFailed {
+                                epoch,
+                                error: format!("AAC encoder initialization failed: {e:#}"),
+                            });
+                            continue;
+                        }
+                    };
+
+                    let (stream, route) = open_route(mode, game_target.as_ref());
+                    let src_rate = stream
+                        .as_ref()
+                        .map(|s| s.fmt.sample_rate)
+                        .unwrap_or(TARGET_SAMPLE_RATE);
+                    let aac_cfg = aac_encoder.audio_codec_config();
+
+                    let _ = event_tx.send(AudioWorkerEvent::EpochFormat {
+                        epoch,
+                        config: Some(aac_cfg),
+                        route: route.clone(),
+                    });
+
+                    session_opt = Some(EpochAudioSession {
+                        epoch,
+                        mode,
+                        stream,
+                        route,
+                        aac_encoder: Some(aac_encoder),
+                        resampler: FractionalStereoResampler::new(src_rate, TARGET_SAMPLE_RATE),
+                        grid: AudioSampleGrid::new(),
+                        origin_qpc_hns: None,
+                        paused_accum_hns: 0,
+                        focus_paused: false,
+                        pre_origin_staging: VecDeque::with_capacity(16),
+                        staging_frames: 0,
+                        last_discord_rescan: Instant::now(),
+                        route_invalidated_sent: false,
+                    });
+                }
+                Ok(AudioWorkerCmd::SetVideoOrigin {
+                    epoch,
+                    origin_qpc_hns,
+                }) => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && sess.origin_qpc_hns.is_none()
+                    {
+                        sess.origin_qpc_hns = Some(origin_qpc_hns);
+                        // Flush any staged chunks straddling or following `origin_qpc_hns`:
+                        while let Some((samples_48k, qpc_hns, discont)) =
+                            sess.pre_origin_staging.pop_front()
+                        {
+                            sess.staging_frames =
+                                sess.staging_frames.saturating_sub(samples_48k.len() / 2);
+                            let rel_pts = qpc_hns - origin_qpc_hns - sess.paused_accum_hns;
+                            feed_48k_into_grid_and_aac(
+                                sess,
+                                &samples_48k,
+                                rel_pts,
+                                discont,
+                                &event_tx,
+                            );
+                        }
+                    }
+                }
+                Ok(AudioWorkerCmd::SetFocusGracePaused {
+                    epoch,
+                    paused,
+                    added_paused_delta_hns,
+                }) => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                    {
+                        sess.focus_paused = paused;
+                        if added_paused_delta_hns > 0 {
+                            sess.paused_accum_hns =
+                                sess.paused_accum_hns.saturating_add(added_paused_delta_hns);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let Some(ref mut sess) = session_opt else {
+            // Idle when paused or VideoOnly: block on channel without CPU wakeups!
+            if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                match cmd {
+                    AudioWorkerCmd::Shutdown => {
+                        if let Some((en, client)) = notif_enumerator.take() {
+                            unsafe {
+                                let _ = en.UnregisterEndpointNotificationCallback(&client);
+                            }
+                        }
+                        return;
+                    }
+                    other => {
+                        handle_deferred_idle_cmd(
+                            other,
+                            &mut session_opt,
+                            &endpoint_changed,
+                            &event_tx,
+                        );
+                    }
+                }
+            }
+            continue;
+        };
+
+        // 1. Check watched PID exit/restart immediately & rescan Discord every 2 seconds:
+        if !sess.route_invalidated_sent {
+            if let Some(ref stream) = sess.stream {
+                if let Some((pid, ct)) = stream.watched_pid
+                    && !is_process_still_alive_with_creation_time(pid, ct)
+                {
+                    sess.route_invalidated_sent = true;
+                    sess.stream = None;
+                    let _ = event_tx.send(AudioWorkerEvent::RouteInvalidated {
+                        epoch: sess.epoch,
+                        reason: format!("Watched audio target PID {pid} exited"),
+                    });
+                    continue;
+                }
+                if stream.uses_default_endpoint && endpoint_changed.swap(false, Ordering::AcqRel) {
+                    sess.route_invalidated_sent = true;
+                    sess.stream = None;
+                    let _ = event_tx.send(AudioWorkerEvent::RouteInvalidated {
+                        epoch: sess.epoch,
+                        reason: "Default render audio endpoint changed".to_string(),
+                    });
+                    continue;
+                }
+            }
+
+            if sess.mode == AudioMode::ExcludeDiscord
+                && sess.last_discord_rescan.elapsed() >= DISCORD_RESCAN_INTERVAL
+            {
+                sess.last_discord_rescan = Instant::now();
+                let scan = scan_live_discord_root();
+                match (&sess.route, scan) {
+                    (
+                        EffectiveAudioRoute::ExcludingDiscord { pid: active_pid },
+                        DiscordRootResolution::SingleRoot { pid: found_pid, .. },
+                    ) if *active_pid == found_pid => {
+                        // Still healthy on the exact same single Discord tree!
+                    }
+                    (
+                        EffectiveAudioRoute::MutedExclusionUnavailable { .. },
+                        DiscordRootResolution::SingleRoot { pid: new_pid, .. },
+                    ) => {
+                        // Discord just launched cleanly with a single verifiable root -> upgrade route via new epoch!
+                        sess.route_invalidated_sent = true;
+                        let _ = event_tx.send(AudioWorkerEvent::RouteInvalidated {
+                            epoch: sess.epoch,
+                            reason: format!("Discord launched (PID {new_pid}); activating exclusion"),
+                        });
+                        continue;
+                    }
+                    (EffectiveAudioRoute::ExcludingDiscord { .. }, _other) => {
+                        // Second Discord root appeared or root vanished -> immediately drop capture & reset!
+                        sess.route_invalidated_sent = true;
+                        sess.stream = None;
+                        let _ = event_tx.send(AudioWorkerEvent::RouteInvalidated {
+                            epoch: sess.epoch,
+                            reason: "Discord process tree changed; muting for privacy".to_string(),
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Capture WASAPI packets or synthesize timed silence when muted/idle:
+        let mut invalidated_hr = false;
+        let mut got_packets = false;
+
+        let stream_handles = sess
+            .stream
+            .as_ref()
+            .map(|s| (s.capture.clone(), s.fmt, s.event.raw()));
+
+        if let Some((capture, stream_fmt, stream_ev)) = stream_handles {
+            let wait_rc = unsafe { WaitForSingleObject(stream_ev, 10) };
+            if wait_rc == WAIT_OBJECT_0 {
+                loop {
+                    let pkt_size_res = unsafe { capture.GetNextPacketSize() };
+                    match pkt_size_res {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                            invalidated_hr = true;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+
+                    let mut data_ptr: *mut u8 = ptr::null_mut();
+                    let mut num_frames = 0u32;
+                    let mut flags = 0u32;
+                    let mut device_pos = 0u64;
+                    let mut qpc_pos_hns = 0u64;
+
+                    let get_res = unsafe {
                         capture.GetBuffer(
                             &mut data_ptr,
                             &mut num_frames,
                             &mut flags,
-                            None,
-                            None,
+                            Some(&mut device_pos),
+                            Some(&mut qpc_pos_hns),
                         )
-                    }
-                    .is_err()
-                    {
+                    };
+                    if let Err(e) = get_res {
+                        if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                            invalidated_hr = true;
+                        }
                         break;
                     }
 
                     let frames = num_frames as usize;
-                    if frames > 0 {
-                        let samples_i16 = if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                            || data_ptr.is_null()
-                        {
-                            let out_frames = ((frames as u64 * TARGET_SAMPLE_RATE as u64)
-                                / src_fmt.sample_rate as u64)
-                                .max(1) as usize;
-                            vec![0i16; out_frames * 2]
+                    let _ = device_pos;
+
+                    if frames > 0 && !sess.focus_paused {
+                        let is_silent =
+                            (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+                        let is_discont =
+                            (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
+                        let ts_error =
+                            (flags & (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)) != 0;
+
+                        let stereo_src = if is_silent {
+                            vec![0i16; frames * 2]
                         } else {
                             let raw_bytes = unsafe {
-                                std::slice::from_raw_parts(data_ptr, frames * src_fmt.bytes_per_frame)
+                                std::slice::from_raw_parts(
+                                    data_ptr,
+                                    frames * stream_fmt.bytes_per_frame,
+                                )
                             };
-                            convert_to_target_i16(raw_bytes, frames, src_fmt)
+                            decode_raw_to_stereo_i16(raw_bytes, frames, stream_fmt)
                         };
 
-                        let out_frames = samples_i16.len() / 2;
                         let _ = unsafe { capture.ReleaseBuffer(num_frames) };
-                        got_frames = true;
-                        last_audio_instant = Instant::now();
+                        got_packets = true;
 
-                        if tx
-                            .try_send(PcmAudioChunk {
-                                samples_i16,
-                                frames: out_frames,
-                            })
-                            .is_err()
-                        {
-                            // Receiver full or closed
+                        sess.resampler.set_skew_ppm(sess.grid.estimated_slew_ppm());
+                        let samples_48k = sess.resampler.process_stereo_i16(&stereo_src);
+                        if !samples_48k.is_empty() {
+                            let pkt_qpc_hns = if ts_error || qpc_pos_hns == 0 {
+                                qpc_now_hns()
+                            } else {
+                                qpc_pos_hns.min(i64::MAX as u64) as i64
+                            };
+
+                            if let Some(origin) = sess.origin_qpc_hns {
+                                let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
+                                feed_48k_into_grid_and_aac(
+                                    sess,
+                                    &samples_48k,
+                                    rel_pts,
+                                    is_discont,
+                                    &event_tx,
+                                );
+                            } else {
+                                // Retain up to ~100 ms (4,800 frames) pre-origin audio so straddling packet aligns to pts 0:
+                                let f48 = samples_48k.len() / 2;
+                                sess.pre_origin_staging
+                                    .push_back((samples_48k, pkt_qpc_hns, is_discont));
+                                sess.staging_frames += f48;
+                                while sess.staging_frames > 4_800
+                                    && let Some((old, _, _)) = sess.pre_origin_staging.pop_front()
+                                {
+                                    sess.staging_frames =
+                                        sess.staging_frames.saturating_sub(old.len() / 2);
+                                }
+                            }
                         }
                     } else {
                         let _ = unsafe { capture.ReleaseBuffer(num_frames) };
                     }
                 }
             }
-
-            // When Windows audio engine is idle (no app playing sound), WASAPI loopback stops firing callbacks.
-            // Inject paced 10 ms digital silence frames so AAC stream PTS stays synced with video.
-            if !got_frames {
-                let elapsed = last_audio_instant.elapsed();
-                if elapsed >= Duration::from_millis(20) {
-                    let chunks_needed = ((elapsed.as_millis() / 10) as usize).clamp(1, 5);
-                    last_audio_instant += Duration::from_millis((chunks_needed * 10) as u64);
-                    let total_frames = SILENCE_FRAMES_10MS * chunks_needed;
-                    let _ = tx.try_send(PcmAudioChunk {
-                        samples_i16: vec![0i16; total_frames * 2],
-                        frames: total_frames,
-                    });
-                }
-            }
         } else {
-            // No audio device present on machine: synthesize steady 10 ms silence frames.
             thread::sleep(Duration::from_millis(10));
-            let _ = tx.try_send(PcmAudioChunk {
-                samples_i16: vec![0i16; SILENCE_FRAMES_10MS * 2],
-                frames: SILENCE_FRAMES_10MS,
+        }
+
+        if invalidated_hr && !sess.route_invalidated_sent {
+            sess.route_invalidated_sent = true;
+            sess.stream = None;
+            let _ = event_tx.send(AudioWorkerEvent::RouteInvalidated {
+                epoch: sess.epoch,
+                reason: "WASAPI audio endpoint invalidated".to_string(),
             });
+            continue;
+        }
+
+        // Synthesize timed silence when muted (`MutedExclusionUnavailable` / `WaitingForGameAudio`)
+        // or when Windows render engine is idle (`!got_packets` for > 25 ms behind wall-clock QPC):
+        if !got_packets
+            && !sess.focus_paused
+            && let Some(origin) = sess.origin_qpc_hns
+        {
+            let now_rel = qpc_now_hns() - origin - sess.paused_accum_hns;
+            let silence_target = if sess.stream.is_none() {
+                now_rel
+            } else {
+                // Leave 25 ms cushion when live WASAPI stream is open so normal hardware callbacks aren't preempted by silence!
+                now_rel - 250_000
+            };
+            if silence_target > sess.grid.next_pts_hns()
+                && let Some(chunk) = sess.grid.advance_silence_to(silence_target)
+            {
+                encode_and_send_grid_chunk(sess, &chunk.samples_i16, chunk.start_pts_hns, chunk.duration_hns, &event_tx);
+            }
         }
     }
+}
 
-    if let Some((client, _, _, event)) = loopback {
-        let _ = unsafe { client.Stop() };
-        let _ = unsafe { CloseHandle(event) };
+fn handle_deferred_idle_cmd(
+    cmd: AudioWorkerCmd,
+    session_opt: &mut Option<EpochAudioSession>,
+    endpoint_changed: &AtomicBool,
+    event_tx: &Sender<AudioWorkerEvent>,
+) {
+    if let AudioWorkerCmd::StartEpoch {
+        epoch,
+        mode,
+        bitrate_bps,
+        game_target,
+    } = cmd
+    {
+        *session_opt = None;
+        endpoint_changed.store(false, Ordering::Release);
+        if mode == AudioMode::VideoOnly {
+            let _ = event_tx.send(AudioWorkerEvent::EpochFormat {
+                epoch,
+                config: None,
+                route: EffectiveAudioRoute::VideoOnly,
+            });
+            return;
+        }
+        let aac_encoder = match AudioAacEncoder::new(bitrate_bps) {
+            Ok(enc) => enc,
+            Err(e) => {
+                let _ = event_tx.send(AudioWorkerEvent::EncoderFailed {
+                    epoch,
+                    error: format!("AAC encoder initialization failed: {e:#}"),
+                });
+                return;
+            }
+        };
+        let (stream, route) = open_route(mode, game_target.as_ref());
+        let src_rate = stream
+            .as_ref()
+            .map(|s| s.fmt.sample_rate)
+            .unwrap_or(TARGET_SAMPLE_RATE);
+        let aac_cfg = aac_encoder.audio_codec_config();
+        let _ = event_tx.send(AudioWorkerEvent::EpochFormat {
+            epoch,
+            config: Some(aac_cfg),
+            route: route.clone(),
+        });
+        *session_opt = Some(EpochAudioSession {
+            epoch,
+            mode,
+            stream,
+            route,
+            aac_encoder: Some(aac_encoder),
+            resampler: FractionalStereoResampler::new(src_rate, TARGET_SAMPLE_RATE),
+            grid: AudioSampleGrid::new(),
+            origin_qpc_hns: None,
+            paused_accum_hns: 0,
+            focus_paused: false,
+            pre_origin_staging: VecDeque::with_capacity(16),
+            staging_frames: 0,
+            last_discord_rescan: Instant::now(),
+            route_invalidated_sent: false,
+        });
+    }
+}
+
+fn feed_48k_into_grid_and_aac(
+    sess: &mut EpochAudioSession,
+    samples_48k: &[i16],
+    rel_pts_hns: i64,
+    discontinuity: bool,
+    event_tx: &Sender<AudioWorkerEvent>,
+) {
+    let chunks = sess
+        .grid
+        .push_48k_stereo(samples_48k, rel_pts_hns, discontinuity);
+    for c in chunks {
+        encode_and_send_grid_chunk(sess, &c.samples_i16, c.start_pts_hns, c.duration_hns, event_tx);
+    }
+}
+
+fn encode_and_send_grid_chunk(
+    sess: &mut EpochAudioSession,
+    samples_i16: &[i16],
+    start_pts_hns: i64,
+    duration_hns: i64,
+    event_tx: &Sender<AudioWorkerEvent>,
+) {
+    if let Some(ref mut aac) = sess.aac_encoder
+        && let Ok(pkts) = aac.encode_grid_pcm(samples_i16, start_pts_hns, duration_hns)
+    {
+        for pkt in pkts {
+            let _ = event_tx.send(AudioWorkerEvent::Packet {
+                epoch: sess.epoch,
+                packet: pkt,
+            });
+        }
     }
 }

@@ -1,8 +1,8 @@
 [package]
 name = "flashclip"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Pure-Rust Windows 11 GPU Instant Replay with RAM Ring Buffer & <9.5MB Discord Auto-Clip"
+description = "Pure-Rust Windows 11 GPU Instant Replay with Dynamic Multi-Minute RAM Buffer & <9.5MB Discord Auto-Clip"
 license = "MIT"
 
 [profile.release]
@@ -30,6 +30,7 @@ windows = { version = "0.101.0", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -41,6 +42,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
@@ -50,7 +52,10 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",

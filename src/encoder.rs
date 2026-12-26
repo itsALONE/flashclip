@@ -1,42 +1,57 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use windows::Win32::Foundation::VARIANT_TRUE;
+use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
+use windows::Win32::Foundation::{LUID, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
-    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
+    IMFTrackedSample, IMFTransform, METransformHaveOutput, METransformNeedInput, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateTrackedSample,
+    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
     MFSTARTUP_FULL, MFStartup, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+    MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
-use windows_core::{GUID, IUnknown, Interface, PWSTR};
+use windows_core::{GUID, IUnknown, Interface, PWSTR, Ref, implement};
 
 use crate::audio::{TARGET_BITS_PER_SAMPLE, TARGET_CHANNELS, TARGET_SAMPLE_RATE};
-use crate::capture::CapturedNv12Frame;
+use crate::capture::{CapturedNv12Frame, Nv12SlotLease};
 use crate::ring_buffer::{AudioCodecConfig, EncodedPacket, HNS_PER_SEC, VideoCodecConfig};
 
 #[inline]
 pub fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
+}
+
+#[inline]
+fn pack_luid(luid: LUID) -> u64 {
+    ((luid.HighPart as u32 as u64) << 32) | (luid.LowPart as u64)
 }
 
 pub fn init_media_foundation() -> Result<()> {
@@ -59,7 +74,58 @@ pub fn create_dxgi_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDevice
     }
 }
 
-fn set_codec_u32(codec_api: &ICodecAPI, guid: &GUID, val: u32) {
+/// RAII scope guard freeing `CoTaskMem` `IMFActivate` arrays even on early errors/panics.
+struct ActivateArrayGuard {
+    ptr: *mut Option<IMFActivate>,
+    count: usize,
+}
+
+impl ActivateArrayGuard {
+    fn as_slice(&self) -> &[Option<IMFActivate>] {
+        if self.ptr.is_null() || self.count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.count) }
+        }
+    }
+}
+
+impl Drop for ActivateArrayGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                for i in 0..self.count {
+                    ptr::drop_in_place(self.ptr.add(i));
+                }
+                CoTaskMemFree(Some(self.ptr.cast()));
+            }
+            self.ptr = ptr::null_mut();
+            self.count = 0;
+        }
+    }
+}
+
+/// `IMFAsyncCallback` invoked by Media Foundation when an `IMFTrackedSample`'s internal refcount
+/// drops to zero inside the asynchronous NVENC MFT, releasing the `Nv12SlotLease` immediately!
+#[implement(IMFAsyncCallback)]
+struct TrackedSlotReleaseCallback {
+    lease: Mutex<Option<Nv12SlotLease>>,
+}
+
+impl IMFAsyncCallback_Impl for TrackedSlotReleaseCallback_Impl {
+    fn GetParameters(&self, _pdwflags: *mut u32, _pdwqueue: *mut u32) -> windows_core::Result<()> {
+        // Return E_NOTIMPL per MSDN IMFAsyncCallback::GetParameters contract to use default behavior.
+        Err(windows::Win32::Foundation::E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, _pasyncresult: Ref<IMFAsyncResult>) -> windows_core::Result<()> {
+        // Drop the GPU slot lease immediately upon sample retirement!
+        let _released = self.lease.lock().take();
+        Ok(())
+    }
+}
+
+fn set_codec_u32(codec_api: &ICodecAPI, guid: &GUID, val: u32) -> bool {
     unsafe {
         let mut var = VARIANT::default();
         {
@@ -67,23 +133,19 @@ fn set_codec_u32(codec_api: &ICodecAPI, guid: &GUID, val: u32) {
             inner.vt = VT_UI4;
             inner.Anonymous.ulVal = val;
         }
-        let _ = codec_api.SetValue(guid, &var);
+        codec_api.SetValue(guid, &var).is_ok()
     }
 }
 
-fn set_codec_bool(codec_api: &ICodecAPI, guid: &GUID, val: bool) {
+fn set_codec_bool(codec_api: &ICodecAPI, guid: &GUID, val: bool) -> bool {
     unsafe {
         let mut var = VARIANT::default();
         {
             let inner = &mut *var.Anonymous.Anonymous;
             inner.vt = VT_BOOL;
-            inner.Anonymous.boolVal = if val {
-                VARIANT_TRUE
-            } else {
-                windows::Win32::Foundation::VARIANT_FALSE
-            };
+            inner.Anonymous.boolVal = if val { VARIANT_TRUE } else { VARIANT_FALSE };
         }
-        let _ = codec_api.SetValue(guid, &var);
+        codec_api.SetValue(guid, &var).is_ok()
     }
 }
 
@@ -128,7 +190,7 @@ pub fn inspect_h264_annex_b(data: &[u8]) -> (bool, Option<Vec<u8>>) {
     let mut sps_range: Option<(usize, usize)> = None;
     let mut pps_range: Option<(usize, usize)> = None;
 
-    let mut nal_starts: Vec<(usize, usize)> = Vec::new(); // (start_code_idx, nal_header_idx)
+    let mut nal_starts: Vec<(usize, usize)> = Vec::new();
     let mut i = 0usize;
     while i + 3 < data.len() {
         if data[i] == 0 && data[i + 1] == 0 {
@@ -155,6 +217,13 @@ pub fn inspect_h264_annex_b(data: &[u8]) -> (bool, Option<Vec<u8>>) {
         } else {
             data.len()
         };
+        if nal_end <= hdr_idx {
+            continue;
+        }
+        // Reject forbidden_zero_bit == 1 (corrupted NAL header)
+        if (data[hdr_idx] & 0x80) != 0 {
+            continue;
+        }
         let nal_type = data[hdr_idx] & 0x1F;
         match nal_type {
             5 => is_idr = true,
@@ -176,10 +245,11 @@ pub fn inspect_h264_annex_b(data: &[u8]) -> (bool, Option<Vec<u8>>) {
     (is_idr, seq_hdr)
 }
 
-/// Real-time Media Foundation H.264 encoder supporting both Asynchronous Hardware MFTs (NVIDIA NVENC)
-/// and Synchronous MFT fallback.
+/// Real-time adapter-matched Media Foundation H.264 encoder with `IMFTrackedSample` GPU slot leasing,
+/// zero B-frame ordering enforcement, adjacent PTS duration resolution, and 1.5s IDR watchdog.
 pub struct HardwareH264Encoder {
     mft: IMFTransform,
+    codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     is_async: bool,
@@ -197,11 +267,18 @@ pub struct HardwareH264Encoder {
     encoder_name: String,
     is_hardware: bool,
     sequence_header: Vec<u8>,
+    seq_header_changed: bool,
+    pending_packet: Option<EncodedPacket>,
+    last_output_pts_hns: Option<i64>,
+    last_idr_instant: Option<Instant>,
+    shut_down: bool,
 }
 
 impl HardwareH264Encoder {
-    pub fn new(
+    pub fn new_for_adapter(
         d3d_device: Option<&ID3D11Device>,
+        adapter_luid: LUID,
+        allow_software_fallback: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -209,45 +286,50 @@ impl HardwareH264Encoder {
     ) -> Result<Self> {
         let dxgi_mgr = d3d_device.and_then(|dev| create_dxgi_device_manager(dev).ok());
 
-        // 1. Prefer GPU hardware H.264 encoder MFT (NVIDIA NVENC / AMD AMF / Intel QSV) with D3D11 surfaces.
-        if let Some(ref mgr) = dxgi_mgr
-            && let Ok(enc) = Self::try_init_category(
+        // 1. Prefer GPU hardware H.264 MFT on the EXACT capture adapter LUID via MFTEnum2 + bound DXGI manager!
+        if let Some(ref mgr) = dxgi_mgr {
+            if let Ok(enc) = Self::try_init_category(
                 MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                Some(adapter_luid),
                 Some(mgr.clone()),
                 true,
                 width,
                 height,
                 fps,
                 bitrate_bps,
-            )
-        {
-            log::info!(
-                "Initialized Hardware GPU H.264 MFT (zero-copy D3D11): {}",
-                enc.encoder_name
-            );
-            return Ok(enc);
+            ) {
+                log::info!(
+                    "Initialized Adapter-Matched Hardware GPU H.264 MFT: {}",
+                    enc.encoder_name
+                );
+                return Ok(enc);
+            }
+
+            // Retry hardware enumeration without LUID filter if driver did not register MFT_ENUM_ADAPTER_LUID:
+            if let Ok(enc) = Self::try_init_category(
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                None,
+                Some(mgr.clone()),
+                true,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            ) {
+                log::info!("Initialized Hardware GPU H.264 MFT: {}", enc.encoder_name);
+                return Ok(enc);
+            }
         }
 
-        // 2. Try Hardware H.264 MFT without D3D manager (CPU NV12 input -> GPU hardware encode).
-        if let Ok(enc) = Self::try_init_category(
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-            None,
-            true,
-            width,
-            height,
-            fps,
-            bitrate_bps,
-        ) {
-            log::info!(
-                "Initialized Hardware H.264 MFT (system memory input): {}",
-                enc.encoder_name
+        if !allow_software_fallback && d3d_device.is_some() {
+            bail!(
+                "No compatible GPU hardware H.264 MFT accepted D3D11 NV12 surfaces on the capture adapter"
             );
-            return Ok(enc);
         }
 
-        // 3. Clean fallback: system Media Foundation H.264 Encoder MFT (sync/async).
         let enc = Self::try_init_category(
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            None,
             None,
             false,
             width,
@@ -255,15 +337,34 @@ impl HardwareH264Encoder {
             fps,
             bitrate_bps,
         )
-        .context("Failed initializing any Media Foundation H.264 encoder MFT")?;
-        log::info!("Initialized Fallback MF H.264 MFT: {}", enc.encoder_name);
+        .context("Failed initializing fallback Media Foundation H.264 encoder MFT")?;
         Ok(enc)
     }
 
+    pub fn new(
+        d3d_device: Option<&ID3D11Device>,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self> {
+        Self::new_for_adapter(
+            d3d_device,
+            LUID::default(),
+            true,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_init_category(
         flags: MFT_ENUM_FLAG,
+        adapter_luid: Option<LUID>,
         dxgi_mgr: Option<IMFDXGIDeviceManager>,
-        is_hardware: bool,
+        require_d3d_binding: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -281,54 +382,72 @@ impl HardwareH264Encoder {
 
             let mut activates_ptr: *mut Option<IMFActivate> = ptr::null_mut();
             let mut count: u32 = 0;
-            MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                flags,
-                Some(&in_info),
-                Some(&out_info),
-                &mut activates_ptr,
-                &mut count,
-            )
-            .context("MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER) failed")?;
+
+            if let Some(luid) = adapter_luid
+                && (luid.LowPart != 0 || luid.HighPart != 0)
+            {
+                let mut enum_attrs_opt: Option<IMFAttributes> = None;
+                if MFCreateAttributes(&mut enum_attrs_opt, 1).is_ok()
+                    && let Some(enum_attrs) = enum_attrs_opt
+                    && enum_attrs
+                        .SetUINT64(&MFT_ENUM_ADAPTER_LUID, pack_luid(luid))
+                        .is_ok()
+                {
+                    let _ = MFTEnum2(
+                        MFT_CATEGORY_VIDEO_ENCODER,
+                        flags,
+                        Some(&in_info),
+                        Some(&out_info),
+                        Some(&enum_attrs),
+                        &mut activates_ptr,
+                        &mut count,
+                    );
+                }
+            }
 
             if count == 0 || activates_ptr.is_null() {
+                if adapter_luid.is_some_and(|l| l.LowPart != 0 || l.HighPart != 0) {
+                    return Err(anyhow!("No adapter-LUID matched H.264 MFT enumerated"));
+                }
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    Some(&in_info),
+                    Some(&out_info),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+                .context("MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER) failed")?;
+            }
+
+            let guard = ActivateArrayGuard {
+                ptr: activates_ptr,
+                count: count as usize,
+            };
+            if guard.as_slice().is_empty() {
                 return Err(anyhow!("No matching H.264 MFT encoders found"));
             }
 
-            let activates_slice = std::slice::from_raw_parts(activates_ptr, count as usize);
             let mut last_err = anyhow!("Failed activating any enumerated H.264 MFT");
-
-            let mut chosen: Option<Self> = None;
-            for act_opt in activates_slice {
+            for act_opt in guard.as_slice() {
                 let Some(activate) = act_opt else { continue };
-                if chosen.is_some() {
-                    continue;
-                }
                 let friendly_name = get_activate_friendly_name(activate);
                 match Self::configure_single_mft(
                     activate,
                     friendly_name,
                     dxgi_mgr.clone(),
-                    is_hardware,
+                    require_d3d_binding,
                     width,
                     height,
                     fps,
                     bitrate_bps,
                 ) {
-                    Ok(enc) => chosen = Some(enc),
-                    Err(e) => {
-                        last_err = e;
-                    }
+                    Ok(enc) => return Ok(enc),
+                    Err(e) => last_err = e,
                 }
             }
 
-            // Drop all COM pointers inside the CoTaskMem array before freeing the array block.
-            for i in 0..(count as usize) {
-                ptr::drop_in_place(activates_ptr.add(i));
-            }
-            CoTaskMemFree(Some(activates_ptr.cast()));
-
-            chosen.ok_or(last_err)
+            Err(last_err)
         }
     }
 
@@ -337,7 +456,7 @@ impl HardwareH264Encoder {
         activate: &IMFActivate,
         encoder_name: String,
         dxgi_mgr: Option<IMFDXGIDeviceManager>,
-        is_hardware: bool,
+        require_d3d_binding: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -369,6 +488,10 @@ impl HardwareH264Encoder {
                 }
             }
 
+            if require_d3d_binding && !uses_d3d_surfaces {
+                bail!("Hardware MFT '{encoder_name}' rejected MFT_MESSAGE_SET_D3D_MANAGER");
+            }
+
             let mut in_ids = [0u32; 1];
             let mut out_ids = [0u32; 1];
             if mft.GetStreamIDs(&mut in_ids, &mut out_ids).is_err() {
@@ -378,16 +501,15 @@ impl HardwareH264Encoder {
             let in_stream_id = in_ids[0];
             let out_stream_id = out_ids[0];
 
-            // Configure low-latency 1-second IDR GOPs & CBR bitrate via ICodecAPI before media types.
-            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                set_codec_bool(&codec_api, &CODECAPI_AVLowLatencyMode, true);
-                set_codec_u32(&codec_api, &CODECAPI_AVEncMPVGOPSize, fps.max(15));
-                // eAVEncCommonRateControlMode_CBR = 0
-                set_codec_u32(&codec_api, &CODECAPI_AVEncCommonRateControlMode, 0);
-                set_codec_u32(&codec_api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+            let codec_api = mft.cast::<ICodecAPI>().ok();
+            if let Some(ref api) = codec_api {
+                set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+                set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, fps.max(15));
+                set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+                set_codec_u32(api, &CODECAPI_AVEncCommonRateControlMode, 0);
+                set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
             }
 
-            // 1. Set H.264 Output Media Type first (required by H.264 MFTs).
             let out_mt: IMFMediaType = MFCreateMediaType()?;
             out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
@@ -400,11 +522,17 @@ impl HardwareH264Encoder {
                 MFVideoInterlace_Progressive.0 as u32,
             )?;
             out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+            let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = out_mt.SetUINT32(
+                &MF_MT_VIDEO_NOMINAL_RANGE,
+                MFNominalRange_16_235.0 as u32,
+            );
 
             mft.SetOutputType(out_stream_id, &out_mt, 0)
                 .context("IMFTransform::SetOutputType(H264) failed")?;
 
-            // 2. Set NV12 Input Media Type (matching MFT's advertised NV12 input if available).
             let mut input_set = false;
             for idx in 0..32 {
                 let Ok(avail_in) = mft.GetInputAvailableType(in_stream_id, idx) else {
@@ -440,20 +568,20 @@ impl HardwareH264Encoder {
                     .context("IMFTransform::SetInputType(NV12) failed")?;
             }
 
-            // Re-apply GOP size & low latency after media type lock-in (some drivers reset defaults during SetOutputType).
-            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                set_codec_bool(&codec_api, &CODECAPI_AVLowLatencyMode, true);
-                set_codec_u32(&codec_api, &CODECAPI_AVEncMPVGOPSize, fps.max(15));
+            if let Some(ref api) = codec_api {
+                set_codec_bool(api, &CODECAPI_AVLowLatencyMode, true);
+                set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, fps.max(15));
+                set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
             }
 
+            // Respect actual GetOutputStreamInfo flags rather than assuming async always provides samples!
             let out_stream_info = mft
                 .GetOutputStreamInfo(out_stream_id)
                 .unwrap_or_default();
-            let provides_output_samples = is_async
-                || (out_stream_info.dwFlags
-                    & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
-                    != 0;
+            let provides_output_samples = (out_stream_info.dwFlags
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
+                != 0;
             let output_sample_size = out_stream_info.cbSize.max(256 * 1024);
 
             let sequence_header = mft
@@ -478,9 +606,11 @@ impl HardwareH264Encoder {
                 .context("MFT_MESSAGE_NOTIFY_START_OF_STREAM failed")?;
 
             let frame_duration_hns = (HNS_PER_SEC / (fps.max(1) as i64)).max(1);
+            let is_hardware = require_d3d_binding && uses_d3d_surfaces;
 
             Ok(Self {
                 mft,
+                codec_api,
                 event_gen,
                 _dxgi_manager: if uses_d3d_surfaces { dxgi_mgr } else { None },
                 is_async,
@@ -498,6 +628,11 @@ impl HardwareH264Encoder {
                 encoder_name,
                 is_hardware,
                 sequence_header,
+                seq_header_changed: false,
+                pending_packet: None,
+                last_output_pts_hns: None,
+                last_idr_instant: None,
+                shut_down: false,
             })
         }
     }
@@ -525,7 +660,41 @@ impl HardwareH264Encoder {
         &self.sequence_header
     }
 
-    /// Encodes a single NV12 frame at `pts_hns` and drains any ready H.264 packets without blocking.
+    pub fn take_sequence_header_changed(&mut self) -> Option<Vec<u8>> {
+        if self.seq_header_changed {
+            self.seq_header_changed = false;
+            Some(self.sequence_header.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Requests an immediate IDR keyframe on the next input submission (used on epoch start, focus resume, or >1.5s IDR watchdog).
+    pub fn request_keyframe(&self) {
+        if let Some(ref api) = self.codec_api {
+            set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+        }
+    }
+
+    /// Drains ready output packets and updates async `METransformNeedInput` credits BEFORE `GpuScreenCapturer`
+    /// converts a frame, so missing input credit skips GPU conversion cleanly!
+    pub fn poll_ready_packets(&mut self) -> Result<Vec<EncodedPacket>> {
+        let mut ready = Vec::new();
+        if self.is_async {
+            self.poll_async_events(&mut ready)?;
+        }
+        Ok(ready)
+    }
+
+    pub fn has_input_credit(&mut self) -> bool {
+        if !self.is_async {
+            return true;
+        }
+        self.need_input_credits > 0
+    }
+
+    /// Submits an NV12 frame (wrapping GPU slots in `MFCreateTrackedSample` so the slot lease lives
+    /// until NVENC finishes reading it) and harvests any immediately available H.264 packets.
     pub fn encode_frame(
         &mut self,
         frame: CapturedNv12Frame,
@@ -533,18 +702,27 @@ impl HardwareH264Encoder {
     ) -> Result<Vec<EncodedPacket>> {
         let mut packets = Vec::new();
 
+        // Watchdog: if > 1.5s elapsed since last IDR keyframe, request one proactively!
+        if self
+            .last_idr_instant
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+        {
+            self.request_keyframe();
+        }
+
         if self.is_async {
             self.poll_async_events(&mut packets)?;
             if self.need_input_credits == 0 {
-                // Async hardware encoder queue temporarily full; skip pushing this frame rather than stalling capture.
+                // Drop `frame` immediately (releasing its Nv12SlotLease cleanly).
                 return Ok(packets);
             }
             let sample = self.build_input_sample(frame, pts_hns)?;
             unsafe {
-                if self.mft.ProcessInput(self.in_stream_id, &sample, 0).is_ok() {
-                    self.need_input_credits -= 1;
-                }
+                self.mft
+                    .ProcessInput(self.in_stream_id, &sample, 0)
+                    .context("Async H.264 MFT ProcessInput failed")?;
             }
+            self.need_input_credits -= 1;
             self.poll_async_events(&mut packets)?;
         } else {
             let sample = self.build_input_sample(frame, pts_hns)?;
@@ -559,57 +737,98 @@ impl HardwareH264Encoder {
         Ok(packets)
     }
 
-    /// Requests the MFT to flush/drain any remaining in-flight frames (useful during clean shutdown/tests).
+    /// Flushes the one-frame duration-resolver tail packet with nominal frame duration so snapshots include the very latest frame.
+    pub fn flush_pending_tail(&mut self) -> Option<EncodedPacket> {
+        self.pending_packet.take()
+    }
+
+    /// Graceful bounded drain at session stop.
     pub fn drain(&mut self) -> Result<Vec<EncodedPacket>> {
         let mut packets = Vec::new();
         unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream_id as usize);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         }
         if self.is_async {
-            for _ in 0..20 {
+            for _ in 0..15 {
                 let before = packets.len();
                 self.poll_async_events(&mut packets)?;
                 if packets.len() == before {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
         } else {
             self.drain_sync_outputs(&mut packets)?;
         }
+        if let Some(tail) = self.pending_packet.take() {
+            packets.push(tail);
+        }
         Ok(packets)
+    }
+
+    /// Discards any in-flight MFT queue immediately when retiring an epoch and shuts down async MFT threads.
+    pub fn flush_and_shutdown(&mut self) {
+        if self.shut_down {
+            return;
+        }
+        self.shut_down = true;
+        self.need_input_credits = 0;
+        self.pending_packet = None;
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+        }
     }
 
     fn build_input_sample(&self, frame: CapturedNv12Frame, pts_hns: i64) -> Result<IMFSample> {
         unsafe {
-            let sample: IMFSample = MFCreateSample()?;
-            let buffer: IMFMediaBuffer = match frame {
-                CapturedNv12Frame::GpuTexture(tex) if self.uses_d3d_surfaces => {
-                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false)
-                        .context("MFCreateDXGISurfaceBuffer failed")?
-                }
-                CapturedNv12Frame::GpuTexture(_tex) => {
-                    // Fallback software encoder when GPU converter produced a texture:
-                    // (Normally when uses_d3d_surfaces is false on WARP, cpu buffer or black/readback is used;
-                    // allocate an empty NV12 frame only if unreachable without context, or read via DXGI surface lock!)
-                    let dxgi_buf =
-                        MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &_tex, 0, false)?;
-                    dxgi_buf
+            match frame {
+                CapturedNv12Frame::GpuLeased { texture, lease } => {
+                    if !self.uses_d3d_surfaces {
+                        bail!("Cannot feed GPU DXGI texture to MFT without bound IMFDXGIDeviceManager");
+                    }
+                    let buffer: IMFMediaBuffer =
+                        MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)
+                            .context("MFCreateDXGISurfaceBuffer failed")?;
+
+                    let tracked: IMFTrackedSample =
+                        MFCreateTrackedSample().context("MFCreateTrackedSample failed")?;
+                    let sample: IMFSample = tracked
+                        .cast()
+                        .context("IMFTrackedSample cast to IMFSample failed")?;
+
+                    sample.AddBuffer(&buffer)?;
+                    sample.SetSampleTime(pts_hns)?;
+                    sample.SetSampleDuration(self.frame_duration_hns)?;
+
+                    // Arm tracked callback LAST so any earlier error simply drops `lease` normally.
+                    let cb: IMFAsyncCallback = TrackedSlotReleaseCallback {
+                        lease: Mutex::new(Some(lease)),
+                    }
+                    .into();
+                    tracked
+                        .SetAllocator(&cb, None)
+                        .context("IMFTrackedSample::SetAllocator failed")?;
+
+                    Ok(sample)
                 }
                 CapturedNv12Frame::CpuBuffer(bytes) => {
+                    let sample: IMFSample = MFCreateSample()?;
                     let mem_buf = MFCreateMemoryBuffer(bytes.len() as u32)?;
                     let mut dst_ptr: *mut u8 = ptr::null_mut();
                     mem_buf.Lock(&mut dst_ptr, None, None)?;
                     ptr::copy_nonoverlapping(bytes.as_ptr(), dst_ptr, bytes.len());
                     mem_buf.Unlock()?;
                     mem_buf.SetCurrentLength(bytes.len() as u32)?;
-                    mem_buf
+                    sample.AddBuffer(&mem_buf)?;
+                    sample.SetSampleTime(pts_hns)?;
+                    sample.SetSampleDuration(self.frame_duration_hns)?;
+                    Ok(sample)
                 }
-            };
-
-            sample.AddBuffer(&buffer)?;
-            sample.SetSampleTime(pts_hns)?;
-            sample.SetSampleDuration(self.frame_duration_hns)?;
-            Ok(sample)
+            }
         }
     }
 
@@ -622,6 +841,13 @@ impl HardwareH264Encoder {
             loop {
                 match event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                     Ok(event) => {
+                        if let Ok(status) = event.GetStatus()
+                            && status.is_err()
+                        {
+                            return Err(anyhow!(
+                                "Async H.264 MFT emitted error event status: {status:?}"
+                            ));
+                        }
                         let ev_type = event.GetType().unwrap_or(0);
                         if ev_type == METransformNeedInput.0 as u32 {
                             self.need_input_credits += 1;
@@ -630,7 +856,7 @@ impl HardwareH264Encoder {
                         }
                     }
                     Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(_) => break,
+                    Err(e) => return Err(anyhow!("Async H.264 MFT GetEvent failed: {e}")),
                 }
             }
         }
@@ -642,8 +868,6 @@ impl HardwareH264Encoder {
         Ok(())
     }
 
-    /// Calls `ProcessOutput` once. Returns `Ok(true)` if an output or stream change occurred,
-    /// or `Ok(false)` when `MF_E_TRANSFORM_NEED_MORE_INPUT`.
     fn pull_one_output_sample(&mut self, out_packets: &mut Vec<EncodedPacket>) -> Result<bool> {
         unsafe {
             let prealloc_sample = if self.provides_output_samples {
@@ -670,16 +894,22 @@ impl HardwareH264Encoder {
             match res {
                 Ok(()) => {
                     if let Some(sample) = sample_opt
-                        && let Some(pkt) = self.extract_h264_packet(&sample)?
+                        && let Some(raw_pkt) = self.extract_h264_packet(&sample)?
                     {
-                        out_packets.push(pkt);
+                        // Resolve previous frame's exact duration from adjacent PTS difference:
+                        if let Some(mut prev) = self.pending_packet.take() {
+                            let resolved_dur =
+                                (raw_pkt.pts_hns - prev.pts_hns).clamp(1, HNS_PER_SEC);
+                            prev.duration_hns = resolved_dur;
+                            out_packets.push(prev);
+                        }
+                        self.pending_packet = Some(raw_pkt);
                     }
                     Ok(true)
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(false),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                     self.refresh_output_stream_type();
-                    // Note: for async MFTs, MF_E_TRANSFORM_STREAM_CHANGE consumes the METransformHaveOutput event.
                     Ok(!self.is_async)
                 }
                 Err(e) => Err(anyhow!("H.264 ProcessOutput failed: {e}")),
@@ -696,8 +926,9 @@ impl HardwareH264Encoder {
                 && let Ok(attrs) = cur_mt.cast::<IMFAttributes>()
             {
                 let blob = read_attribute_blob(&attrs, &MF_MT_MPEG_SEQUENCE_HEADER);
-                if !blob.is_empty() {
+                if !blob.is_empty() && blob != self.sequence_header {
                     self.sequence_header = blob;
+                    self.seq_header_changed = true;
                 }
             }
         }
@@ -720,21 +951,36 @@ impl HardwareH264Encoder {
             let data: Arc<[u8]> = Arc::from(slice);
             contig.Unlock()?;
 
-            if let Some(hdr) = annex_b_seq_hdr
-                && (self.sequence_header.is_empty() || hdr.len() >= self.sequence_header.len())
-            {
-                self.sequence_header = hdr;
+            // Compare SPS/PPS headers by content (accepting legitimate shorter replacement headers!).
+            if let Some(hdr) = annex_b_seq_hdr {
+                if hdr != self.sequence_header {
+                    self.sequence_header = hdr;
+                    self.seq_header_changed = true;
+                }
             } else if self.sequence_header.is_empty() {
                 self.refresh_output_stream_type();
             }
 
-            let mf_clean_point = sample
+            let pts_hns = sample.GetSampleTime().unwrap_or(0);
+            if let Some(prev_pts) = self.last_output_pts_hns
+                && pts_hns < prev_pts
+            {
+                bail!(
+                    "Unsupported B-frame PTS reordering detected ({pts_hns} < {prev_pts}); zero B-picture contract violated"
+                );
+            }
+            self.last_output_pts_hns = Some(pts_hns);
+
+            let mf_clean = sample
                 .GetUINT32(&MFSampleExtension_CleanPoint)
                 .unwrap_or(0)
                 != 0;
-            let is_keyframe = mf_clean_point || annex_b_idr;
+            // Require real Annex-B IDR (or MF CleanPoint if stream has valid sequence header already):
+            let is_keyframe = annex_b_idr || (mf_clean && !self.sequence_header.is_empty());
+            if is_keyframe {
+                self.last_idr_instant = Some(Instant::now());
+            }
 
-            let pts_hns = sample.GetSampleTime().unwrap_or(0);
             let duration_hns = sample
                 .GetSampleDuration()
                 .unwrap_or(self.frame_duration_hns)
@@ -750,6 +996,12 @@ impl HardwareH264Encoder {
     }
 }
 
+impl Drop for HardwareH264Encoder {
+    fn drop(&mut self) {
+        self.flush_and_shutdown();
+    }
+}
+
 /// Real-time Media Foundation AAC audio encoder (48 kHz, 2-channel, 16-bit PCM -> Raw AAC).
 pub struct AudioAacEncoder {
     mft: IMFTransform,
@@ -758,17 +1010,17 @@ pub struct AudioAacEncoder {
     provides_output_samples: bool,
     output_sample_size: u32,
     codec_config: AudioCodecConfig,
-    next_pts_hns: i64,
+    last_out_pts_hns: Option<i64>,
 }
 
 impl AudioAacEncoder {
     pub fn new(bitrate_bps: u32) -> Result<Self> {
         unsafe {
             let avg_bytes_per_sec = match bitrate_bps {
-                0..=112_000 => 12_000,       // 96 kbps
-                112_001..=144_000 => 16_000, // 128 kbps
-                144_001..=176_000 => 20_000, // 160 kbps
-                _ => 24_000,                 // 192 kbps
+                0..=112_000 => 12_000,
+                112_001..=144_000 => 16_000,
+                144_001..=176_000 => 20_000,
+                _ => 24_000,
             };
 
             let in_info = MFT_REGISTER_TYPE_INFO {
@@ -792,21 +1044,21 @@ impl AudioAacEncoder {
             )
             .context("MFTEnumEx(MFT_CATEGORY_AUDIO_ENCODER) failed")?;
 
-            if count == 0 || activates_ptr.is_null() {
-                return Err(anyhow!("No Media Foundation AAC encoder MFT found"));
-            }
+            // Scope guard guarantees CoTaskMemFree runs even if ActivateObject returns Err!
+            let guard = ActivateArrayGuard {
+                ptr: activates_ptr,
+                count: count as usize,
+            };
+            let activate = guard
+                .as_slice()
+                .first()
+                .and_then(|o| o.as_ref())
+                .context("No Media Foundation AAC encoder MFT found")?;
 
-            let activates_slice = std::slice::from_raw_parts(activates_ptr, count as usize);
-            let mft: IMFTransform = activates_slice[0]
-                .as_ref()
-                .context("Null IMFActivate for AAC")?
+            let mft: IMFTransform = activate
                 .ActivateObject()
                 .context("Failed activating AAC MFT")?;
-
-            for i in 0..(count as usize) {
-                ptr::drop_in_place(activates_ptr.add(i));
-            }
-            CoTaskMemFree(Some(activates_ptr.cast()));
+            drop(guard);
 
             let mut in_ids = [0u32; 1];
             let mut out_ids = [0u32; 1];
@@ -840,7 +1092,7 @@ impl AudioAacEncoder {
             out_mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, TARGET_CHANNELS as u32)?;
             out_mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, TARGET_BITS_PER_SAMPLE as u32)?;
             out_mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes_per_sec)?;
-            out_mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?; // Raw AAC frames for MP4 container
+            out_mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)?;
 
             mft.SetOutputType(out_stream_id, &out_mt, 0)
                 .context("AAC MFT SetOutputType(AAC) failed")?;
@@ -878,7 +1130,7 @@ impl AudioAacEncoder {
                 provides_output_samples,
                 output_sample_size,
                 codec_config,
-                next_pts_hns: 0,
+                last_out_pts_hns: None,
             })
         }
     }
@@ -887,30 +1139,16 @@ impl AudioAacEncoder {
         self.codec_config.clone()
     }
 
-    /// Feeds interleaved 48 kHz stereo i16 PCM frames and drains ready AAC packets.
-    /// `anchor_pts_hns` gently keeps the audio clock aligned with the master capture wall-clock if drifted.
-    pub fn encode_pcm(
+    /// Feeds monotonic 48 kHz stereo `i16` PCM from `AudioSampleGrid` without backward PTS jumps.
+    pub fn encode_grid_pcm(
         &mut self,
         samples_i16: &[i16],
-        anchor_pts_hns: i64,
+        start_pts_hns: i64,
+        duration_hns: i64,
     ) -> Result<Vec<EncodedPacket>> {
-        if samples_i16.is_empty() {
+        if samples_i16.len() < 2 {
             return Ok(Vec::new());
         }
-
-        let frames = samples_i16.len() / (TARGET_CHANNELS as usize);
-        if frames == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Re-anchor if audio clock drifted > 150 ms from master wall-clock (e.g., after pause/resume).
-        if (self.next_pts_hns - anchor_pts_hns).abs() > 1_500_000 {
-            self.next_pts_hns = anchor_pts_hns;
-        }
-
-        let duration_hns = ((frames as i64) * HNS_PER_SEC) / (TARGET_SAMPLE_RATE as i64);
-        let sample_pts = self.next_pts_hns;
-        self.next_pts_hns += duration_hns.max(1);
 
         unsafe {
             let byte_len = std::mem::size_of_val(samples_i16);
@@ -923,7 +1161,7 @@ impl AudioAacEncoder {
 
             let sample = MFCreateSample()?;
             sample.AddBuffer(&mem_buf)?;
-            sample.SetSampleTime(sample_pts)?;
+            sample.SetSampleTime(start_pts_hns.max(0))?;
             sample.SetSampleDuration(duration_hns.max(1))?;
 
             self.mft.ProcessInput(self.in_stream_id, &sample, 0)?;
@@ -962,12 +1200,19 @@ impl AudioAacEncoder {
                                 let slice = std::slice::from_raw_parts(ptr_data, cur_len as usize);
                                 let data: Arc<[u8]> = Arc::from(slice);
                                 contig.Unlock()?;
-                                let pts = s.GetSampleTime().unwrap_or(sample_pts);
-                                // 1024 AAC samples @ 48 kHz = 213,333 hns
+
+                                // 1024 frames @ 48 kHz = 213,333 hns; clamp negative encoder-delay PTS to monotonic >= 0.
+                                let raw_pts = s.GetSampleTime().unwrap_or(start_pts_hns);
                                 let dur = s.GetSampleDuration().unwrap_or(213_333).max(1);
+                                let monotonic_pts = match self.last_out_pts_hns {
+                                    Some(prev_end) => raw_pts.max(prev_end),
+                                    None => raw_pts.max(0),
+                                };
+                                self.last_out_pts_hns = Some(monotonic_pts + dur);
+
                                 packets.push(EncodedPacket {
                                     data,
-                                    pts_hns: pts,
+                                    pts_hns: monotonic_pts,
                                     duration_hns: dur,
                                     is_keyframe: true,
                                 });
@@ -992,7 +1237,6 @@ mod tests {
 
     #[test]
     fn test_inspect_h264_annex_b_idr_and_sps_pps_extraction() {
-        // Construct Annex-B packet: SPS (NAL 7) + PPS (NAL 8) + IDR slice (NAL 5)
         let mut bitstream = Vec::new();
         let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0xAC];
         let pps = [0x00, 0x00, 0x00, 0x01, 0x68, 0xEE, 0x3C, 0x80];
@@ -1009,7 +1253,6 @@ mod tests {
         expected_hdr.extend_from_slice(&pps);
         assert_eq!(hdr, expected_hdr);
 
-        // Non-IDR P-frame slice (NAL 1):
         let p_frame = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11];
         let (is_p_idr, p_hdr) = inspect_h264_annex_b(&p_frame);
         assert!(!is_p_idr);

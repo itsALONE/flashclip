@@ -1,0 +1,415 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Local;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
+use windows_core::HSTRING;
+
+use crate::capture::create_d3d11_device;
+use crate::config::sanitize_game_name;
+use crate::control_window::UiWakeHandle;
+use crate::muxer::mux_snapshot_streaming_to_mp4;
+use crate::ring_buffer::ReplaySnapshot;
+use crate::runtime::{ClipboardStatus, ComThreadGuard, SaveKind, SaveOutcome, UiEvent};
+use crate::transcoder::{
+    is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
+};
+
+static SAVE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Minimum extra disk cushion (32 MiB) required above estimated clip payload before starting a write.
+const MIN_FREE_DISK_CUSHION_BYTES: u64 = 32 * 1024 * 1024;
+
+pub struct SaveJob {
+    pub kind: SaveKind,
+    pub snapshot: ReplaySnapshot,
+    pub output_root: PathBuf,
+    pub clipboard_seq: u32,
+    pub play_chime_on_success: bool,
+}
+
+enum WorkerMsg {
+    Run(Box<SaveJob>),
+    Shutdown,
+}
+
+struct BusyFlagGuard(Arc<AtomicBool>);
+
+impl Drop for BusyFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn check_disk_space_available(dir: &Path, required_bytes: u64) -> Result<()> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("Failed creating output directory {}", dir.display()))?;
+    unsafe {
+        let dir_h = HSTRING::from(dir.as_os_str());
+        let mut free_avail = 0u64;
+        if GetDiskFreeSpaceExW(&dir_h, Some(&mut free_avail), None, None).is_ok() {
+            let needed = required_bytes.saturating_add(MIN_FREE_DISK_CUSHION_BYTES);
+            if free_avail < needed {
+                bail!(
+                    "Insufficient free disk space in {} ({} MiB available, {} MiB required)",
+                    dir.display(),
+                    free_avail / (1024 * 1024),
+                    needed / (1024 * 1024)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Allocates a unique same-directory temporary `*.partial.mp4` path owned exclusively by this save job.
+fn allocate_unique_partial_path(dir: &Path, tag: &str) -> PathBuf {
+    let ts = Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let pid = std::process::id();
+    let seq = SAVE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".clip_{ts}_{tag}_{pid}_{seq}.partial.mp4"))
+}
+
+/// Atomically publishes `partial_path` to a unique final filename in `dir` WITHOUT replacing any pre-existing file!
+pub fn publish_partial_without_overwrite(
+    partial_path: &Path,
+    dir: &Path,
+    stem_base: &str,
+    suffix: &str,
+) -> Result<PathBuf> {
+    unsafe {
+        let src_h = HSTRING::from(partial_path.as_os_str());
+        for disambig in 0..1000u32 {
+            let file_name = if disambig == 0 {
+                format!("{stem_base}{suffix}.mp4")
+            } else {
+                format!("{stem_base}{suffix}_{disambig}.mp4")
+            };
+            let dst = dir.join(file_name);
+            if dst.exists() {
+                continue;
+            }
+            let dst_h = HSTRING::from(dst.as_os_str());
+            // Notice: NO MOVEFILE_REPLACE_EXISTING flag — Win32 guarantees existing files are never overwritten!
+            match MoveFileExW(&src_h, &dst_h, MOVEFILE_WRITE_THROUGH) {
+                Ok(()) => return Ok(dst),
+                Err(_) if dst.exists() => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "Failed publishing {} -> {}",
+                            partial_path.display(),
+                            dst.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    bail!("Exhausted filename disambiguators in {}", dir.display())
+}
+
+/// Executes a `SaveJob` synchronously (used both by the joinable MTA `SaveWorker` and by CLI smoke tests).
+pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Result<SaveOutcome> {
+    let t0 = Instant::now();
+    let game_name = sanitize_game_name(&job.snapshot.game_name);
+    let game_dir = job.output_root.join(&game_name);
+    let stem_base = format!("clip_{}", Local::now().format("%Y%m%d_%H%M%S_%3f"));
+    let expect_audio = job.snapshot.audio_config.is_some();
+
+    match job.kind {
+        SaveKind::FullReplay => {
+            check_disk_space_available(&game_dir, (job.snapshot.total_payload_bytes as u64) + 4_000_000)?;
+            let partial = allocate_unique_partial_path(&game_dir, "full");
+
+            if let Err(e) = mux_snapshot_streaming_to_mp4(job.snapshot, &partial, cancel_flag) {
+                let _ = fs::remove_file(&partial);
+                return Err(e).context("Full Replay MP4 stream-copy mux failed");
+            }
+
+            let probe = match probe_mp4_file(&partial) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&partial);
+                    return Err(e).context("Full Replay MP4 verification probe failed");
+                }
+            };
+            if expect_audio && !probe.has_audio {
+                let _ = fs::remove_file(&partial);
+                bail!("Full Replay MP4 lost expected audio track");
+            }
+
+            let final_master = publish_partial_without_overwrite(&partial, &game_dir, &stem_base, "")?;
+
+            Ok(SaveOutcome {
+                kind: SaveKind::FullReplay,
+                game_name,
+                master_path: Some(final_master),
+                master_bytes: Some(probe.file_bytes),
+                share_path: None,
+                share_bytes: None,
+                share_plan: None,
+                duration_secs: probe.duration_secs,
+                elapsed_ms: t0.elapsed().as_millis(),
+                clipboard: ClipboardStatus::NotRequested,
+                play_chime: job.play_chime_on_success,
+                warning: None,
+            })
+        }
+        SaveKind::QuickDiscord => {
+            let trim_preroll_hns = job.snapshot.trim_preroll_hns;
+            let target_cut_duration_hns = job.snapshot.target_cut_duration_hns;
+            let fallback_dur_secs = job.snapshot.target_cut_duration_secs;
+            let est_bytes = (job.snapshot.total_payload_bytes as u64) + 12_000_000;
+
+            check_disk_space_available(&game_dir, est_bytes)?;
+            let src_partial = allocate_unique_partial_path(&game_dir, "quick_src");
+
+            // 1. Stream-copy short tail intermediate AND immediately drop `job.snapshot` so zero RAM blocks stay pinned during transcode!
+            if let Err(e) = mux_snapshot_streaming_to_mp4(job.snapshot, &src_partial, cancel_flag) {
+                let _ = fs::remove_file(&src_partial);
+                return Err(e).context("Quick Discord intermediate mux failed");
+            }
+
+            let src_probe = match probe_mp4_file(&src_partial) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&src_partial);
+                    return Err(e).context("Quick Discord intermediate MP4 invalid");
+                }
+            };
+
+            // Fast-path reuse: if no IDR preroll trim is needed (<= 1 frame = ~17 ms) AND the finalized short stream-copy
+            // already satisfies `0 < bytes < 9,500,000` with verified audio/video, publish it directly without re-encoding!
+            if trim_preroll_hns <= 170_000
+                && is_valid_discord_file_size(src_probe.file_bytes)
+                && (!expect_audio || src_probe.has_audio)
+            {
+                let final_share = publish_partial_without_overwrite(
+                    &src_partial,
+                    &game_dir,
+                    &stem_base,
+                    "_discord",
+                )?;
+                return Ok(SaveOutcome {
+                    kind: SaveKind::QuickDiscord,
+                    game_name,
+                    master_path: None,
+                    master_bytes: None,
+                    share_path: Some(final_share.clone()),
+                    share_bytes: Some(src_probe.file_bytes),
+                    share_plan: None,
+                    duration_secs: src_probe.duration_secs,
+                    elapsed_ms: t0.elapsed().as_millis(),
+                    clipboard: ClipboardStatus::ReadyToCopy {
+                        path: final_share,
+                        press_seq: job.clipboard_seq,
+                    },
+                    play_chime: job.play_chime_on_success,
+                    warning: None,
+                });
+            }
+
+            // 2. Transcode exact intended `[trim_preroll_hns, trim_preroll_hns + target_cut_duration_hns)` cut to `< 9,500,000` bytes:
+            let discord_partial = allocate_unique_partial_path(&game_dir, "discord");
+            let trim_range = if trim_preroll_hns > 0 {
+                Some((trim_preroll_hns, trim_preroll_hns + target_cut_duration_hns))
+            } else {
+                None
+            };
+            let d3d_dev = create_d3d11_device().ok().map(|(dev, _)| dev);
+
+            let transcode_res = transcode_for_discord_range(
+                &src_partial,
+                &discord_partial,
+                trim_range,
+                fallback_dur_secs,
+                d3d_dev.as_ref(),
+                cancel_flag,
+            );
+
+            match transcode_res {
+                Ok(plan) => {
+                    let probe_res = probe_mp4_file(&discord_partial);
+                    match probe_res {
+                        Ok(d_probe)
+                            if is_valid_discord_file_size(d_probe.file_bytes)
+                                && (!expect_audio || d_probe.has_audio) =>
+                        {
+                            let final_share = publish_partial_without_overwrite(
+                                &discord_partial,
+                                &game_dir,
+                                &stem_base,
+                                "_discord",
+                            )?;
+                            // Clean up owned short intermediate only after final share is safely published!
+                            let _ = fs::remove_file(&src_partial);
+
+                            Ok(SaveOutcome {
+                                kind: SaveKind::QuickDiscord,
+                                game_name,
+                                master_path: None,
+                                master_bytes: None,
+                                share_path: Some(final_share.clone()),
+                                share_bytes: Some(d_probe.file_bytes),
+                                share_plan: Some(plan),
+                                duration_secs: d_probe.duration_secs,
+                                elapsed_ms: t0.elapsed().as_millis(),
+                                clipboard: ClipboardStatus::ReadyToCopy {
+                                    path: final_share,
+                                    press_seq: job.clipboard_seq,
+                                },
+                                play_chime: job.play_chime_on_success,
+                                warning: None,
+                            })
+                        }
+                        other => {
+                            let _ = fs::remove_file(&discord_partial);
+                            let recovery = publish_partial_without_overwrite(
+                                &src_partial,
+                                &game_dir,
+                                &stem_base,
+                                "_recovery",
+                            )
+                            .ok();
+                            let reason = match other {
+                                Ok(p) => format!(
+                                    "Share verification failed (bytes={}, has_audio={})",
+                                    p.file_bytes, p.has_audio
+                                ),
+                                Err(e) => format!("Share verification probe failed: {e:#}"),
+                            };
+                            Err(anyhow!(
+                                "{reason}. Preserved short local recovery clip at {:?}",
+                                recovery
+                            ))
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&discord_partial);
+                    // Preserve usable short original as local recovery clip (never auto-copy oversized substitute!):
+                    let recovery = publish_partial_without_overwrite(
+                        &src_partial,
+                        &game_dir,
+                        &stem_base,
+                        "_recovery",
+                    )
+                    .ok();
+                    Err(anyhow!(
+                        "Discord compression failed ({e:#}). Local recovery clip preserved at {:?}",
+                        recovery
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// Joinable single-flight MTA save worker admitting at most ONE export job at a time.
+pub struct SaveWorker {
+    tx: Sender<WorkerMsg>,
+    busy_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SaveWorker {
+    pub fn spawn(ui_tx: Sender<UiEvent>, wake: Option<UiWakeHandle>) -> Self {
+        let (tx, rx) = bounded::<WorkerMsg>(2);
+        let busy_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+
+        let busy_clone = Arc::clone(&busy_flag);
+        let cancel_clone = Arc::clone(&cancel_flag);
+
+        let handle = thread::Builder::new()
+            .name("flashclip-save-worker".into())
+            .spawn(move || {
+                let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
+                run_save_loop(rx, busy_clone, cancel_clone, ui_tx, wake);
+            })
+            .expect("Failed spawning joinable MTA save worker");
+
+        Self {
+            tx,
+            busy_flag,
+            cancel_flag,
+            handle: Some(handle),
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy_flag.load(Ordering::Acquire)
+    }
+
+    /// Attempts to admit a single save job. Rejects immediately without pinning a second snapshot if already busy!
+    pub fn try_submit(&self, job: SaveJob) -> bool {
+        if self
+            .busy_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.cancel_flag.store(false, Ordering::Release);
+        if self.tx.try_send(WorkerMsg::Run(Box::new(job))).is_err() {
+            self.busy_flag.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
+    pub fn request_cancel_active(&self) {
+        self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    pub fn shutdown_and_join(&mut self, cancel_in_flight: bool) {
+        if cancel_in_flight {
+            self.cancel_flag.store(true, Ordering::Release);
+        }
+        let _ = self.tx.send(WorkerMsg::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for SaveWorker {
+    fn drop(&mut self) {
+        self.shutdown_and_join(false);
+    }
+}
+
+fn run_save_loop(
+    rx: Receiver<WorkerMsg>,
+    busy_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    ui_tx: Sender<UiEvent>,
+    wake: Option<UiWakeHandle>,
+) {
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            WorkerMsg::Shutdown => break,
+            WorkerMsg::Run(job) => {
+                let outcome_res = {
+                    let _busy_guard = BusyFlagGuard(Arc::clone(&busy_flag));
+                    execute_save_job(*job, Some(&cancel_flag))
+                        .map(Box::new)
+                        .map_err(|e| format!("{e:#}"))
+                };
+                let _ = ui_tx.send(UiEvent::SaveCompleted(outcome_res));
+                if let Some(ref w) = wake {
+                    w.wake();
+                }
+            }
+        }
+    }
+}

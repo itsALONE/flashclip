@@ -1,61 +1,393 @@
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, POINT};
+use windows::Win32::Foundation::{HMODULE, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
     D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
-use windows::Win32::Graphics::Gdi::{
-    HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-use windows_core::Interface;
+use windows_core::{ HRESULT, IInspectable, Interface };
 
-const NV12_POOL_LEN: usize = 4;
+use crate::config::OutputPreset;
+use crate::display::{DisplayCandidate, compute_output_dimensions};
 
-/// Output of a GPU screen capture tick: either a GPU-resident NV12 D3D11 texture
-/// (zero CPU readback) or a CPU NV12 plane buffer fallback if D3D11 VideoProcessor is unavailable.
+pub const NV12_SLOT_COUNT: usize = 6;
+
+/// Thread-safe, epoch-tagged lease table preventing `VideoProcessorBlt` from ever overwriting
+/// an NV12 texture slot while an asynchronous hardware MFT (`IMFTrackedSample`) or static-frame cache still holds a lease.
+#[derive(Debug)]
+pub struct SlotLeaseTable {
+    active_epoch: AtomicU64,
+    leases: [AtomicU32; NV12_SLOT_COUNT],
+    cursor: AtomicU32,
+}
+
+impl SlotLeaseTable {
+    pub fn new(epoch: u64) -> Arc<Self> {
+        Arc::new(Self {
+            active_epoch: AtomicU64::new(epoch),
+            leases: std::array::from_fn(|_| AtomicU32::new(0)),
+            cursor: AtomicU32::new(0),
+        })
+    }
+
+    pub fn active_epoch(&self) -> u64 {
+        self.active_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn invalidate_epoch(&self, next_epoch: u64) {
+        self.active_epoch.store(next_epoch, Ordering::Release);
+    }
+
+    pub fn slot_lease_count(&self, slot_idx: usize) -> u32 {
+        self.leases[slot_idx].load(Ordering::Acquire)
+    }
+
+    /// Finds an unleased slot (`leases[idx] == 0`) for a fresh `VideoProcessorBlt` write and acquires 1 lease.
+    pub fn try_acquire_writable_slot(self: &Arc<Self>, epoch: u64) -> Option<Nv12SlotLease> {
+        if self.active_epoch() != epoch {
+            return None;
+        }
+        let start = (self.cursor.fetch_add(1, Ordering::Relaxed) as usize) % NV12_SLOT_COUNT;
+        for offset in 0..NV12_SLOT_COUNT {
+            let idx = (start + offset) % NV12_SLOT_COUNT;
+            if self.leases[idx]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(Nv12SlotLease {
+                    table: Arc::clone(self),
+                    epoch,
+                    slot_idx: idx,
+                });
+            }
+        }
+        None
+    }
+
+    /// Adds a concurrent read lease onto an already-populated slot (used for zero-blit static-screen duplicate submissions).
+    pub fn try_clone_read_lease(self: &Arc<Self>, existing: &Nv12SlotLease) -> Option<Nv12SlotLease> {
+        if self.active_epoch() != existing.epoch {
+            return None;
+        }
+        let idx = existing.slot_idx;
+        let mut cur = self.leases[idx].load(Ordering::Acquire);
+        loop {
+            if cur == 0 {
+                return None;
+            }
+            let next = cur.checked_add(1)?;
+            match self.leases[idx].compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(Nv12SlotLease {
+                        table: Arc::clone(self),
+                        epoch: existing.epoch,
+                        slot_idx: idx,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release_raw(&self, slot_idx: usize) {
+        if slot_idx < NV12_SLOT_COUNT {
+            let prev = self.leases[slot_idx].fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev >= 1, "NV12 slot lease underflow");
+        }
+    }
+}
+
+/// RAII lease token for a single NV12 texture slot; releasing the last token makes the slot eligible for `VideoProcessorBlt` again.
+#[derive(Debug)]
+pub struct Nv12SlotLease {
+    table: Arc<SlotLeaseTable>,
+    epoch: u64,
+    slot_idx: usize,
+}
+
+impl Nv12SlotLease {
+    pub fn slot_idx(&self) -> usize {
+        self.slot_idx
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+impl Drop for Nv12SlotLease {
+    fn drop(&mut self) {
+        self.table.release_raw(self.slot_idx);
+    }
+}
+
+/// Frame payload handed to `HardwareH264Encoder`, carrying its GPU `Nv12SlotLease` so the MFT's
+/// `IMFTrackedSample` keeps the slot locked until NVENC finishes reading the texture.
+#[derive(Debug)]
 pub enum CapturedNv12Frame {
-    GpuTexture(ID3D11Texture2D),
+    GpuLeased {
+        texture: ID3D11Texture2D,
+        lease: Nv12SlotLease,
+    },
     CpuBuffer(Vec<u8>),
 }
 
+#[derive(Debug)]
+pub enum AcquireFrameOutcome {
+    /// Fresh DWM frame converted on GPU (or reused from read-leased static cache).
+    Frame {
+        frame: CapturedNv12Frame,
+        qpc_hns: i64,
+        is_duplicate: bool,
+    },
+    /// No initial frame has arrived yet from WGC during session warm-up.
+    WarmingEmpty,
+    /// All NV12 texture slots are currently leased by in-flight encoder inputs; tick skipped safely before conversion.
+    DroppedNoFreeSlot,
+    /// WGC source resized in a way that changed output encoder dimensions; caller must advance epoch & recreate encoder.
+    OutputDimensionsChanged {
+        new_src_w: u32,
+        new_src_h: u32,
+        new_out_w: u32,
+        new_out_h: u32,
+    },
+    /// `GraphicsCaptureItem::Closed` fired (monitor unplugged, mode switch, or permission revoked).
+    ItemClosed,
+    /// Fatal D3D11 device removal/reset requiring full pipeline retirement and backoff recovery.
+    DeviceLost { hr: HRESULT, reason_hr: HRESULT },
+}
+
+/// RAII guard guaranteeing `Direct3D11CaptureFrame::Close()` on every code path, including early resize/error returns.
+struct WgcFrameGuard(Option<Direct3D11CaptureFrame>);
+
+impl WgcFrameGuard {
+    fn new(f: Direct3D11CaptureFrame) -> Self {
+        Self(Some(f))
+    }
+
+    fn get(&self) -> &Direct3D11CaptureFrame {
+        self.0.as_ref().expect("WgcFrameGuard already closed")
+    }
+
+    fn close_now(&mut self) {
+        if let Some(f) = self.0.take() {
+            let _ = f.Close();
+        }
+    }
+}
+
+impl Drop for WgcFrameGuard {
+    fn drop(&mut self) {
+        self.close_now();
+    }
+}
+
+pub struct AdapterD3dContext {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+    pub adapter_luid: LUID,
+    pub adapter_name: String,
+}
+
+fn find_dxgi_adapter_for_monitor(
+    target_hmonitor: HMONITOR,
+    fallback_luid: LUID,
+) -> Result<(IDXGIAdapter1, LUID, String)> {
+    unsafe {
+        let factory: IDXGIFactory1 =
+            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+
+        let mut first_hw_adapter: Option<(IDXGIAdapter1, LUID, String)> = None;
+        let mut luid_match: Option<(IDXGIAdapter1, LUID, String)> = None;
+
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end])
+                .trim()
+                .to_string();
+
+            // DXGI_ADAPTER_FLAG_SOFTWARE == 2
+            let is_software = (desc.Flags & 2) != 0;
+            if !is_software && first_hw_adapter.is_none() {
+                first_hw_adapter = Some((adapter.clone(), desc.AdapterLuid, name.clone()));
+            }
+            if (fallback_luid.LowPart != 0 || fallback_luid.HighPart != 0)
+                && desc.AdapterLuid == fallback_luid
+                && luid_match.is_none()
+            {
+                luid_match = Some((adapter.clone(), desc.AdapterLuid, name.clone()));
+            }
+
+            if !target_hmonitor.0.is_null() {
+                let mut out_idx = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                    out_idx += 1;
+                    if let Ok(out_desc) = output.GetDesc()
+                        && out_desc.Monitor == target_hmonitor
+                    {
+                        return Ok((adapter, desc.AdapterLuid, name));
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = luid_match {
+            return Ok(m);
+        }
+        if let Some(hw) = first_hw_adapter {
+            return Ok(hw);
+        }
+
+        bail!("No hardware DXGI adapter found on system")
+    }
+}
+
+/// Creates a multithread-protected hardware D3D11 device bound to the exact DXGI adapter driving `target_hmonitor`.
+/// Never silently degrades into software WARP during normal GPU capture.
+pub fn create_d3d11_device_for_display(
+    target_hmonitor: HMONITOR,
+    fallback_luid: LUID,
+) -> Result<AdapterD3dContext> {
+    unsafe {
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+        let mut actual_fl = D3D_FEATURE_LEVEL::default();
+
+        let (adapter_luid, adapter_name) =
+            if let Ok((adapter1, luid, name)) =
+                find_dxgi_adapter_for_monitor(target_hmonitor, fallback_luid)
+            {
+                let base_adapter: IDXGIAdapter = adapter1.cast()?;
+                D3D11CreateDevice(
+                    &base_adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE(ptr::null_mut()),
+                    flags,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    Some(&mut actual_fl),
+                    Some(&mut context_opt),
+                )
+                .or_else(|_| {
+                    D3D11CreateDevice(
+                        &base_adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        HMODULE(ptr::null_mut()),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        Some(&mut actual_fl),
+                        Some(&mut context_opt),
+                    )
+                })
+                .with_context(|| format!("D3D11CreateDevice failed on adapter '{name}'"))?;
+                (luid, name)
+            } else {
+                D3D11CreateDevice(
+                    None::<&IDXGIAdapter>,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE(ptr::null_mut()),
+                    flags,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    Some(&mut actual_fl),
+                    Some(&mut context_opt),
+                )
+                .context("Hardware D3D11CreateDevice failed")?;
+                (LUID::default(), "Default Hardware Adapter".to_string())
+            };
+
+        let device = device_opt.context("D3D11CreateDevice returned null device")?;
+        let context = context_opt.context("D3D11CreateDevice returned null context")?;
+
+        // Enable and verify D3D11 multithread protection required for WGC FreeThreaded + async MF sharing.
+        let mt: ID3D11Multithread = context
+            .cast()
+            .or_else(|_| device.cast())
+            .context("D3D11 device/context missing ID3D11Multithread")?;
+        let _ = mt.SetMultithreadProtected(true);
+        if !mt.GetMultithreadProtected().as_bool() {
+            bail!("ID3D11Multithread::GetMultithreadProtected returned false after enabling");
+        }
+
+        Ok(AdapterD3dContext {
+            device,
+            context,
+            adapter_luid,
+            adapter_name,
+        })
+    }
+}
+
+/// Convenience helper for standalone export/transcode worker D3D11 hardware acceleration.
+pub fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let ctx = create_d3d11_device_for_display(HMONITOR(ptr::null_mut()), LUID::default())?;
+    Ok((ctx.device, ctx.context))
+}
+
 struct GpuNv12Converter {
-    video_device: ID3D11VideoDevice,
+    _video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
-    enumerator: ID3D11VideoProcessorEnumerator,
+    _enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     staging_bgra: ID3D11Texture2D,
     input_view: ID3D11VideoProcessorInputView,
-    nv12_pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
-    pool_idx: usize,
+    nv12_slots: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     in_width: u32,
     in_height: u32,
 }
@@ -81,13 +413,13 @@ impl GpuNv12Converter {
             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL {
-                    Numerator: fps,
+                    Numerator: fps.max(1),
                     Denominator: 1,
                 },
                 InputWidth: in_width,
                 InputHeight: in_height,
                 OutputFrameRate: DXGI_RATIONAL {
-                    Numerator: fps,
+                    Numerator: fps.max(1),
                     Denominator: 1,
                 },
                 OutputWidth: out_width,
@@ -101,6 +433,44 @@ impl GpuNv12Converter {
             let processor = video_device
                 .CreateVideoProcessor(&enumerator, 0)
                 .context("CreateVideoProcessor failed")?;
+
+            // Explicit source, destination, and output target rectangles for single-pass scaling + color conversion:
+            let src_rect = RECT {
+                left: 0,
+                top: 0,
+                right: (in_width & !1) as i32,
+                bottom: (in_height & !1) as i32,
+            };
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: out_width as i32,
+                bottom: out_height as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+
+            // Explicit SDR RGB Full (0..255) -> Studio Limited BT.709 (16..235) NV12 color space:
+            if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            } else {
+                // Bitfield fallback: Usage=0, RGB_Range=0 (Full), YCbCr_Matrix=1 (BT.709), Nominal_Range=1 (16..235)
+                let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 };
+                let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1 << 2) | (1 << 4),
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
 
             let bgra_desc = D3D11_TEXTURE2D_DESC {
                 Width: in_width,
@@ -142,8 +512,8 @@ impl GpuNv12Converter {
                 .context("CreateVideoProcessorInputView failed")?;
             let input_view = input_view_opt.context("Null VideoProcessorInputView")?;
 
-            let mut nv12_pool = Vec::with_capacity(NV12_POOL_LEN);
-            for _ in 0..NV12_POOL_LEN {
+            let mut nv12_slots = Vec::with_capacity(NV12_SLOT_COUNT);
+            for _ in 0..NV12_SLOT_COUNT {
                 let nv12_desc = D3D11_TEXTURE2D_DESC {
                     Width: out_width,
                     Height: out_height,
@@ -162,8 +532,8 @@ impl GpuNv12Converter {
                 let mut nv12_tex_opt = None;
                 device
                     .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt))
-                    .context("Failed creating NV12 output pool texture")?;
-                let nv12_tex = nv12_tex_opt.context("Null NV12 texture")?;
+                    .context("Failed creating NV12 slot texture")?;
+                let nv12_tex = nv12_tex_opt.context("Null NV12 slot texture")?;
 
                 let mut vpov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -181,35 +551,33 @@ impl GpuNv12Converter {
                     )
                     .context("CreateVideoProcessorOutputView failed")?;
                 let out_view = out_view_opt.context("Null VideoProcessorOutputView")?;
-                nv12_pool.push((nv12_tex, out_view));
+                nv12_slots.push((nv12_tex, out_view));
             }
 
             Ok(Self {
-                video_device,
+                _video_device: video_device,
                 video_context,
-                enumerator,
+                _enumerator: enumerator,
                 processor,
                 staging_bgra,
                 input_view,
-                nv12_pool,
-                pool_idx: 0,
+                nv12_slots,
                 in_width,
                 in_height,
             })
         }
     }
 
-    fn convert(
-        &mut self,
+    fn blit_into_leased_slot(
+        &self,
         context: &ID3D11DeviceContext,
         src_bgra: &ID3D11Texture2D,
+        slot_idx: usize,
     ) -> Result<ID3D11Texture2D> {
-        let _ = (&self.video_device, &self.enumerator);
         unsafe {
             context.CopySubresourceRegion(&self.staging_bgra, 0, 0, 0, 0, src_bgra, 0, None);
 
-            let (nv12_tex, out_view) = &self.nv12_pool[self.pool_idx];
-            self.pool_idx = (self.pool_idx + 1) % self.nv12_pool.len();
+            let (nv12_tex, out_view) = &self.nv12_slots[slot_idx];
 
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -228,82 +596,16 @@ impl GpuNv12Converter {
             Ok(nv12_tex.clone())
         }
     }
-}
 
-/// Creates a multithread-protected hardware D3D11 device suitable for WGC + Media Foundation NVENC.
-pub fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
-    unsafe {
-        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
-        let mut device_opt: Option<ID3D11Device> = None;
-        let mut context_opt: Option<ID3D11DeviceContext> = None;
-        let mut actual_fl = D3D_FEATURE_LEVEL::default();
-
-        let video_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        let attempt = D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE(ptr::null_mut()),
-            video_flags,
-            Some(&feature_levels),
-            D3D11_SDK_VERSION,
-            Some(&mut device_opt),
-            Some(&mut actual_fl),
-            Some(&mut context_opt),
-        );
-
-        if attempt.is_err() {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE(ptr::null_mut()),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                Some(&mut actual_fl),
-                Some(&mut context_opt),
-            )
-            .or_else(|_| {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_WARP,
-                    HMODULE(ptr::null_mut()),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    Some(&mut actual_fl),
-                    Some(&mut context_opt),
-                )
-            })
-            .context("D3D11CreateDevice failed for both HARDWARE and WARP")?;
-        }
-
-        let device = device_opt.context("D3D11CreateDevice returned null device")?;
-        let context = context_opt.context("D3D11CreateDevice returned null context")?;
-
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
-
-        Ok((device, context))
-    }
-}
-
-fn select_active_monitor() -> HMONITOR {
-    unsafe {
-        let fg: HWND = GetForegroundWindow();
-        if !fg.0.is_null() {
-            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
-            if !mon.0.is_null() {
-                return mon;
-            }
-        }
-        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    fn texture_for_slot(&self, slot_idx: usize) -> ID3D11Texture2D {
+        self.nv12_slots[slot_idx].0.clone()
     }
 }
 
 fn create_capture_item_for_monitor(hmonitor: HMONITOR) -> Result<GraphicsCaptureItem> {
+    if hmonitor.0.is_null() {
+        bail!("Cannot create GraphicsCaptureItem for null HMONITOR");
+    }
     unsafe {
         let interop: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
@@ -325,28 +627,43 @@ fn extract_d3d11_texture(surface: &IDirect3DSurface) -> Result<ID3D11Texture2D> 
     }
 }
 
-/// Real-time 60 FPS GPU screen capturer powered by `Windows.Graphics.Capture` + `Direct3D 11`.
+fn is_device_lost_hr(hr: HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED
+        || hr == DXGI_ERROR_DEVICE_RESET
+        || hr == DXGI_ERROR_DEVICE_HUNG
+}
+
+/// Real-time GPU screen capturer bound to an explicitly resolved `DisplayCandidate` with leased NV12 slots.
 pub struct GpuScreenCapturer {
+    epoch: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     winrt_device: IDirect3DDevice,
-    _item: GraphicsCaptureItem,
+    item: GraphicsCaptureItem,
+    closed_token: Option<i64>,
+    item_closed: Arc<AtomicBool>,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
+    output_preset: OutputPreset,
+    src_width: u32,
+    src_height: u32,
     out_width: u32,
     out_height: u32,
     fps: u32,
-    gpu_converter: Option<GpuNv12Converter>,
-    cpu_staging_tex: Option<ID3D11Texture2D>,
-    last_nv12_gpu: Option<ID3D11Texture2D>,
-    last_nv12_cpu: Option<Vec<u8>>,
+    lease_table: Arc<SlotLeaseTable>,
+    gpu_converter: GpuNv12Converter,
+    /// Read-leased handle to the most recently converted NV12 slot so static scenes reuse it with zero blit and zero overwrite risk.
+    cached_static_slot: Option<(Nv12SlotLease, i64)>,
 }
 
 impl GpuScreenCapturer {
     pub fn new(
+        epoch: u64,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        display: &DisplayCandidate,
+        output_preset: OutputPreset,
         fps: u32,
         capture_cursor: bool,
     ) -> Result<Self> {
@@ -360,24 +677,31 @@ impl GpuScreenCapturer {
                 .cast()
                 .context("Failed casting WinRT D3D device to IDirect3DDevice")?;
 
-            let monitor = select_active_monitor();
-            if monitor.0.is_null() {
-                return Err(anyhow!("No active display monitor found"));
-            }
-
-            let item = create_capture_item_for_monitor(monitor)?;
+            let item = create_capture_item_for_monitor(display.hmonitor())?;
             let raw_size = item.Size().context("GraphicsCaptureItem::Size failed")?;
-            if raw_size.Width <= 0 || raw_size.Height <= 0 {
-                return Err(anyhow!(
-                    "Invalid capture dimensions: {}x{}",
+            if raw_size.Width < 64 || raw_size.Height < 64 {
+                bail!(
+                    "Invalid capture monitor dimensions: {}x{}",
                     raw_size.Width,
                     raw_size.Height
-                ));
+                );
             }
 
-            // H.264 NV12 requires even dimensions.
-            let out_width = ((raw_size.Width as u32) & !1).max(64);
-            let out_height = ((raw_size.Height as u32) & !1).max(64);
+            let src_width = raw_size.Width as u32;
+            let src_height = raw_size.Height as u32;
+            let (out_width, out_height) =
+                compute_output_dimensions(src_width, src_height, output_preset)?;
+
+            let item_closed = Arc::new(AtomicBool::new(false));
+            let closed_flag = Arc::clone(&item_closed);
+            let closed_token = item
+                .Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+                    move |_, _| {
+                        closed_flag.store(true, Ordering::Release);
+                        Ok(())
+                    },
+                ))
+                .ok();
 
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
@@ -391,45 +715,55 @@ impl GpuScreenCapturer {
                 .CreateCaptureSession(&item)
                 .context("CreateCaptureSession failed")?;
 
-            // Disable yellow capture border where supported on Windows 11 without elevation.
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
 
             let gpu_converter = GpuNv12Converter::new(
                 &device,
                 &context,
-                raw_size.Width as u32,
-                raw_size.Height as u32,
+                src_width,
+                src_height,
                 out_width,
                 out_height,
                 fps,
             )
-            .ok();
+            .context("Hardware D3D11 VideoProcessor NV12 initialization failed")?;
+
+            let lease_table = SlotLeaseTable::new(epoch);
 
             session
                 .StartCapture()
                 .context("GraphicsCaptureSession::StartCapture failed")?;
 
             Ok(Self {
+                epoch,
                 device,
                 context,
                 winrt_device,
-                _item: item,
+                item,
+                closed_token,
+                item_closed,
                 frame_pool,
                 session,
                 pool_size: raw_size,
+                output_preset,
+                src_width,
+                src_height,
                 out_width,
                 out_height,
                 fps,
+                lease_table,
                 gpu_converter,
-                cpu_staging_tex: None,
-                last_nv12_gpu: None,
-                last_nv12_cpu: None,
+                cached_static_slot: None,
             })
         }
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
+    pub fn source_dimensions(&self) -> (u32, u32) {
+        (self.src_width, self.src_height)
+    }
+
+    pub fn output_dimensions(&self) -> (u32, u32) {
         (self.out_width, self.out_height)
     }
 
@@ -437,59 +771,115 @@ impl GpuScreenCapturer {
         &self.device
     }
 
-    /// Polls `Direct3D11CaptureFramePool` for the freshest composed DWM frame, converts BGRA -> NV12
-    /// on the GPU (or reuses the last converted NV12 surface when the desktop is static).
-    pub fn acquire_next_nv12_frame(&mut self) -> Result<Option<CapturedNv12Frame>> {
-        let mut latest_frame = None;
-        // Drain up to 4 queued frames so we always encode the lowest-latency frame.
+    pub fn lease_table(&self) -> &Arc<SlotLeaseTable> {
+        &self.lease_table
+    }
+
+    /// Drains the bounded WGC frame queue to the freshest frame, enforces resize safety (closing any frame
+    /// BEFORE `Recreate`), checks NV12 slot leases BEFORE running GPU conversion, and returns an `AcquireFrameOutcome`.
+    pub fn poll_frame(&mut self, now_qpc_hns: i64) -> Result<AcquireFrameOutcome> {
+        if self.item_closed.load(Ordering::Acquire) {
+            return Ok(AcquireFrameOutcome::ItemClosed);
+        }
+
+        let mut latest_guard: Option<WgcFrameGuard> = None;
         for _ in 0..4 {
             match self.frame_pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    if let Some(prev) = latest_frame.replace(frame) {
-                        let _ = prev.Close();
+                    // Close superseded frame immediately so WGC's 2-buffer pool never stalls!
+                    if let Some(mut prev) = latest_guard.replace(WgcFrameGuard::new(frame)) {
+                        prev.close_now();
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    let hr = e.code();
+                    // `windows_core::imp::from_abi` returns `HRESULT(0)` (`Error::empty()`) when `TryGetNextFrame` succeeds with a null pointer (empty queue).
+                    if hr == HRESULT(0) {
+                        break;
+                    }
+                    if is_device_lost_hr(hr) {
+                        let reason: HRESULT = unsafe { self.device.GetDeviceRemovedReason() }.into();
+                        return Ok(AcquireFrameOutcome::DeviceLost {
+                            hr,
+                            reason_hr: reason,
+                        });
+                    }
+                    return Err(anyhow!("TryGetNextFrame failed with HRESULT {hr:?}: {e}"));
+                }
             }
         }
 
-        if let Some(frame) = latest_frame {
-            let content_size = frame.ContentSize().unwrap_or(self.pool_size);
-            if content_size.Width > 0
-                && content_size.Height > 0
-                && (content_size.Width != self.pool_size.Width
-                    || content_size.Height != self.pool_size.Height)
+        if let Some(mut frame_guard) = latest_guard {
+            let content_size = frame_guard.get().ContentSize().unwrap_or(self.pool_size);
+
+            // Handle dynamic resize cleanly: NEVER process mismatched texture and ALWAYS close frame before `Recreate`!
+            if content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height
             {
+                frame_guard.close_now();
+                self.cached_static_slot = None;
+
+                if content_size.Width < 64 || content_size.Height < 64 {
+                    // Transient minimized/zero-dimension state: wait out cleanly.
+                    return Ok(AcquireFrameOutcome::WarmingEmpty);
+                }
+
+                let new_src_w = content_size.Width as u32;
+                let new_src_h = content_size.Height as u32;
+                let (new_out_w, new_out_h) =
+                    compute_output_dimensions(new_src_w, new_src_h, self.output_preset)?;
+
+                if new_out_w != self.out_width || new_out_h != self.out_height {
+                    return Ok(AcquireFrameOutcome::OutputDimensionsChanged {
+                        new_src_w,
+                        new_src_h,
+                        new_out_w,
+                        new_out_h,
+                    });
+                }
+
+                self.frame_pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        content_size,
+                    )
+                    .context("Direct3D11CaptureFramePool::Recreate failed after resize")?;
+
                 self.pool_size = content_size;
-                let _ = self.frame_pool.Recreate(
-                    &self.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    content_size,
-                );
+                self.src_width = new_src_w;
+                self.src_height = new_src_h;
                 self.gpu_converter = GpuNv12Converter::new(
                     &self.device,
                     &self.context,
-                    content_size.Width as u32,
-                    content_size.Height as u32,
+                    new_src_w,
+                    new_src_h,
                     self.out_width,
                     self.out_height,
                     self.fps,
-                )
-                .ok();
-                self.cpu_staging_tex = None;
+                )?;
+                return Ok(AcquireFrameOutcome::WarmingEmpty);
             }
 
-            let surface = frame.Surface().context("CaptureFrame::Surface failed")?;
+            let frame_qpc_hns = frame_guard
+                .get()
+                .SystemRelativeTime()
+                .map(|ts| ts.duration)
+                .unwrap_or(now_qpc_hns);
+
+            let surface = frame_guard
+                .get()
+                .Surface()
+                .context("CaptureFrame::Surface failed")?;
             let src_tex = extract_d3d11_texture(&surface)?;
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut src_desc) };
-
-            // Ensure converter input matches actual surface texture dimensions.
-            if let Some(conv) = &self.gpu_converter
-                && (conv.in_width != src_desc.Width || conv.in_height != src_desc.Height)
+            if src_desc.Width != self.gpu_converter.in_width
+                || src_desc.Height != self.gpu_converter.in_height
             {
+                self.cached_static_slot = None;
                 self.gpu_converter = GpuNv12Converter::new(
                     &self.device,
                     &self.context,
@@ -498,129 +888,92 @@ impl GpuScreenCapturer {
                     self.out_width,
                     self.out_height,
                     self.fps,
-                )
-                .ok();
+                )?;
             }
 
-            let converted_gpu = if let Some(conv) = &mut self.gpu_converter {
-                conv.convert(&self.context, &src_tex).ok()
-            } else {
-                None
+            // Release our static-cache read lease BEFORE searching for a writable slot so it can be recycled if NVENC is also done with it!
+            let prev_cached = self.cached_static_slot.take();
+
+            let Some(write_lease) = self.lease_table.try_acquire_writable_slot(self.epoch) else {
+                // Restore previous static cache if all other 5 slots were busy in NVENC, and skip conversion!
+                self.cached_static_slot = prev_cached;
+                frame_guard.close_now();
+                return Ok(AcquireFrameOutcome::DroppedNoFreeSlot);
             };
+            drop(prev_cached);
 
-            let _ = frame.Close();
+            let slot_idx = write_lease.slot_idx();
+            let blit_res = self
+                .gpu_converter
+                .blit_into_leased_slot(&self.context, &src_tex, slot_idx);
+            frame_guard.close_now();
 
-            if let Some(nv12_tex) = converted_gpu {
-                self.last_nv12_gpu = Some(nv12_tex.clone());
-                return Ok(Some(CapturedNv12Frame::GpuTexture(nv12_tex)));
+            match blit_res {
+                Ok(nv12_tex) => {
+                    // Retain a concurrent read lease for static-desktop frame repetition, and hand `write_lease` to the encoder!
+                    if let Some(cache_lease) = self.lease_table.try_clone_read_lease(&write_lease) {
+                        self.cached_static_slot = Some((cache_lease, frame_qpc_hns));
+                    }
+                    return Ok(AcquireFrameOutcome::Frame {
+                        frame: CapturedNv12Frame::GpuLeased {
+                            texture: nv12_tex,
+                            lease: write_lease,
+                        },
+                        qpc_hns: frame_qpc_hns,
+                        is_duplicate: false,
+                    });
+                }
+                Err(e) => {
+                    let reason_res = unsafe { self.device.GetDeviceRemovedReason() };
+                    if reason_res.is_err() {
+                        let reason_hr: HRESULT = reason_res.into();
+                        return Ok(AcquireFrameOutcome::DeviceLost {
+                            hr: reason_hr,
+                            reason_hr,
+                        });
+                    }
+                    return Err(e);
+                }
             }
-
-            // CPU staging fallback if D3D11 VideoProcessor was unavailable on a software adapter.
-            let nv12_bytes = self.convert_bgra_to_nv12_cpu_fallback(&src_tex, &src_desc)?;
-            self.last_nv12_cpu = Some(nv12_bytes.clone());
-            return Ok(Some(CapturedNv12Frame::CpuBuffer(nv12_bytes)));
         }
 
-        // Static screen (no dirty DWM frame): reuse last NV12 frame to maintain smooth 60 FPS CFR.
-        if let Some(tex) = &self.last_nv12_gpu {
-            return Ok(Some(CapturedNv12Frame::GpuTexture(tex.clone())));
-        }
-        if let Some(buf) = &self.last_nv12_cpu {
-            return Ok(Some(CapturedNv12Frame::CpuBuffer(buf.clone())));
-        }
-
-        Ok(None)
-    }
-
-    fn convert_bgra_to_nv12_cpu_fallback(
-        &mut self,
-        src_tex: &ID3D11Texture2D,
-        src_desc: &D3D11_TEXTURE2D_DESC,
-    ) -> Result<Vec<u8>> {
-        unsafe {
-            let need_recreate = self.cpu_staging_tex.as_ref().is_none_or(|tex| {
-                let mut d = D3D11_TEXTURE2D_DESC::default();
-                tex.GetDesc(&mut d);
-                d.Width != src_desc.Width || d.Height != src_desc.Height
-            });
-
-            if need_recreate {
-                let staging_desc = D3D11_TEXTURE2D_DESC {
-                    Width: src_desc.Width,
-                    Height: src_desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
+        // Empty WGC queue (static scene): submit an additional read lease on the cached NV12 slot with ZERO GPU blit!
+        if let Some((ref cached_lease, _orig_qpc)) = self.cached_static_slot {
+            if let Some(dup_lease) = self.lease_table.try_clone_read_lease(cached_lease) {
+                let tex = self.gpu_converter.texture_for_slot(dup_lease.slot_idx());
+                return Ok(AcquireFrameOutcome::Frame {
+                    frame: CapturedNv12Frame::GpuLeased {
+                        texture: tex,
+                        lease: dup_lease,
                     },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut tex_opt = None;
-                self.device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut tex_opt))
-                    .context("Failed creating CPU staging texture")?;
-                self.cpu_staging_tex = tex_opt;
+                    qpc_hns: now_qpc_hns,
+                    is_duplicate: true,
+                });
+            } else {
+                return Ok(AcquireFrameOutcome::DroppedNoFreeSlot);
             }
-
-            let staging = self.cpu_staging_tex.as_ref().unwrap();
-            self.context.CopyResource(staging, src_tex);
-
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .context("Failed mapping staging texture")?;
-
-            let w = self.out_width as usize;
-            let h = self.out_height as usize;
-            let copy_w = w.min(src_desc.Width as usize);
-            let copy_h = h.min(src_desc.Height as usize);
-            let pitch = mapped.RowPitch as usize;
-            let src_slice = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * copy_h);
-
-            let y_size = w * h;
-            let mut nv12 = vec![0u8; y_size + y_size / 2];
-            let (y_plane, uv_plane) = nv12.split_at_mut(y_size);
-            uv_plane.fill(128);
-
-            for y in 0..copy_h {
-                let row = &src_slice[y * pitch..y * pitch + copy_w * 4];
-                let y_out = &mut y_plane[y * w..y * w + copy_w];
-                for x in 0..copy_w {
-                    let b = row[x * 4] as i32;
-                    let g = row[x * 4 + 1] as i32;
-                    let r = row[x * 4 + 2] as i32;
-                    y_out[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(16, 235) as u8;
-                }
-            }
-
-            for y in (0..copy_h).step_by(2) {
-                let row = &src_slice[y * pitch..y * pitch + copy_w * 4];
-                let uv_out = &mut uv_plane[(y / 2) * w..(y / 2) * w + copy_w];
-                for x in (0..copy_w).step_by(2) {
-                    let b = row[x * 4] as i32;
-                    let g = row[x * 4 + 1] as i32;
-                    let r = row[x * 4 + 2] as i32;
-                    uv_out[x] =
-                        (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-                    uv_out[x + 1] =
-                        (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(16, 240) as u8;
-                }
-            }
-
-            self.context.Unmap(staging, 0);
-            Ok(nv12)
         }
+
+        Ok(AcquireFrameOutcome::WarmingEmpty)
     }
 }
 
 impl Drop for GpuScreenCapturer {
     fn drop(&mut self) {
+        // Explicit teardown order: invalidate slot epoch -> drop cached lease -> revoke Item::Closed token -> close session -> close pool -> flush context.
+        self.lease_table
+            .invalidate_epoch(self.epoch.wrapping_add(1));
+        self.cached_static_slot = None;
+        if let Some(tok) = self.closed_token.take() {
+            let _ = self.item.RemoveClosed(tok);
+        }
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+        unsafe {
+            if self.device.GetDeviceRemovedReason().is_ok() {
+                self.context.ClearState();
+                self.context.Flush();
+            }
+        }
     }
 }

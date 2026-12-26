@@ -1,0 +1,656 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
+    MonitorFromWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsIconic, IsWindowVisible};
+use windows_core::BOOL;
+
+use crate::config::{
+    MonitorMode, OutputPreset, inspect_foreground_window, is_non_game_process_stem,
+    strip_exe_suffix,
+};
+
+/// MONITORINFOF_PRIMARY == 1 in Win32 wingdi/winuser.
+pub const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+/// Required foreground stability window before Active Game mode switches capture monitor.
+pub const ACTIVE_GAME_STABILITY: Duration = Duration::from_millis(750);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorSpec {
+    Primary,
+    Specific { device_path: String },
+    ActiveGame,
+}
+
+impl MonitorSpec {
+    pub fn from_config(mode: MonitorMode, device_path: &str) -> Self {
+        match mode {
+            MonitorMode::Primary => Self::Primary,
+            MonitorMode::Specific => Self::Specific {
+                device_path: device_path.trim().to_string(),
+            },
+            MonitorMode::ActiveGame => Self::ActiveGame,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayCandidate {
+    pub hmonitor_raw: isize,
+    pub gdi_name: String,
+    pub friendly_name: String,
+    pub device_path: String,
+    pub rect: RECT,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_num: u32,
+    pub refresh_den: u32,
+    pub is_primary: bool,
+    pub adapter_luid: LUID,
+    pub target_id: u32,
+    pub hdr_capable: bool,
+    pub hdr_active: bool,
+}
+
+impl DisplayCandidate {
+    pub fn hmonitor(&self) -> HMONITOR {
+        HMONITOR(self.hmonitor_raw as *mut core::ffi::c_void)
+    }
+
+    pub fn refresh_hz_rounded(&self) -> u32 {
+        if self.refresh_den == 0 || self.refresh_num == 0 {
+            60
+        } else {
+            (((self.refresh_num as f64) / (self.refresh_den as f64)).round() as u32).max(1)
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let model = if self.friendly_name.trim().is_empty() {
+            self.gdi_name
+                .trim_start_matches(r"\\.\")
+                .trim()
+                .to_string()
+        } else {
+            self.friendly_name.trim().to_string()
+        };
+        let hz = self.refresh_hz_rounded();
+        let hdr_tag = if self.hdr_active { " · HDR" } else { "" };
+        let pri_tag = if self.is_primary { " · Primary" } else { "" };
+        format!("{model} · {}×{} · {hz} Hz{hdr_tag}{pri_tag}", self.width, self.height)
+    }
+
+    pub fn short_label(&self) -> String {
+        let model = if self.friendly_name.trim().is_empty() {
+            self.gdi_name
+                .trim_start_matches(r"\\.\")
+                .trim()
+                .to_string()
+        } else {
+            self.friendly_name.trim().to_string()
+        };
+        let tag = if self.is_primary { "Primary " } else { "" };
+        format!("{tag}{model} ({}×{})", self.width, self.height)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayResolution {
+    Resolved(DisplayCandidate),
+    WaitingForDisplay { reason: String },
+}
+
+fn utf16_nul_trimmed(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+#[derive(Debug, Clone)]
+struct RawGdiMonitor {
+    hmonitor_raw: isize,
+    gdi_name: String,
+    rect: RECT,
+    is_primary: bool,
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _lprc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    unsafe {
+        if hmon.0.is_null() || lparam.0 == 0 {
+            return BOOL(1);
+        }
+        let out_vec = &mut *(lparam.0 as *mut Vec<RawGdiMonitor>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+
+        if GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast()).as_bool() {
+            let r = info.monitorInfo.rcMonitor;
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            // Ignore empty/invalid rectangles while preserving negative desktop coordinates!
+            if w > 0 && h > 0 {
+                let gdi_name = utf16_nul_trimmed(&info.szDevice);
+                let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+                out_vec.push(RawGdiMonitor {
+                    hmonitor_raw: hmon.0 as isize,
+                    gdi_name,
+                    rect: r,
+                    is_primary,
+                });
+            }
+        }
+        BOOL(1)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PathTargetMetadata {
+    friendly_name: String,
+    device_path: String,
+    refresh_num: u32,
+    refresh_den: u32,
+    adapter_luid: LUID,
+    target_id: u32,
+    hdr_capable: bool,
+    hdr_active: bool,
+}
+
+fn query_active_display_config_map() -> HashMap<String, PathTargetMetadata> {
+    let mut map = HashMap::new();
+    unsafe {
+        let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+        let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
+
+        let mut ok = false;
+        for _ in 0..4 {
+            let mut num_paths = 0u32;
+            let mut num_modes = 0u32;
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+                != ERROR_SUCCESS
+                || num_paths == 0
+            {
+                break;
+            }
+            paths.resize(num_paths as usize, DISPLAYCONFIG_PATH_INFO::default());
+            modes.resize(num_modes as usize, DISPLAYCONFIG_MODE_INFO::default());
+
+            let rc = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut num_paths,
+                paths.as_mut_ptr(),
+                &mut num_modes,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if rc == ERROR_SUCCESS {
+                paths.truncate(num_paths as usize);
+                ok = true;
+                break;
+            } else if rc != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+
+        if !ok {
+            return map;
+        }
+
+        for path in &paths {
+            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut src_name.header) != 0 {
+                continue;
+            }
+            let gdi_key = utf16_nul_trimmed(&src_name.viewGdiDeviceName);
+            if gdi_key.is_empty() {
+                continue;
+            }
+
+            // Collapse mirrored/clone paths sharing the same GDI desktop source (keep first active target or enrich label).
+            if map.contains_key(&gdi_key) {
+                continue;
+            }
+
+            let mut tgt_name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let (friendly_name, device_path) =
+                if DisplayConfigGetDeviceInfo(&mut tgt_name.header) == 0 {
+                    (
+                        utf16_nul_trimmed(&tgt_name.monitorFriendlyDeviceName),
+                        utf16_nul_trimmed(&tgt_name.monitorDevicePath),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+
+            let mut color_info = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let (hdr_capable, hdr_active) =
+                if DisplayConfigGetDeviceInfo(&mut color_info.header) == 0 {
+                    let bits = color_info.Anonymous.value;
+                    ((bits & 0x1) != 0, (bits & 0x2) != 0)
+                } else {
+                    (false, false)
+                };
+
+            map.insert(
+                gdi_key,
+                PathTargetMetadata {
+                    friendly_name,
+                    device_path,
+                    refresh_num: path.targetInfo.refreshRate.Numerator,
+                    refresh_den: path.targetInfo.refreshRate.Denominator,
+                    adapter_luid: path.sourceInfo.adapterId,
+                    target_id: path.targetInfo.id,
+                    hdr_capable,
+                    hdr_active,
+                },
+            );
+        }
+    }
+    map
+}
+
+/// Enumerates all active physical desktop monitors in Per-Monitor V2 coordinates,
+/// joining `EnumDisplayMonitors` + `GetMonitorInfoW` with `QueryDisplayConfig` EDID & refresh data,
+/// and collapsing cloned GDI desktop sources into a single selectable source.
+pub fn enumerate_displays() -> Vec<DisplayCandidate> {
+    let mut raw_monitors: Vec<RawGdiMonitor> = Vec::new();
+    unsafe {
+        let ptr = (&mut raw_monitors as *mut Vec<RawGdiMonitor>) as isize;
+        let _ = EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(ptr));
+    }
+
+    let cfg_map = query_active_display_config_map();
+    let mut seen_gdi = Vec::<String>::new();
+    let mut out = Vec::with_capacity(raw_monitors.len());
+
+    for raw in raw_monitors {
+        // Collapse mirrored pseudo-duplicates sharing identical GDI name & desktop rect.
+        if !raw.gdi_name.is_empty()
+            && seen_gdi
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(&raw.gdi_name))
+        {
+            continue;
+        }
+        if !raw.gdi_name.is_empty() {
+            seen_gdi.push(raw.gdi_name.clone());
+        }
+
+        let width = (raw.rect.right - raw.rect.left) as u32;
+        let height = (raw.rect.bottom - raw.rect.top) as u32;
+        let meta = cfg_map.get(&raw.gdi_name).cloned().unwrap_or_default();
+
+        out.push(DisplayCandidate {
+            hmonitor_raw: raw.hmonitor_raw,
+            gdi_name: raw.gdi_name,
+            friendly_name: meta.friendly_name,
+            device_path: meta.device_path,
+            rect: raw.rect,
+            width,
+            height,
+            refresh_num: if meta.refresh_num > 0 {
+                meta.refresh_num
+            } else {
+                60
+            },
+            refresh_den: if meta.refresh_den > 0 {
+                meta.refresh_den
+            } else {
+                1
+            },
+            is_primary: raw.is_primary,
+            adapter_luid: meta.adapter_luid,
+            target_id: meta.target_id,
+            hdr_capable: meta.hdr_capable,
+            hdr_active: meta.hdr_active,
+        });
+    }
+
+    // Sort deterministically: Primary first, then left-to-right, top-to-bottom.
+    out.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.rect.left.cmp(&b.rect.left))
+            .then_with(|| a.rect.top.cmp(&b.rect.top))
+    });
+
+    out
+}
+
+/// Pure deterministic monitor resolver over an enumerated candidate slice (testable offline with synthetic topologies).
+/// - `Primary` picks strictly by `is_primary` (`MONITORINFOF_PRIMARY`), completely independent of foreground focus, cursor, or list order!
+/// - `Specific { device_path }` matches exact `device_path` (or GDI session key `gdi://\\.\DISPLAY2`), returning `WaitingForDisplay` if absent or ambiguous (never guessing between identical panels!).
+pub fn resolve_display_from_candidates(
+    candidates: &[DisplayCandidate],
+    spec: &MonitorSpec,
+) -> DisplayResolution {
+    if candidates.is_empty() {
+        return DisplayResolution::WaitingForDisplay {
+            reason: "No active displays enumerated".to_string(),
+        };
+    }
+
+    match spec {
+        MonitorSpec::Primary => {
+            if let Some(pri) = candidates.iter().find(|c| c.is_primary) {
+                DisplayResolution::Resolved(pri.clone())
+            } else {
+                DisplayResolution::WaitingForDisplay {
+                    reason: "No display currently carries MONITORINFOF_PRIMARY".to_string(),
+                }
+            }
+        }
+        MonitorSpec::Specific { device_path } => {
+            let key = device_path.trim();
+            if key.is_empty() {
+                return DisplayResolution::WaitingForDisplay {
+                    reason: "Specific display mode selected without a monitor_device_path"
+                        .to_string(),
+                };
+            }
+
+            if let Some(gdi_session_key) = key.strip_prefix("gdi://") {
+                let matches: Vec<&DisplayCandidate> = candidates
+                    .iter()
+                    .filter(|c| c.gdi_name.eq_ignore_ascii_case(gdi_session_key.trim()))
+                    .collect();
+                return match matches.as_slice() {
+                    [only] => DisplayResolution::Resolved((*only).clone()),
+                    [] => DisplayResolution::WaitingForDisplay {
+                        reason: format!("Waiting for display '{gdi_session_key}'"),
+                    },
+                    _ => DisplayResolution::WaitingForDisplay {
+                        reason: format!("Ambiguous session display '{gdi_session_key}'"),
+                    },
+                };
+            }
+
+            let matches: Vec<&DisplayCandidate> = candidates
+                .iter()
+                .filter(|c| !c.device_path.is_empty() && c.device_path.eq_ignore_ascii_case(key))
+                .collect();
+
+            match matches.as_slice() {
+                [only] => DisplayResolution::Resolved((*only).clone()),
+                [] => DisplayResolution::WaitingForDisplay {
+                    reason: "Waiting for selected display (rebind or switch to Primary)".to_string(),
+                },
+                _ => DisplayResolution::WaitingForDisplay {
+                    reason:
+                        "Selected monitor device path matched multiple identical targets; rebind required"
+                            .to_string(),
+                },
+            }
+        }
+        MonitorSpec::ActiveGame => DisplayResolution::WaitingForDisplay {
+            reason: "Waiting for an eligible foreground game".to_string(),
+        },
+    }
+}
+
+/// Computes even-dimension output size for `Native`, `Fit1080p`, or `Fit720p` without upscaling or stretching.
+pub fn compute_output_dimensions(
+    src_width: u32,
+    src_height: u32,
+    preset: OutputPreset,
+) -> Result<(u32, u32)> {
+    let clean_w = src_width & !1;
+    let clean_h = src_height & !1;
+    if clean_w < 64 || clean_h < 64 {
+        bail!("Unsupported source capture dimensions: {src_width}x{src_height}");
+    }
+
+    let (box_long, box_short) = match preset {
+        OutputPreset::Native => return Ok((clean_w, clean_h)),
+        OutputPreset::Fit1080p => (1920.0_f64, 1080.0_f64),
+        OutputPreset::Fit720p => (1280.0_f64, 720.0_f64),
+    };
+
+    // Orient bounding box for landscape vs portrait monitors:
+    let (box_w, box_h) = if clean_h > clean_w {
+        (box_short, box_long)
+    } else {
+        (box_long, box_short)
+    };
+
+    let scale = (1.0_f64)
+        .min(box_w / (clean_w as f64))
+        .min(box_h / (clean_h as f64));
+
+    if scale >= 0.999_999 {
+        return Ok((clean_w, clean_h));
+    }
+
+    // Round both scaled dimensions down to even integers (`& !1`), ensuring >= 64 px.
+    let out_w = ((((clean_w as f64) * scale).floor() as u32) & !1).max(64);
+    let out_h = ((((clean_h as f64) * scale).floor() as u32) & !1).max(64);
+    Ok((out_w, out_h))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleGameWindow {
+    pub hwnd_raw: isize,
+    pub pid: u32,
+    pub exe_stem: String,
+    pub game_name: String,
+    pub hmonitor_raw: isize,
+}
+
+fn is_eligible_top_level_window(hwnd: HWND) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        // Reject owned tool/popup subwindows where owner is non-null unless top-level game window.
+        if let Ok(owner) = GetWindow(hwnd, GW_OWNER)
+            && !owner.0.is_null()
+        {
+            // Note: some games use a hidden splash owner; allow if not cloaked, but check DWM cloak strictly!
+        }
+        let mut cloaked: u32 = 0;
+        !(DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0)
+    }
+}
+
+/// Tracks foreground game focus, user-pinned game apps, and 750 ms stability before switching Active Game display.
+#[derive(Debug, Clone, Default)]
+pub struct ActiveGameTracker {
+    pinned_exe_stem: Option<String>,
+    last_seen_eligible: Option<EligibleGameWindow>,
+    pending_candidate: Option<(EligibleGameWindow, Instant)>,
+    accepted_game: Option<EligibleGameWindow>,
+}
+
+impl ActiveGameTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_pinned_exe_stem(&mut self, stem: Option<String>) {
+        self.pinned_exe_stem = stem
+            .map(|s| strip_exe_suffix(s.trim()).trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+    }
+
+    pub fn pinned_exe_stem(&self) -> Option<&str> {
+        self.pinned_exe_stem.as_deref()
+    }
+
+    pub fn last_seen_eligible(&self) -> Option<&EligibleGameWindow> {
+        self.last_seen_eligible.as_ref()
+    }
+
+    pub fn accepted_game(&self) -> Option<&EligibleGameWindow> {
+        self.accepted_game.as_ref()
+    }
+
+    /// Pins the currently focused (or most recently focused before opening the tray) non-shell/non-chat app.
+    pub fn pin_last_seen_or_foreground(&mut self) -> Option<String> {
+        self.refresh_last_seen_foreground();
+        if let Some(ref g) = self.last_seen_eligible {
+            let lower = g.exe_stem.to_ascii_lowercase();
+            self.pinned_exe_stem = Some(lower);
+            return Some(g.game_name.clone());
+        }
+        None
+    }
+
+    /// Cheap per-frame foreground check against the currently accepted game window (`true` if still focused).
+    pub fn is_accepted_game_still_foreground(&self) -> bool {
+        let Some(ref accepted) = self.accepted_game else {
+            return false;
+        };
+        unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            if fg.0.is_null() {
+                return false;
+            }
+            if (fg.0 as isize) == accepted.hwnd_raw {
+                return true;
+            }
+            let mut pid = 0u32;
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+                fg,
+                Some(&mut pid),
+            );
+            pid != 0 && pid == accepted.pid && is_eligible_top_level_window(fg)
+        }
+    }
+
+    /// Updates `last_seen_eligible` whenever a non-FlashClip, non-shell, non-chat, non-launcher top-level app is focused.
+    pub fn refresh_last_seen_foreground(&mut self) -> Option<EligibleGameWindow> {
+        let info = inspect_foreground_window()?;
+        if info.exe_stem.is_empty() || is_non_game_process_stem(&info.exe_stem) {
+            return None;
+        }
+        if !is_eligible_top_level_window(info.hwnd) {
+            return None;
+        }
+        let hmon = unsafe { MonitorFromWindow(info.hwnd, MONITOR_DEFAULTTONULL) };
+        if hmon.0.is_null() {
+            return None;
+        }
+        let win = EligibleGameWindow {
+            hwnd_raw: info.hwnd.0 as isize,
+            pid: info.pid,
+            exe_stem: info.exe_stem,
+            game_name: info.sanitized_name,
+            hmonitor_raw: hmon.0 as isize,
+        };
+        self.last_seen_eligible = Some(win.clone());
+        Some(win)
+    }
+
+    /// 4 Hz discovery poll for `ActiveGame` mode: checks explicit `configured_game_exes` or `pinned_exe_stem`
+    /// (or any non-shell/non-chat/non-launcher foreground game if `configured_game_exes` is empty and user selected Active Game),
+    /// requiring 750 ms stable identity before accepting a monitor/game switch.
+    pub fn poll_active_game(
+        &mut self,
+        configured_game_exes: &[String],
+        now: Instant,
+    ) -> Option<EligibleGameWindow> {
+        let Some(candidate) = self.refresh_last_seen_foreground() else {
+            self.pending_candidate = None;
+            return None;
+        };
+
+        let stem_lower = candidate.exe_stem.to_ascii_lowercase();
+        let matches_pinned = self
+            .pinned_exe_stem
+            .as_ref()
+            .is_some_and(|p| p.eq_ignore_ascii_case(&stem_lower));
+        let matches_list = configured_game_exes
+            .iter()
+            .any(|g| strip_exe_suffix(g).eq_ignore_ascii_case(&stem_lower));
+
+        // Require explicit match when user configured `game_exes` or pinned a game;
+        // if both are empty in ActiveGame mode, accept any non-shell/non-chat/non-launcher top-level fullscreen/windowed app.
+        let eligible = if !configured_game_exes.is_empty() || self.pinned_exe_stem.is_some() {
+            matches_pinned || matches_list
+        } else {
+            true
+        };
+
+        if !eligible {
+            self.pending_candidate = None;
+            return None;
+        }
+
+        if let Some(ref cur) = self.accepted_game
+            && cur.pid == candidate.pid
+            && cur.hmonitor_raw == candidate.hmonitor_raw
+        {
+            self.pending_candidate = None;
+            return Some(cur.clone());
+        }
+
+        match &self.pending_candidate {
+            Some((pend, since))
+                if pend.pid == candidate.pid && pend.hmonitor_raw == candidate.hmonitor_raw =>
+            {
+                if now.saturating_duration_since(*since) >= ACTIVE_GAME_STABILITY {
+                    self.accepted_game = Some(candidate.clone());
+                    self.pending_candidate = None;
+                    return Some(candidate);
+                }
+            }
+            _ => {
+                self.pending_candidate = Some((candidate, now));
+            }
+        }
+
+        None
+    }
+
+    pub fn clear_accepted(&mut self) {
+        self.accepted_game = None;
+        self.pending_candidate = None;
+    }
+}

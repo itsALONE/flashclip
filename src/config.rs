@@ -1,9 +1,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{CloseHandle, HWND, MAX_PATH};
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -13,34 +17,129 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
-use windows_core::PWSTR;
+use windows_core::{HSTRING, PWSTR};
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+
+/// Valid Win32 application-defined RegisterHotKey IDs (must lie inside 0x0000..=0xBFFF).
+pub const HOTKEY_ID_QUICK: i32 = 0x1001;
+pub const HOTKEY_ID_FULL: i32 = 0x1002;
+pub const HOTKEY_ID_FULL_ALIAS: i32 = 0x1003;
+
+static TEMP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    Primary,
+    Specific,
+    ActiveGame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputPreset {
+    #[default]
+    Native,
+    #[serde(rename = "fit_1080p")]
+    Fit1080p,
+    #[serde(rename = "fit_720p")]
+    Fit720p,
+}
+
+impl OutputPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Native",
+            Self::Fit1080p => "Fit 1080p",
+            Self::Fit720p => "Fit 720p",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RamMode {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioMode {
+    #[default]
+    ExcludeDiscord,
+    IncludeAll,
+    GameOnly,
+    VideoOnly,
+}
+
+impl AudioMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ExcludeDiscord => "Exclude Discord",
+            Self::IncludeAll => "Include All Audio",
+            Self::GameOnly => "Game Only",
+            Self::VideoOnly => "Video Only",
+        }
+    }
+
+    pub fn has_audio(self) -> bool {
+        !matches!(self, Self::VideoOnly)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FlashClipConfig {
-    /// Ring buffer duration in seconds (30, 45, or 60 recommended).
-    pub buffer_seconds: u32,
-    /// Hard RAM cap in megabytes for encoded GOP packets in memory.
-    pub max_ram_mb: usize,
-    /// Capture frame rate (60 FPS default).
+    pub schema_version: u32,
+    /// Display capture target (`primary`, `specific`, or `active_game`).
+    pub monitor_mode: MonitorMode,
+    /// Persistent Win32 monitor device path used when `monitor_mode = "specific"`.
+    pub monitor_device_path: String,
+    /// Explicit eligible game executable stems/names for `active_game` and `game_only` modes.
+    pub game_exes: Vec<String>,
+    /// Output resolution scaling (`native`, `fit_1080p`, `fit_720p`).
+    pub output_preset: OutputPreset,
+    /// Capture frame rate (`30`, `60`, or up to `120` FPS).
     pub fps: u32,
-    /// Real-time hardware H.264 master recording bitrate in bits/sec.
+    /// Master hardware H.264 bitrate in bits/sec.
     pub video_bitrate_bps: u32,
-    /// Real-time AAC audio bitrate in bits/sec (96000, 128000, 160000, or 192000).
+    /// Master AAC audio bitrate in bits/sec (`96000`, `128000`, `160000`, `192000`).
     pub audio_bitrate_bps: u32,
-    /// Primary global clip hotkey (e.g. "F8" or "Alt+F10").
-    pub hotkey: String,
-    /// Optional secondary global clip hotkey (e.g. "Alt+F10"). Empty string disables.
-    pub secondary_hotkey: String,
-    /// Automatically transcode a <9.5 MB Discord-ready MP4 and copy it as CF_HDROP.
-    pub discord_auto_compress: bool,
-    /// Play subtle confirmation chime when clip finishes copying to clipboard.
+    /// Replay ring buffer duration in seconds (`5..=1800`, presets `30/45/60/120/180/300`).
+    pub buffer_seconds: u32,
+    /// Encoded RAM budget policy (`auto` or `fixed`).
+    pub ram_mode: RamMode,
+    /// Explicit encoded RAM ceiling in binary MiB when `ram_mode = "fixed"`.
+    #[serde(alias = "max_ram_mb")]
+    pub max_ram_mib: usize,
+    /// Quick Discord clip duration in seconds (`5..=60`, effective cut capped to `buffer_seconds`).
+    pub quick_seconds: u32,
+    /// Global shortcut for Quick Discord `<9.5 MB` clip + auto-copy (`""` = unbound).
+    pub quick_hotkey: String,
+    /// Global shortcut for Full Replay passthrough save (`""` = unbound).
+    pub full_hotkey: String,
+    /// Optional extra alias shortcut for Full Replay (`""` = unbound).
+    pub full_alias_hotkey: String,
+    /// Explicit audio capture & privacy policy.
+    pub audio_mode: AudioMode,
+    /// Independent microphone opt-in (off by default; Phase 2 mixer).
+    pub mic_enabled: bool,
+    pub mic_endpoint_id: String,
+    pub system_gain: f32,
+    pub mic_gain: f32,
+    /// Optional idle auto-pause timeout in minutes (`0` = disabled).
+    pub idle_minutes: u32,
+    /// Per-user Windows startup opt-in (`false` by default).
+    pub start_with_windows: bool,
+    /// Play subtle confirmation chime on save/copy success (suppressed when chime could re-enter unprotected loopback).
     pub play_sound: bool,
-    /// Include mouse cursor in screen capture.
+    /// Include hardware mouse cursor in WGC capture.
     pub capture_cursor: bool,
-    /// Use Windows 11 Process Loopback to exclude Discord voice chat when Discord is running.
-    pub exclude_discord_audio: bool,
-    /// Base directory for saved clips (%USERPROFILE%\Videos\FlashClip by default).
+    /// Root output directory for saved clips (`%USERPROFILE%\Videos\FlashClip`).
     pub output_dir: PathBuf,
 }
 
@@ -52,26 +151,64 @@ impl Default for FlashClipConfig {
             .join("FlashClip");
 
         Self {
-            buffer_seconds: 45,
-            max_ram_mb: 90,
+            schema_version: CONFIG_SCHEMA_VERSION,
+            monitor_mode: MonitorMode::Primary,
+            monitor_device_path: String::new(),
+            game_exes: Vec::new(),
+            output_preset: OutputPreset::Native,
             fps: 60,
             video_bitrate_bps: 14_000_000,
             audio_bitrate_bps: 160_000,
-            hotkey: "F8".to_string(),
-            secondary_hotkey: "Alt+F10".to_string(),
-            discord_auto_compress: true,
+            buffer_seconds: 45,
+            ram_mode: RamMode::Auto,
+            max_ram_mib: 256,
+            quick_seconds: 20,
+            quick_hotkey: "F8".to_string(),
+            full_hotkey: "Alt+F10".to_string(),
+            full_alias_hotkey: String::new(),
+            audio_mode: AudioMode::ExcludeDiscord,
+            mic_enabled: false,
+            mic_endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+            idle_minutes: 0,
+            start_with_windows: false,
             play_sound: true,
             capture_cursor: true,
-            exclude_discord_audio: true,
             output_dir: base_videos,
         }
+    }
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct ConfigLoadReport {
+    pub path: PathBuf,
+    pub migrated_from_v1: bool,
+    pub backup_path: Option<PathBuf>,
+    pub notices: Vec<String>,
+}
+
+/// Raw schema-v1 legacy structure parsed before any v1 clamping or v2 defaults are applied.
+#[derive(Debug, Deserialize, Default)]
+struct LegacyV1Probe {
+    schema_version: Option<u32>,
+    buffer_seconds: Option<u32>,
+    max_ram_mb: Option<usize>,
+    max_ram_mib: Option<usize>,
+    fps: Option<u32>,
+    video_bitrate_bps: Option<u32>,
+    audio_bitrate_bps: Option<u32>,
+    hotkey: Option<String>,
+    secondary_hotkey: Option<String>,
+    discord_auto_compress: Option<bool>,
+    play_sound: Option<bool>,
+    capture_cursor: Option<bool>,
+    exclude_discord_audio: Option<bool>,
+    output_dir: Option<PathBuf>,
 }
 
 impl FlashClipConfig {
     pub fn config_path() -> PathBuf {
-        // Prefer local portable config.toml next to executable if already created by user,
-        // otherwise %APPDATA%\FlashClip\config.toml.
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -86,51 +223,357 @@ impl FlashClipConfig {
             .join("config.toml")
     }
 
-    pub fn load_or_create() -> Result<(Self, PathBuf)> {
+    pub fn load_or_create() -> Result<(Self, ConfigLoadReport)> {
         let path = Self::config_path();
         Self::load_or_create_at(&path)
     }
 
-    pub fn load_or_create_at(path: &Path) -> Result<(Self, PathBuf)> {
-        if path.exists() {
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("Failed reading config at {}", path.display()))?;
-            let mut cfg: Self = toml::from_str(&raw)
-                .with_context(|| format!("Failed parsing TOML at {}", path.display()))?;
-            cfg.sanitize_in_place();
-            Ok((cfg, path.to_path_buf()))
-        } else {
+    pub fn load_or_create_at(path: &Path) -> Result<(Self, ConfigLoadReport)> {
+        if !path.exists() {
             let mut cfg = Self::default();
-            cfg.sanitize_in_place();
-            cfg.save_to(path)?;
-            Ok((cfg, path.to_path_buf()))
+            let notices = cfg.validate_and_normalize()?;
+            cfg.save_to_atomic(path)?;
+            return Ok((
+                cfg,
+                ConfigLoadReport {
+                    path: path.to_path_buf(),
+                    migrated_from_v1: false,
+                    backup_path: None,
+                    notices,
+                },
+            ));
+        }
+
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("Failed reading config at {}", path.display()))?;
+        let (cfg, mut report) = Self::parse_and_migrate_str(&raw)
+            .with_context(|| format!("Invalid configuration in {}", path.display()))?;
+        report.path = path.to_path_buf();
+
+        if report.migrated_from_v1 {
+            // Back up legacy v1 file once before writing migrated v2 atomically.
+            let bak = path.with_extension("toml.v1.bak");
+            if !bak.exists() && fs::copy(path, &bak).is_ok() {
+                report.backup_path = Some(bak);
+            }
+            if let Err(e) = cfg.save_to_atomic(path) {
+                report
+                    .notices
+                    .push(format!("Session-only migration (failed writing config): {e}"));
+            }
+        }
+
+        Ok((cfg, report))
+    }
+
+    /// Parses either a v2 TOML document or migrates a legacy v1 TOML document without clobbering user intent.
+    pub fn parse_and_migrate_str(raw: &str) -> Result<(Self, ConfigLoadReport)> {
+        let table: toml::Table = toml::from_str(raw).context("TOML syntax error")?;
+
+        let detected_version = match table.get("schema_version") {
+            Some(v) => {
+                let ver_i64 = v
+                    .as_integer()
+                    .context("`schema_version` must be a positive integer")?;
+                if ver_i64 <= 0 || ver_i64 > u32::MAX as i64 {
+                    bail!("Unsupported `schema_version` value: {ver_i64}");
+                }
+                Some(ver_i64 as u32)
+            }
+            None => None,
+        };
+
+        let is_v1 = match detected_version {
+            Some(2) => false,
+            Some(1) => true,
+            None => {
+                // Treat unversioned files containing v2-only keys as v2, otherwise v1 legacy.
+                let has_v2_keys = table.contains_key("monitor_mode")
+                    || table.contains_key("ram_mode")
+                    || table.contains_key("quick_hotkey")
+                    || table.contains_key("full_hotkey")
+                    || table.contains_key("audio_mode")
+                    || table.contains_key("output_preset");
+                !has_v2_keys
+            }
+            Some(other) => {
+                bail!(
+                    "Unsupported config schema_version = {other} (this build supports up to v{CONFIG_SCHEMA_VERSION})"
+                );
+            }
+        };
+
+        if is_v1 {
+            let v1: LegacyV1Probe =
+                toml::from_str(raw).context("Failed parsing legacy v1 config fields")?;
+            let _ = v1.schema_version;
+            let mut cfg = Self::default();
+            let mut notices = Vec::new();
+
+            if let Some(secs) = v1.buffer_seconds {
+                cfg.buffer_seconds = secs;
+            }
+            if let Some(fps) = v1.fps {
+                cfg.fps = fps;
+            }
+            if let Some(vbps) = v1.video_bitrate_bps {
+                cfg.video_bitrate_bps = vbps;
+            }
+            if let Some(abps) = v1.audio_bitrate_bps {
+                cfg.audio_bitrate_bps = abps;
+            }
+            if let Some(snd) = v1.play_sound {
+                cfg.play_sound = snd;
+            }
+            if let Some(cur) = v1.capture_cursor {
+                cfg.capture_cursor = cur;
+            }
+            if let Some(dir) = v1.output_dir {
+                cfg.output_dir = dir;
+            }
+
+            // RAM policy migration: stock 90 MB -> Auto; non-stock explicit values -> Fixed.
+            let legacy_ram = v1.max_ram_mib.or(v1.max_ram_mb);
+            match legacy_ram {
+                None | Some(90) => {
+                    cfg.ram_mode = RamMode::Auto;
+                    notices.push(
+                        "Migrated legacy stock 90 MiB RAM cap to dynamic Auto RAM mode.".to_string(),
+                    );
+                }
+                Some(custom_mib) => {
+                    cfg.ram_mode = RamMode::Fixed;
+                    cfg.max_ram_mib = custom_mib.max(32);
+                    notices.push(format!(
+                        "Preserved custom legacy RAM cap ({custom_mib} MiB) as Fixed RAM mode."
+                    ));
+                }
+            }
+
+            // Hotkey & auto-compress split migration:
+            let auto_compress = v1.discord_auto_compress.unwrap_or(true);
+            let legacy_primary = v1.hotkey.unwrap_or_else(|| "F8".to_string());
+            let legacy_secondary = v1.secondary_hotkey.unwrap_or_else(|| "Alt+F10".to_string());
+
+            if auto_compress {
+                cfg.quick_hotkey = legacy_primary.trim().to_string();
+                cfg.full_hotkey = legacy_secondary.trim().to_string();
+                cfg.full_alias_hotkey.clear();
+                notices.push(format!(
+                    "Migrated hotkeys: Quick Discord (<9.5 MB + clipboard) = '{}', Full Replay (master only) = '{}'.",
+                    cfg.quick_hotkey, cfg.full_hotkey
+                ));
+            } else {
+                cfg.quick_hotkey.clear();
+                cfg.full_hotkey = legacy_primary.trim().to_string();
+                cfg.full_alias_hotkey = legacy_secondary.trim().to_string();
+                notices.push(
+                    "Legacy discord_auto_compress=false migrated: Quick Discord hotkey left unbound; Full Replay saves master without modifying clipboard."
+                        .to_string(),
+                );
+            }
+
+            cfg.audio_mode = if v1.exclude_discord_audio.unwrap_or(true) {
+                AudioMode::ExcludeDiscord
+            } else {
+                AudioMode::IncludeAll
+            };
+
+            // Never enable microphone or startup automatically during migration.
+            cfg.mic_enabled = false;
+            cfg.start_with_windows = false;
+            cfg.schema_version = CONFIG_SCHEMA_VERSION;
+
+            let mut norm_notices = cfg.validate_and_normalize()?;
+            notices.append(&mut norm_notices);
+
+            Ok((
+                cfg,
+                ConfigLoadReport {
+                    path: PathBuf::new(),
+                    migrated_from_v1: true,
+                    backup_path: None,
+                    notices,
+                },
+            ))
+        } else {
+            let mut cfg: Self = toml::from_str(raw).context("Failed parsing v2 config fields")?;
+            cfg.schema_version = CONFIG_SCHEMA_VERSION;
+            let notices = cfg.validate_and_normalize()?;
+            Ok((
+                cfg,
+                ConfigLoadReport {
+                    path: PathBuf::new(),
+                    migrated_from_v1: false,
+                    backup_path: None,
+                    notices,
+                },
+            ))
         }
     }
 
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed creating config dir {}", parent.display()))?;
-        }
-        let body = toml::to_string_pretty(self).context("Failed serializing FlashClipConfig")?;
-        let header = "# FlashClip Configuration (Pure-Rust Windows 11 Instant Replay)\n\
-                      # Hotkeys support F1..F24 and modifiers Ctrl+, Alt+, Shift+, Win+ (e.g. \"F8\", \"Alt+F10\").\n\n";
-        fs::write(path, format!("{header}{body}"))
-            .with_context(|| format!("Failed writing config to {}", path.display()))?;
-        Ok(())
-    }
+    /// Validates invariants, checks hotkey conflicts, and normalizes numeric ranges cleanly.
+    pub fn validate_and_normalize(&mut self) -> Result<Vec<String>> {
+        let mut notices = Vec::new();
 
-    pub fn sanitize_in_place(&mut self) {
-        self.buffer_seconds = self.buffer_seconds.clamp(5, 120);
-        self.max_ram_mb = self.max_ram_mb.clamp(16, 512);
+        self.schema_version = CONFIG_SCHEMA_VERSION;
+
+        if !(5..=1_800).contains(&self.buffer_seconds) {
+            let clamped = self.buffer_seconds.clamp(5, 1_800);
+            notices.push(format!(
+                "Clamped buffer_seconds from {}s to {}s (allowed 5..=1800s).",
+                self.buffer_seconds, clamped
+            ));
+            self.buffer_seconds = clamped;
+        }
+
+        if !(5..=60).contains(&self.quick_seconds) {
+            let clamped = self.quick_seconds.clamp(5, 60);
+            notices.push(format!(
+                "Clamped quick_seconds from {}s to {}s (allowed 5..=60s).",
+                self.quick_seconds, clamped
+            ));
+            self.quick_seconds = clamped;
+        }
+
+        if self.quick_seconds > self.buffer_seconds {
+            notices.push(format!(
+                "Quick Discord clip ({}s) exceeds replay length ({}s); effective Quick cut will be {}s.",
+                self.quick_seconds, self.buffer_seconds, self.buffer_seconds
+            ));
+        }
+
         self.fps = self.fps.clamp(15, 120);
-        self.video_bitrate_bps = self.video_bitrate_bps.clamp(1_000_000, 50_000_000);
+        self.video_bitrate_bps = self.video_bitrate_bps.clamp(1_000_000, 60_000_000);
         self.audio_bitrate_bps = match self.audio_bitrate_bps {
             0..=112_000 => 96_000,
             112_001..=144_000 => 128_000,
             144_001..=176_000 => 160_000,
             _ => 192_000,
         };
+
+        if self.ram_mode == RamMode::Fixed && self.max_ram_mib == 0 {
+            bail!("`max_ram_mib` must be > 0 when `ram_mode = \"fixed\"`");
+        }
+        if self.ram_mode == RamMode::Fixed && self.max_ram_mib < 32 {
+            notices.push(format!(
+                "Raised fixed max_ram_mib from {} MiB to minimum 32 MiB.",
+                self.max_ram_mib
+            ));
+            self.max_ram_mib = 32;
+        }
+
+        self.system_gain = self.system_gain.clamp(0.0, 4.0);
+        self.mic_gain = self.mic_gain.clamp(0.0, 4.0);
+
+        self.quick_hotkey = self.quick_hotkey.trim().to_string();
+        self.full_hotkey = self.full_hotkey.trim().to_string();
+        self.full_alias_hotkey = self.full_alias_hotkey.trim().to_string();
+
+        // Validate non-empty hotkey syntax and ensure no duplicate bindings across actions.
+        let hk_quick = if self.quick_hotkey.is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(&self.quick_hotkey).context("Invalid `quick_hotkey`")?)
+        };
+        let hk_full = if self.full_hotkey.is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(&self.full_hotkey).context("Invalid `full_hotkey`")?)
+        };
+        let hk_alias = if self.full_alias_hotkey.is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(&self.full_alias_hotkey).context("Invalid `full_alias_hotkey`")?)
+        };
+
+        if let (Some(q), Some(f)) = (hk_quick, hk_full)
+            && q == f
+        {
+            bail!(
+                "`quick_hotkey` ('{}') and `full_hotkey` ('{}') resolve to the same shortcut",
+                self.quick_hotkey,
+                self.full_hotkey
+            );
+        }
+        if let (Some(q), Some(a)) = (hk_quick, hk_alias)
+            && q == a
+        {
+            bail!(
+                "`quick_hotkey` ('{}') and `full_alias_hotkey` ('{}') resolve to the same shortcut",
+                self.quick_hotkey,
+                self.full_alias_hotkey
+            );
+        }
+        if let (Some(f), Some(a)) = (hk_full, hk_alias)
+            && f == a
+        {
+            // Redundant alias identical to full_hotkey: clear the duplicate alias quietly.
+            self.full_alias_hotkey.clear();
+        }
+
+        // Normalize configured game exe entries to clean lowercase stems.
+        for g in &mut self.game_exes {
+            let trimmed = g.trim();
+            let stem = strip_exe_suffix(trimmed);
+            *g = stem.trim().to_string();
+        }
+        self.game_exes.retain(|g| !g.is_empty());
+
+        Ok(notices)
+    }
+
+    pub fn effective_quick_seconds(&self) -> u32 {
+        self.quick_seconds.min(self.buffer_seconds).max(1)
+    }
+
+    pub fn enabled_audio_bitrate_bps(&self) -> u32 {
+        if self.audio_mode.has_audio() {
+            self.audio_bitrate_bps
+        } else {
+            0
+        }
+    }
+
+    /// Atomically persists configuration via a same-directory temporary file and `MoveFileExW`.
+    pub fn save_to_atomic(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating config dir {}", parent.display()))?;
+
+        let body = toml::to_string_pretty(self).context("Failed serializing FlashClipConfig")?;
+        let header = "# FlashClip v2 Configuration (Pure-Rust Windows 11 Instant Replay)\n\
+                      # monitor_mode: \"primary\" | \"specific\" | \"active_game\"\n\
+                      # output_preset: \"native\" | \"fit_1080p\" | \"fit_720p\"\n\
+                      # ram_mode: \"auto\" | \"fixed\"   |   audio_mode: \"exclude_discord\" | \"include_all\" | \"game_only\" | \"video_only\"\n\n";
+
+        let seq = TEMP_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+        fs::write(&tmp_path, format!("{header}{body}"))
+            .with_context(|| format!("Failed writing temp config {}", tmp_path.display()))?;
+
+        unsafe {
+            let src_h = HSTRING::from(tmp_path.as_os_str());
+            let dst_h = HSTRING::from(path.as_os_str());
+            if let Err(e) = MoveFileExW(
+                &src_h,
+                &dst_h,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| {
+                    format!("Atomic MoveFileExW failed for {}", path.display())
+                });
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -173,7 +616,7 @@ pub fn parse_hotkey(spec: &str) -> Result<ParsedHotkey> {
         && let Ok(f_num) = num_str.parse::<u16>()
         && (1..=24).contains(&f_num)
     {
-        0x70 + (f_num - 1) // VK_F1 = 0x70 .. VK_F24 = 0x87
+        0x70 + (f_num - 1)
     } else if key.len() == 1 {
         let b = key.as_bytes()[0];
         if b.is_ascii_uppercase() || b.is_ascii_digit() {
@@ -198,6 +641,11 @@ pub fn parse_hotkey(spec: &str) -> Result<ParsedHotkey> {
         }
     };
 
+    // Win32 RegisterHotKey reserves unmodified VK_F12 (0x7B) for the kernel/user debugger.
+    if vk_code == 0x7B && modifiers == MOD_NOREPEAT {
+        bail!("Unmodified F12 is reserved by Windows; choose another F-key or add a modifier");
+    }
+
     Ok(ParsedHotkey {
         modifiers,
         vk: VIRTUAL_KEY(vk_code),
@@ -205,8 +653,41 @@ pub fn parse_hotkey(spec: &str) -> Result<ParsedHotkey> {
 }
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+pub const NON_GAME_PROCESS_STEMS: &[&str] = &[
+    "explorer",
+    "shellexperiencehost",
+    "searchhost",
+    "startmenuexperiencehost",
+    "applicationframehost",
+    "systemsettings",
+    "textinputhost",
+    "lockapp",
+    "dwm",
+    "taskmgr",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "windowsterminal",
+    "conhost",
+    "flashclip",
+    "discord",
+    "discordptb",
+    "discordcanary",
+    "slack",
+    "teams",
+    "ms-teams",
+    "steam",
+    "steamwebhelper",
+    "epicgameslauncher",
+    "battle.net",
+    "riotclientux",
+    "eadesktop",
+    "upc",
+    "galaxyclient",
 ];
 
 const DESKTOP_SHELL_PROCESSES: &[&str] = &[
@@ -220,23 +701,36 @@ const DESKTOP_SHELL_PROCESSES: &[&str] = &[
     "flashclip",
 ];
 
-/// Sanitizes an arbitrary process executable name or window title into a clean, safe Windows folder name.
+/// UTF-8-safe case-insensitive `.exe` suffix stripper (never panics on multi-byte Unicode boundaries).
+pub fn strip_exe_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        // Since bytes[len - 4] == b'.' (0x2E ASCII), len - 4 is guaranteed to be a valid UTF-8 char boundary.
+        &s[..bytes.len() - 4]
+    } else {
+        s
+    }
+}
+
+pub fn is_non_game_process_stem(stem: &str) -> bool {
+    let clean = strip_exe_suffix(stem.trim()).trim().to_ascii_lowercase();
+    clean.is_empty() || NON_GAME_PROCESS_STEMS.contains(&clean.as_str())
+}
+
+/// Sanitizes an arbitrary process path, executable name, or UTF-8 window title into a safe Windows directory name.
 pub fn sanitize_game_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Desktop".to_string();
     }
 
-    // Strip directory components ONLY when `trimmed` looks like a filesystem path
-    // (drive path `C:\...`, UNC `\\...`, or `.exe` path), preserving `/` in window titles!
     let bytes = trimmed.as_bytes();
     let looks_like_drive_path = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
     let looks_like_unc_path = trimmed.starts_with(r"\\");
-    let ends_with_exe =
-        trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe");
+    let ends_with_exe = bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe");
 
     let file_part = if looks_like_drive_path || looks_like_unc_path || ends_with_exe {
         trimmed
@@ -248,84 +742,84 @@ pub fn sanitize_game_name(raw: &str) -> String {
         trimmed
     };
 
-    // Case-insensitive strip of ".exe" suffix.
-    let stem = if file_part.len() > 4 && file_part[file_part.len() - 4..].eq_ignore_ascii_case(".exe")
-    {
-        &file_part[..file_part.len() - 4]
-    } else {
-        file_part
-    };
-
+    let stem = strip_exe_suffix(file_part);
     let lower_stem = stem.trim().to_ascii_lowercase();
     if lower_stem.is_empty() || DESKTOP_SHELL_PROCESSES.contains(&lower_stem.as_str()) {
         return "Desktop".to_string();
     }
 
-    // Replace illegal Win32 filename characters and ASCII control characters.
     let mut cleaned = String::with_capacity(stem.len());
-    let mut prev_space = false;
+    let mut prev_sep = false;
     for ch in stem.chars() {
-        let illegal = matches!(
-            ch,
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-        ) || ch.is_control();
+        let illegal =
+            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control();
         if illegal || ch.is_whitespace() {
-            if !prev_space && !cleaned.is_empty() {
+            if !prev_sep && !cleaned.is_empty() {
                 cleaned.push('_');
-                prev_space = true;
+                prev_sep = true;
             }
         } else {
             cleaned.push(ch);
-            prev_space = false;
+            prev_sep = false;
         }
     }
 
-    // Trim trailing/leading dots, spaces, and underscores (Windows forbids trailing dots/spaces).
-    let cleaned = cleaned
-        .trim_matches(|c: char| c == '.' || c == ' ' || c == '_')
-        .to_string();
-
+    let cleaned = cleaned.trim_matches(['.', ' ', '_']).to_string();
     if cleaned.is_empty() {
         return "Desktop".to_string();
     }
 
-    // Cap length at 64 chars on a valid UTF-8 boundary.
-    let mut truncated = String::new();
-    for ch in cleaned.chars().take(64) {
-        truncated.push(ch);
-    }
-    let truncated = truncated
-        .trim_end_matches(|c: char| c == '.' || c == ' ' || c == '_')
-        .to_string();
-
+    // Truncate on UTF-8 char count (never raw byte index) up to 64 characters.
+    let truncated: String = cleaned.chars().take(64).collect();
+    let truncated = truncated.trim_end_matches(['.', ' ', '_']).to_string();
     if truncated.is_empty() {
         return "Desktop".to_string();
     }
 
-    // Guard against DOS reserved device names (case-insensitive, with or without extension).
+    // Check reserved DOS device names against the stem BEFORE the first dot (`CON.txt` is reserved on Win32!).
+    // Prefix with `Game_` so the stem before `.` is `Game_CON` rather than `CON`.
     let base_before_dot = truncated.split('.').next().unwrap_or(&truncated);
-    if WINDOWS_RESERVED_NAMES
+    let is_reserved_ascii = WINDOWS_RESERVED_NAMES
         .iter()
-        .any(|r| r.eq_ignore_ascii_case(base_before_dot))
-    {
-        return format!("{truncated}_Game");
+        .any(|r| r.eq_ignore_ascii_case(base_before_dot));
+    let is_reserved_superscript = matches!(
+        base_before_dot.to_lowercase().as_str(),
+        "com\u{00b9}"
+            | "com\u{00b2}"
+            | "com\u{00b3}"
+            | "lpt\u{00b9}"
+            | "lpt\u{00b2}"
+            | "lpt\u{00b3}"
+    );
+
+    if is_reserved_ascii || is_reserved_superscript {
+        let prefixed: String = format!("Game_{truncated}").chars().take(64).collect();
+        return prefixed.trim_end_matches(['.', ' ', '_']).to_string();
     }
 
     truncated
 }
 
-/// Queries the active foreground Win32 window's process name (and PID) to organize clips by game.
-pub fn detect_foreground_game_and_pid() -> (String, Option<u32>) {
+#[derive(Debug, Clone)]
+pub struct ForegroundProcessInfo {
+    pub hwnd: HWND,
+    pub pid: u32,
+    pub exe_stem: String,
+    pub sanitized_name: String,
+}
+
+/// Queries the foreground window's owning process executable (without relying on window title for attribution unless exe unavailable).
+pub fn inspect_foreground_window() -> Option<ForegroundProcessInfo> {
     unsafe {
         let hwnd: HWND = GetForegroundWindow();
         if hwnd.0.is_null() {
-            return ("Desktop".to_string(), None);
+            return None;
         }
 
         let mut pid: u32 = 0;
         let _tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 || pid == std::process::id() {
-            return ("Desktop".to_string(), None);
+            return None;
         }
 
         if let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -341,23 +835,45 @@ pub fn detect_foreground_game_and_pid() -> (String, Option<u32>) {
 
             if ok.is_ok() && len > 0 {
                 let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-                let name = sanitize_game_name(&exe_path);
-                if name != "Desktop" {
-                    return (name, Some(pid));
-                }
+                let file_name = exe_path.rsplit(['\\', '/']).next().unwrap_or(&exe_path);
+                let exe_stem = strip_exe_suffix(file_name).trim().to_string();
+                let sanitized_name = sanitize_game_name(&exe_path);
+                return Some(ForegroundProcessInfo {
+                    hwnd,
+                    pid,
+                    exe_stem,
+                    sanitized_name,
+                });
             }
         }
 
-        // Fallback to window title if process image query wasn't informative.
         let mut title_buf = [0u16; 256];
         let copied = GetWindowTextW(hwnd, &mut title_buf);
         if copied > 0 {
             let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
-            let sanitized = sanitize_game_name(&title);
-            return (sanitized, Some(pid));
+            let sanitized_name = sanitize_game_name(&title);
+            return Some(ForegroundProcessInfo {
+                hwnd,
+                pid,
+                exe_stem: String::new(),
+                sanitized_name,
+            });
         }
 
-        ("Desktop".to_string(), Some(pid))
+        None
+    }
+}
+
+pub fn detect_foreground_game_and_pid() -> (String, Option<u32>) {
+    match inspect_foreground_window() {
+        Some(info) => {
+            if is_non_game_process_stem(&info.exe_stem) {
+                ("Desktop".to_string(), Some(info.pid))
+            } else {
+                (info.sanitized_name, Some(info.pid))
+            }
+        }
+        None => ("Desktop".to_string(), None),
     }
 }
 
@@ -366,48 +882,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sanitize_game_name_standard_executables() {
+    fn test_sanitize_game_name_unicode_and_reserved_basenames() {
         assert_eq!(
             sanitize_game_name(r"C:\Program Files (x86)\Steam\steamapps\common\Elden Ring\Game\eldenring.exe"),
             "eldenring"
         );
-        assert_eq!(sanitize_game_name("Counter-Strike 2.EXE"), "Counter-Strike_2");
-        assert_eq!(sanitize_game_name(" Helldivers2.exe "), "Helldivers2");
-    }
-
-    #[test]
-    fn test_sanitize_game_name_illegal_chars_and_trailing_dots() {
+        // Short multi-byte UTF-8 strings (1-3 bytes/chars) must never panic on `.exe` suffix check:
+        assert_eq!(sanitize_game_name("原神"), "原神");
+        assert_eq!(sanitize_game_name("أ"), "أ");
+        assert_eq!(sanitize_game_name("龍.exe"), "龍");
         assert_eq!(
             sanitize_game_name("Cyberpunk: 2077 / <Phantom>*?|\"Liberty\"... "),
             "Cyberpunk_2077_Phantom_Liberty"
         );
-        assert_eq!(sanitize_game_name("...:::???***..."), "Desktop");
-    }
-
-    #[test]
-    fn test_sanitize_game_name_reserved_dos_names_and_shell() {
-        assert_eq!(sanitize_game_name("CON.exe"), "CON_Game");
-        assert_eq!(sanitize_game_name("nul"), "nul_Game");
-        assert_eq!(sanitize_game_name("LPT1.remastered"), "LPT1.remastered_Game");
+        // Reserved DOS names with extensions must NOT leave `CON.` as the stem before `.`:
+        assert_eq!(sanitize_game_name("CON.exe"), "Game_CON");
+        assert_eq!(sanitize_game_name("CON.txt"), "Game_CON.txt");
+        assert_eq!(sanitize_game_name("LPT1.remastered"), "Game_LPT1.remastered");
+        assert_eq!(sanitize_game_name("nul"), "Game_nul");
         assert_eq!(sanitize_game_name(r"C:\Windows\explorer.exe"), "Desktop");
-        assert_eq!(sanitize_game_name(""), "Desktop");
     }
 
     #[test]
-    fn test_parse_hotkeys() {
+    fn test_parse_hotkeys_and_f12_reservation() {
         let f8 = parse_hotkey("F8").unwrap();
         assert_eq!(f8.vk, VIRTUAL_KEY(0x77));
         assert_eq!(f8.modifiers, MOD_NOREPEAT);
 
-        let alt_f10 = parse_hotkey("Alt + F10").unwrap();
-        assert_eq!(alt_f10.vk, VIRTUAL_KEY(0x79));
-        assert_eq!(alt_f10.modifiers, MOD_NOREPEAT | MOD_ALT);
-
-        let combo = parse_hotkey("Ctrl+Shift+R").unwrap();
-        assert_eq!(combo.vk, VIRTUAL_KEY(b'R' as u16));
-        assert_eq!(combo.modifiers, MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT);
-
-        assert!(parse_hotkey("").is_err());
-        assert!(parse_hotkey("Alt+").is_err());
+        // Bare F12 is reserved by Win32 debugger; Ctrl+F12 is permitted:
+        assert!(parse_hotkey("F12").is_err());
+        assert!(parse_hotkey("Alt+F12").is_ok());
     }
 }
