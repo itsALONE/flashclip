@@ -33,16 +33,18 @@ use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
 };
 use flashclip::runtime::{
-    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, OwnedHandle, PauseReason,
-    PrivacyClipboardGate, RuntimePhase, SaveKind, active_mf_guard_count,
+    AppMfGuard, ComThreadGuard, EPOCH_HEALTH_STABILITY_WINDOW, EffectiveAudioRoute,
+    EpochHealthGate, OwnedHandle, PauseReason, PrivacyClipboardGate, RuntimePhase, SaveKind,
+    active_mf_guard_count,
 };
 use flashclip::save::{SaveJob, execute_save_job};
 use flashclip::timeline::{
     EpochTimeline, VIDEO_DISCONTINUITY_HNS, VideoTickDecision, qpc_now_hns, slot_to_pts_hns,
 };
 use flashclip::{
-    ForegroundFocusSample, reconcile_foreground_game_poll, reconcile_monitor_mode_transition,
-    reset_phase_for_retry, resolve_epoch_game_audio_target,
+    ForegroundFocusSample, idle_audio_route_for_mode, reconcile_foreground_game_poll,
+    reconcile_monitor_mode_transition, reset_phase_for_retry, resolve_epoch_game_audio_target,
+    schedule_pipeline_recovery,
 };
 
 static MF_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -1517,4 +1519,351 @@ fn regression_r3_3_runtime_aac_encoding_error_delivers_encoder_failed_under_pack
 
     ctrl.shutdown_and_join();
     drop(pkt_rx);
+}
+
+// ============================================================================
+// Review-4 Fix #1 (P1): Zero 250ms rebuild / buffer-wipe thrashing in ActiveGame + GameOnly while pinned
+// ============================================================================
+#[test]
+fn regression_r4_1_pinned_active_game_and_game_only_never_thrashes_on_other_game_in_game_exes() {
+    let configured_game_exes = vec!["game_a".to_string(), "game_b".to_string()];
+    let game_a = EligibleGameWindow {
+        hwnd_raw: 0x5100,
+        pid: 8100,
+        create_time_100ns: 133_510_000_111,
+        exe_stem: "game_a".to_string(),
+        game_name: "game_a".to_string(),
+        hmonitor_raw: 101,
+    };
+    let game_b = EligibleGameWindow {
+        hwnd_raw: 0x5200,
+        pid: 8200,
+        create_time_100ns: 133_520_000_222,
+        exe_stem: "game_b".to_string(),
+        game_name: "game_b".to_string(),
+        hmonitor_raw: 101,
+    };
+
+    // Seed a buffered replay of `game_a` (3 GOPs, frozen after `game_a` exited/unfocused) so any spurious
+    // rebuild/reset would immediately show up as `rebuild_epoch == true` and wipe the retained replay!
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    {
+        let mut guard = rb.lock();
+        guard.start_new_epoch(1, Some(v_cfg()), None, "game_a");
+        for sec in 0..3 {
+            let t = sec as f64;
+            assert!(guard.push_video_packet_epoch(1, pkt(30_000, t, 0.5, true)));
+            assert!(guard.push_video_packet_epoch(1, pkt(15_000, t + 0.5, 0.5, false)));
+        }
+        guard.freeze_at_current_boundary();
+    }
+    assert_eq!(rb.lock().gop_count(), 3);
+
+    let mut tracker = ActiveGameTracker::new();
+    tracker.set_pinned_exe_stem(Some("game_a".to_string()));
+    assert_eq!(tracker.pinned_exe_stem(), Some("game_a"));
+
+    let mut active_id: Option<GameIdentity> = None;
+    let mut frozen_unfocused = Some("game_a".to_string());
+    let t0 = Instant::now();
+
+    // 1. `ActiveGame` + `GameOnly` across 16 consecutive 250 ms polls (4.0s) while `game_b`
+    // (which IS in `configured_game_exes`!) stays in the foreground and `game_a` is NOT running:
+    for step in 0..16u64 {
+        let now = t0 + Duration::from_millis(step * 250);
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(game_b.clone()),
+            None,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec.rebuild_epoch
+                && !dec.request_keyframe
+                && !dec.unfreeze_same_monitor_active_game,
+            "Poll #{step}: non-matching game_b in game_exes MUST NOT trigger rebuild thrashing while game_a is pinned! Got {dec:?}"
+        );
+        assert!(tracker.accepted_game().is_none());
+        assert!(active_id.is_none());
+
+        // Even if an epoch check ran, audio stays strictly fail-closed `WaitingForPinnedGame("game_a")`:
+        let resolved = resolve_epoch_game_audio_target(
+            tracker.pinned_exe_stem(),
+            &mut active_id,
+            None,
+            tracker.last_seen_eligible(),
+            |pid, ct| (pid, ct) == (game_b.pid, game_b.create_time_100ns), // game_b is alive; game_a is dead!
+        );
+        assert!(resolved.game_target.is_none());
+        assert_eq!(resolved.pinned_exe_stem.as_deref(), Some("game_a"));
+        assert_eq!(
+            idle_audio_route_for_mode(AudioMode::GameOnly, tracker.pinned_exe_stem()),
+            EffectiveAudioRoute::WaitingForPinnedGame {
+                pinned_stem: "game_a".to_string()
+            }
+        );
+    }
+
+    // Ring buffer was NEVER wiped across all 16 polls — frozen `game_a` replay remains 100% intact!
+    assert_eq!(rb.lock().gop_count(), 3);
+    assert_eq!(rb.lock().snapshot().unwrap().game_name, "game_a");
+    assert_eq!(frozen_unfocused.as_deref(), Some("game_a"));
+
+    // Also verify `Primary` + `GameOnly` with active monitor pipeline (`Some(101)`) across 12 consecutive 250 ms polls:
+    for step in 0..12u64 {
+        let now = t0 + Duration::from_millis(5_000 + step * 250);
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::Primary,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(game_b.clone()),
+            Some(101),
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(!dec.rebuild_epoch && !dec.request_keyframe);
+        assert_eq!(rb.lock().current_game_name(), "game_a");
+    }
+
+    // 2. Clean recovery A: pinned `game_a` launches (`create_time_100ns != 0`) and stays foreground:
+    // Rebuilds ONCE after 750 ms stability, then stays completely steady (0 extra rebuilds) across subsequent polls!
+    let mut rebuild_count_a = 0usize;
+    let mut simulated_active_mon: Option<isize> = None;
+    for step in 0..10u64 {
+        let now = t0 + Duration::from_millis(10_000 + step * 250);
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(game_a.clone()),
+            simulated_active_mon,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        if dec.rebuild_epoch {
+            rebuild_count_a += 1;
+            simulated_active_mon = Some(game_a.hmonitor_raw);
+            let resolved = resolve_epoch_game_audio_target(
+                tracker.pinned_exe_stem(),
+                &mut active_id,
+                tracker.accepted_game().map(|g| g.identity()).as_ref(),
+                tracker.last_seen_eligible(),
+                |pid, ct| (pid, ct) == (game_a.pid, game_a.create_time_100ns),
+            );
+            assert_eq!(
+                resolved.game_target.as_ref().map(|t| (t.pid, t.exe_stem.as_str())),
+                Some((game_a.pid, "game_a"))
+            );
+        }
+    }
+    assert_eq!(
+        rebuild_count_a, 1,
+        "Pinned game_a launch must trigger exactly 1 clean epoch build across 10 polls"
+    );
+
+    // 3. Clean recovery B: user clicks `Clear Pinned Game` while `game_b` (in `game_exes`) is foreground:
+    assert!(tracker.clear_pin());
+    active_id = None;
+    simulated_active_mon = None;
+    let mut rebuild_count_b = 0usize;
+    for step in 0..10u64 {
+        let now = t0 + Duration::from_millis(15_000 + step * 250);
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(game_b.clone()),
+            simulated_active_mon,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        if dec.rebuild_epoch {
+            rebuild_count_b += 1;
+            simulated_active_mon = Some(game_b.hmonitor_raw);
+            let resolved = resolve_epoch_game_audio_target(
+                tracker.pinned_exe_stem(),
+                &mut active_id,
+                tracker.accepted_game().map(|g| g.identity()).as_ref(),
+                tracker.last_seen_eligible(),
+                |pid, ct| (pid, ct) == (game_b.pid, game_b.create_time_100ns),
+            );
+            assert_eq!(
+                resolved.game_target.as_ref().map(|t| (t.pid, t.exe_stem.as_str())),
+                Some((game_b.pid, "game_b"))
+            );
+        }
+    }
+    assert_eq!(
+        rebuild_count_b, 1,
+        "Clearing pin must accept game_b cleanly once without thrashing"
+    );
+}
+
+// ============================================================================
+// Review-4 Fix #2 (P1): Do NOT reset recovery_attempt before end-to-end audio/AAC health is confirmed
+// ============================================================================
+#[test]
+fn regression_r4_2_persistent_encoder_failed_escalates_to_faulted_and_healthy_or_muted_runs_reset_recovery() {
+    let t0 = Instant::now();
+    let mut recovery_attempt: u32 = 0;
+    let mut retry_after: Option<Instant> = None;
+    let mut current_phase = RuntimePhase::Starting;
+    let mut last_error: Option<String> = None;
+
+    // 1. Persistent `AudioControlEvent::EncoderFailed` firing 400 ms into each rebuilt epoch
+    // (AFTER video IDR and AFTER first AAC packet, but BEFORE `EPOCH_HEALTH_STABILITY_WINDOW` = 2.5s!):
+    for expected_attempt in 1..=8u32 {
+        let ep = expected_attempt as u64;
+        let ep_start = t0 + Duration::from_secs(ep * 10);
+        let mut health = EpochHealthGate::new(ep, AudioMode::IncludeAll, ep_start);
+
+        // Video pipeline built & received IDR at +20 ms; audio opened at +25 ms; 1st AAC frame at +40 ms:
+        health.on_video_idr(ep, ep_start + Duration::from_millis(20));
+        health.on_audio_epoch_format(
+            ep,
+            EffectiveAudioRoute::IncludingAllExcludingSelf,
+            ep_start + Duration::from_millis(25),
+        );
+        health.on_audio_packet(ep, ep_start + Duration::from_millis(40));
+
+        // At +350 ms (< 2.5s stability window), health gate MUST NOT reset `recovery_attempt`!
+        assert!(
+            !health.check_ready_to_reset_recovery(ep_start + Duration::from_millis(350)),
+            "EpochHealthGate must not reset recovery_attempt before stability window completes"
+        );
+
+        // At +400 ms, runtime AAC `EncoderFailed` fires:
+        health.on_error(ep);
+        assert!(
+            !health.check_ready_to_reset_recovery(ep_start + Duration::from_secs(5)),
+            "Failed epoch must never reset recovery_attempt even if queried later"
+        );
+        schedule_pipeline_recovery(
+            "Audio encoder failure: AAC runtime encoding failed".to_string(),
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+        );
+
+        assert_eq!(
+            recovery_attempt, expected_attempt,
+            "recovery_attempt must increment monotonically without premature reset"
+        );
+        if expected_attempt < 8 {
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == expected_attempt
+            ));
+        } else {
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("AAC runtime encoding failed")),
+                "8th persistent EncoderFailed must transition cleanly to RuntimePhase::Faulted; got {current_phase:?}"
+            );
+        }
+    }
+
+    // 2. Explicit user action (`ApplyConfig` / `RefreshDisplays` / `Resume` / `ClearPinnedGame`) resets out of `Faulted`:
+    reset_phase_for_retry(
+        &mut current_phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+    );
+    assert_eq!(recovery_attempt, 0);
+    assert_eq!(current_phase, RuntimePhase::Starting);
+    assert!(last_error.is_none());
+
+    // 3. Active audio route (`IncludingAllExcludingSelf`) with transient prior failures (`recovery_attempt = 3`):
+    //    - Does NOT reset if zero AAC packets arrived (even after >3s of healthy video IDR).
+    //    - DOES reset to `0` once AAC packets arrive AND survive `EPOCH_HEALTH_STABILITY_WINDOW`!
+    recovery_attempt = 3;
+    let ep_active = 20u64;
+    let t_active = t0 + Duration::from_secs(200);
+    let mut gate_active = EpochHealthGate::new(ep_active, AudioMode::IncludeAll, t_active);
+    gate_active.on_video_idr(ep_active, t_active + Duration::from_millis(30));
+    gate_active.on_audio_epoch_format(
+        ep_active,
+        EffectiveAudioRoute::IncludingAllExcludingSelf,
+        t_active + Duration::from_millis(35),
+    );
+    assert!(
+        !gate_active.check_ready_to_reset_recovery(t_active + Duration::from_secs(4)),
+        "Active audio route without any encoded AAC packet must not reset recovery_attempt"
+    );
+    assert_eq!(recovery_attempt, 3);
+
+    let first_aac_t = t_active + Duration::from_millis(100);
+    gate_active.on_audio_packet(ep_active, first_aac_t);
+    assert!(
+        !gate_active.check_ready_to_reset_recovery(first_aac_t + Duration::from_millis(1000)),
+        "Must wait full EPOCH_HEALTH_STABILITY_WINDOW after first AAC packet"
+    );
+    assert!(
+        gate_active.check_ready_to_reset_recovery(
+            first_aac_t + EPOCH_HEALTH_STABILITY_WINDOW + Duration::from_millis(10)
+        ),
+        "Sustained healthy video + AAC run must authorize recovery_attempt = 0 reset"
+    );
+    recovery_attempt = 0;
+    assert_eq!(recovery_attempt, 0);
+    // Fires strictly once per epoch:
+    assert!(!gate_active.check_ready_to_reset_recovery(first_aac_t + Duration::from_secs(10)));
+
+    // 4. Intentionally disabled / fail-closed muted states (`VideoOnly`, `WaitingForPinnedGame`, `MutedExclusionUnavailable`)
+    //    do NOT block healthy video-only recovery reset even with zero live WASAPI packets:
+    let t_vo = t0 + Duration::from_secs(300);
+    let mut gate_video_only = EpochHealthGate::new(21, AudioMode::VideoOnly, t_vo);
+    gate_video_only.on_video_idr(21, t_vo + Duration::from_millis(20));
+    assert!(!gate_video_only.check_ready_to_reset_recovery(t_vo + Duration::from_millis(500)));
+    assert!(gate_video_only.check_ready_to_reset_recovery(
+        t_vo + Duration::from_millis(20) + EPOCH_HEALTH_STABILITY_WINDOW
+    ));
+
+    let t_pin = t0 + Duration::from_secs(320);
+    let mut gate_pinned_muted = EpochHealthGate::new(22, AudioMode::GameOnly, t_pin);
+    gate_pinned_muted.on_video_idr(22, t_pin + Duration::from_millis(20));
+    gate_pinned_muted.on_audio_epoch_format(
+        22,
+        EffectiveAudioRoute::WaitingForPinnedGame {
+            pinned_stem: "game_a".to_string(),
+        },
+        t_pin + Duration::from_millis(30),
+    );
+    assert!(gate_pinned_muted.check_ready_to_reset_recovery(
+        t_pin + Duration::from_millis(30) + EPOCH_HEALTH_STABILITY_WINDOW
+    ));
+
+    let t_disc_muted = t0 + Duration::from_secs(340);
+    let mut gate_excl_muted = EpochHealthGate::new(23, AudioMode::ExcludeDiscord, t_disc_muted);
+    gate_excl_muted.on_video_idr(23, t_disc_muted + Duration::from_millis(20));
+    gate_excl_muted.on_audio_epoch_format(
+        23,
+        EffectiveAudioRoute::MutedExclusionUnavailable {
+            reason: "Discord not running".to_string(),
+        },
+        t_disc_muted + Duration::from_millis(30),
+    );
+    assert!(gate_excl_muted.check_ready_to_reset_recovery(
+        t_disc_muted + Duration::from_millis(30) + EPOCH_HEALTH_STABILITY_WINDOW
+    ));
 }

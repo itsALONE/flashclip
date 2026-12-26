@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -220,6 +221,129 @@ impl EffectiveAudioRoute {
 
     pub fn would_capture_own_chime(&self) -> bool {
         matches!(self, Self::DefaultEndpointLoopback)
+    }
+
+    /// Returns `true` when an active WASAPI capture + AAC encoding stream is expected to produce live AAC packets,
+    /// and `false` when audio is intentionally disabled or fail-closed muted (`VideoOnly`, `WaitingForPinnedGame`,
+    /// `WaitingForGameAudio`, or `MutedExclusionUnavailable`).
+    pub fn requires_live_aac_packets_for_health(&self) -> bool {
+        match self {
+            Self::ExcludingDiscord { .. }
+            | Self::IncludingAllExcludingSelf
+            | Self::DefaultEndpointLoopback
+            | Self::GameOnly { .. }
+            | Self::Initializing => true,
+            Self::VideoOnly
+            | Self::WaitingForPinnedGame { .. }
+            | Self::WaitingForGameAudio
+            | Self::MutedExclusionUnavailable { .. } => false,
+        }
+    }
+}
+
+/// Minimum continuous error-free runtime (2.5 seconds) required after video IDR (and active AAC packet flow,
+/// when an active audio route is expected) before resetting `recovery_attempt = 0`.
+pub const EPOCH_HEALTH_STABILITY_WINDOW: Duration = Duration::from_millis(2_500);
+
+/// End-to-end epoch health gate preventing premature `recovery_attempt = 0` resets before both video IDR
+/// and expected audio/AAC encoding have proven healthy across `EPOCH_HEALTH_STABILITY_WINDOW`.
+#[derive(Debug, Clone)]
+pub struct EpochHealthGate {
+    epoch: u64,
+    audio_mode: AudioMode,
+    started_at: Instant,
+    video_idr_at: Option<Instant>,
+    audio_format_route: Option<(EffectiveAudioRoute, Instant)>,
+    first_aac_packet_at: Option<Instant>,
+    failed: bool,
+    recovery_reset_completed: bool,
+}
+
+impl EpochHealthGate {
+    pub fn new(epoch: u64, audio_mode: AudioMode, now: Instant) -> Self {
+        let initial_format = if audio_mode == AudioMode::VideoOnly {
+            Some((EffectiveAudioRoute::VideoOnly, now))
+        } else {
+            None
+        };
+        Self {
+            epoch,
+            audio_mode,
+            started_at: now,
+            video_idr_at: None,
+            audio_format_route: initial_format,
+            first_aac_packet_at: None,
+            failed: false,
+            recovery_reset_completed: false,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn on_video_idr(&mut self, epoch: u64, now: Instant) {
+        if epoch == self.epoch && self.video_idr_at.is_none() {
+            self.video_idr_at = Some(now);
+        }
+    }
+
+    pub fn on_audio_epoch_format(&mut self, epoch: u64, route: EffectiveAudioRoute, now: Instant) {
+        if epoch == self.epoch {
+            self.audio_format_route = Some((route, now));
+        }
+    }
+
+    pub fn on_audio_packet(&mut self, epoch: u64, now: Instant) {
+        if epoch == self.epoch && self.first_aac_packet_at.is_none() {
+            self.first_aac_packet_at = Some(now);
+        }
+    }
+
+    pub fn on_error(&mut self, epoch: u64) {
+        if epoch == self.epoch {
+            self.failed = true;
+        }
+    }
+
+    /// Returns `true` strictly once when this epoch has confirmed end-to-end video + audio/AAC health
+    /// without errors across `EPOCH_HEALTH_STABILITY_WINDOW`, allowing `recovery_attempt` to reset to `0`.
+    pub fn check_ready_to_reset_recovery(&mut self, now: Instant) -> bool {
+        if self.failed || self.recovery_reset_completed {
+            return false;
+        }
+        let Some(v_idr_at) = self.video_idr_at else {
+            return false;
+        };
+        if now.saturating_duration_since(self.started_at) < EPOCH_HEALTH_STABILITY_WINDOW
+            || now.saturating_duration_since(v_idr_at) < EPOCH_HEALTH_STABILITY_WINDOW
+        {
+            return false;
+        }
+
+        if self.audio_mode == AudioMode::VideoOnly {
+            self.recovery_reset_completed = true;
+            return true;
+        }
+
+        let Some((ref route, fmt_at)) = self.audio_format_route else {
+            return false;
+        };
+        if now.saturating_duration_since(fmt_at) < EPOCH_HEALTH_STABILITY_WINDOW {
+            return false;
+        }
+
+        if route.requires_live_aac_packets_for_health() {
+            let Some(aac_at) = self.first_aac_packet_at else {
+                return false;
+            };
+            if now.saturating_duration_since(aac_at) < EPOCH_HEALTH_STABILITY_WINDOW {
+                return false;
+            }
+        }
+
+        self.recovery_reset_completed = true;
+        true
     }
 }
 

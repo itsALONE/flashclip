@@ -50,7 +50,7 @@ use crate::display::{
 use crate::encoder::HardwareH264Encoder;
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
 use crate::runtime::{
-    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, OwnedHandle, PauseReason,
+    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, EpochHealthGate, OwnedHandle, PauseReason,
     PrivacyClipboardGate, RuntimePhase, RuntimeStatusSnapshot, SaveKind, SupervisorCmd, UiEvent,
     WinRtThreadGuard,
 };
@@ -550,6 +550,13 @@ pub fn reconcile_foreground_game_poll(
     let mut decision = GamePollDecision::default();
 
     if monitor_mode == MonitorMode::ActiveGame {
+        if let Some(pin) = game_tracker.pinned_exe_stem()
+            && active_game_identity
+                .as_ref()
+                .is_some_and(|cur| !cur.exe_stem.eq_ignore_ascii_case(pin))
+        {
+            *active_game_identity = None;
+        }
         let cand_opt = match sample {
             ForegroundFocusSample::EligibleGame(w) => Some(w),
             ForegroundFocusSample::TransientShellOrSelf
@@ -558,6 +565,12 @@ pub fn reconcile_foreground_game_poll(
         if let Some(accepted) =
             game_tracker.observe_candidate_for_active_game(cand_opt, configured_game_exes, now)
         {
+            if game_tracker
+                .pinned_exe_stem()
+                .is_some_and(|pin| !accepted.exe_stem.eq_ignore_ascii_case(pin))
+            {
+                return decision;
+            }
             let accepted_id = accepted.identity();
             let game_changed = active_game_identity
                 .as_ref()
@@ -615,18 +628,18 @@ pub fn reconcile_foreground_game_poll(
             }
             game_tracker.record_eligible_foreground(fg_win.clone());
             let new_id = fg_win.identity();
-            {
-                let mut rb = ring_buffer.lock();
-                if rb.current_game_name() != new_id.game_name {
-                    rb.set_current_game_name(&new_id.game_name);
-                    decision.request_keyframe = true;
-                }
-            }
 
             let blocked_by_pin = game_tracker
                 .pinned_exe_stem()
                 .is_some_and(|pin| !pin.eq_ignore_ascii_case(&new_id.exe_stem));
             if !blocked_by_pin {
+                {
+                    let mut rb = ring_buffer.lock();
+                    if rb.current_game_name() != new_id.game_name {
+                        rb.set_current_game_name(&new_id.game_name);
+                        decision.request_keyframe = true;
+                    }
+                }
                 let identity_changed = active_game_identity
                     .as_ref()
                     .is_none_or(|prev| !prev.same_process(&new_id));
@@ -650,6 +663,23 @@ pub fn reconcile_foreground_game_poll(
     }
 
     decision
+}
+
+/// Computes the explicit idle/waiting audio route label when no capture pipeline is active.
+pub fn idle_audio_route_for_mode(
+    audio_mode: AudioMode,
+    pinned_exe_stem: Option<&str>,
+) -> EffectiveAudioRoute {
+    match audio_mode {
+        AudioMode::VideoOnly => EffectiveAudioRoute::VideoOnly,
+        AudioMode::GameOnly => match pinned_exe_stem.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pin) => EffectiveAudioRoute::WaitingForPinnedGame {
+                pinned_stem: pin.to_string(),
+            },
+            None => EffectiveAudioRoute::WaitingForGameAudio,
+        },
+        AudioMode::ExcludeDiscord | AudioMode::IncludeAll => EffectiveAudioRoute::Initializing,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,16 +719,15 @@ fn run_supervisor_loop(
     let waitable_timer = create_high_res_timer();
 
     let mut pipeline_opt: Option<LivePipeline> = None;
+    let mut epoch_health_opt: Option<EpochHealthGate> = None;
     let mut current_phase = RuntimePhase::Starting;
-    let mut effective_audio_route = if cfg.audio_mode == AudioMode::VideoOnly {
-        EffectiveAudioRoute::VideoOnly
-    } else {
-        EffectiveAudioRoute::Initializing
-    };
+    let mut effective_audio_route =
+        idle_audio_route_for_mode(cfg.audio_mode, game_tracker.pinned_exe_stem());
     let mut last_error: Option<String> = None;
     let mut recovery_attempt: u32 = 0;
     let mut retry_after: Option<Instant> = None;
     let mut topology_debounce_until: Option<Instant> = None;
+    let mut user_requested_display_refresh = false;
     let mut last_game_poll = Instant::now() - Duration::from_secs(1);
     let mut last_mem_check = Instant::now();
     let mut last_ui_status_push = Instant::now() - Duration::from_secs(2);
@@ -777,6 +806,9 @@ fn run_supervisor_loop(
                         if let Some(p) = pipeline_opt.take() {
                             p.retire();
                         }
+                        epoch_health_opt = None;
+                        effective_audio_route =
+                            idle_audio_route_for_mode(cfg.audio_mode, game_tracker.pinned_exe_stem());
                         audio_ctrl.send(AudioWorkerCmd::StopStream);
                         let _ = audio_ctrl.drain_control_events();
                         while audio_pkt_rx.try_recv().is_ok() {}
@@ -812,6 +844,7 @@ fn run_supervisor_loop(
                         &mut retry_after,
                         &mut last_error,
                     );
+                    user_requested_display_refresh = true;
                     topology_debounce_until = Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
                 }
                 SupervisorCmd::Pause(reason) => {
@@ -826,6 +859,7 @@ fn run_supervisor_loop(
                     if let Some(p) = pipeline_opt.take() {
                         p.retire();
                     }
+                    epoch_health_opt = None;
                     audio_ctrl.send(AudioWorkerCmd::StopStream);
                     frozen_unfocused_game = None;
                     if session_locked || system_suspended {
@@ -877,10 +911,11 @@ fn run_supervisor_loop(
                     }
                 }
                 SupervisorCmd::PinCurrentGame => {
-                    if let Some(_name) = game_tracker.pin_last_seen_or_foreground()
-                        && (cfg.monitor_mode == MonitorMode::ActiveGame
-                            || cfg.audio_mode == AudioMode::GameOnly)
-                    {
+                    let was_faulted = matches!(
+                        current_phase,
+                        RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
+                    );
+                    if let Some(_name) = game_tracker.pin_last_seen_or_foreground() {
                         active_game_identity = game_tracker
                             .last_seen_eligible()
                             .filter(|g| g.is_verified())
@@ -891,21 +926,31 @@ fn run_supervisor_loop(
                             &mut retry_after,
                             &mut last_error,
                         );
-                        force_rebuild = true;
+                        if cfg.monitor_mode == MonitorMode::ActiveGame
+                            || cfg.audio_mode == AudioMode::GameOnly
+                            || was_faulted
+                        {
+                            force_rebuild = true;
+                        }
                     }
                 }
                 SupervisorCmd::ClearPinnedGame => {
+                    let was_faulted = matches!(
+                        current_phase,
+                        RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
+                    );
                     if game_tracker.clear_pin() {
                         active_game_identity = None;
+                        reset_phase_for_retry(
+                            &mut current_phase,
+                            &mut recovery_attempt,
+                            &mut retry_after,
+                            &mut last_error,
+                        );
                         if cfg.monitor_mode == MonitorMode::ActiveGame
                             || cfg.audio_mode == AudioMode::GameOnly
+                            || was_faulted
                         {
-                            reset_phase_for_retry(
-                                &mut current_phase,
-                                &mut recovery_attempt,
-                                &mut retry_after,
-                                &mut last_error,
-                            );
                             force_rebuild = true;
                         }
                     }
@@ -1001,6 +1046,7 @@ fn run_supervisor_loop(
         // 2. Debounced display topology refresh (`WM_DISPLAYCHANGE`):
         if topology_debounce_until.is_some_and(|t| Instant::now() >= t) {
             topology_debounce_until = None;
+            let user_refresh = std::mem::replace(&mut user_requested_display_refresh, false);
             let fresh_displays = enumerate_displays();
             let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(fresh_displays.clone()));
             if let Some(ref w) = wake {
@@ -1017,12 +1063,16 @@ fn run_supervisor_loop(
                         && d.device_path == pipe.display.device_path
                 })
             });
-            let _ = displays.len();
+            let topology_differs = displays.len() != fresh_displays.len()
+                || displays.iter().zip(fresh_displays.iter()).any(|(a, b)| {
+                    a.hmonitor_raw != b.hmonitor_raw
+                        || a.width != b.width
+                        || a.height != b.height
+                        || a.is_primary != b.is_primary
+                        || a.device_path != b.device_path
+                });
             displays = fresh_displays;
-            if active_changed
-                || pipeline_opt.is_none()
-                || matches!(current_phase, RuntimePhase::Faulted(_))
-            {
+            if user_refresh || active_changed || topology_differs {
                 reset_phase_for_retry(
                     &mut current_phase,
                     &mut recovery_attempt,
@@ -1042,6 +1092,9 @@ fn run_supervisor_loop(
                     route,
                 } => {
                     if ev_ep == epoch {
+                        if let Some(ref mut h) = epoch_health_opt {
+                            h.on_audio_epoch_format(ev_ep, route.clone(), Instant::now());
+                        }
                         effective_audio_route = route;
                         ring_buffer.lock().set_audio_config(config);
                     }
@@ -1060,6 +1113,10 @@ fn run_supervisor_loop(
                     error,
                 } => {
                     if ev_ep == epoch {
+                        if let Some(ref mut h) = epoch_health_opt {
+                            h.on_error(ev_ep);
+                        }
+                        epoch_health_opt = None;
                         if let Some(p) = pipeline_opt.take() {
                             p.retire();
                         }
@@ -1078,10 +1135,13 @@ fn run_supervisor_loop(
 
         // 3b. Drain compressed AAC data packets from the bounded packet queue (filtering strictly by active `epoch`):
         while let Ok(pkt_msg) = audio_pkt_rx.try_recv() {
-            if pkt_msg.epoch == epoch {
-                ring_buffer
+            if pkt_msg.epoch == epoch
+                && ring_buffer
                     .lock()
-                    .push_audio_packet_epoch(pkt_msg.epoch, pkt_msg.packet);
+                    .push_audio_packet_epoch(pkt_msg.epoch, pkt_msg.packet)
+                && let Some(ref mut h) = epoch_health_opt
+            {
+                h.on_audio_packet(pkt_msg.epoch, Instant::now());
             }
         }
 
@@ -1175,7 +1235,13 @@ fn run_supervisor_loop(
             if let Some(p) = pipeline_opt.take() {
                 p.retire();
             }
+            epoch_health_opt = None;
             audio_ctrl.send(AudioWorkerCmd::StopStream);
+        }
+
+        if pipeline_opt.is_none() && cfg.audio_mode == AudioMode::GameOnly {
+            effective_audio_route =
+                idle_audio_route_for_mode(cfg.audio_mode, game_tracker.pinned_exe_stem());
         }
 
         if !is_any_hard_paused
@@ -1201,8 +1267,12 @@ fn run_supervisor_loop(
                     {
                         DisplayResolution::Resolved(disp.clone())
                     } else {
+                        let wait_reason = match game_tracker.pinned_exe_stem() {
+                            Some(pin) => format!("Waiting for pinned game '{pin}'"),
+                            None => "Waiting for eligible foreground game".to_string(),
+                        };
                         DisplayResolution::WaitingForDisplay {
-                            reason: "Waiting for eligible foreground game".to_string(),
+                            reason: wait_reason,
                         }
                     }
                 }
@@ -1296,27 +1366,21 @@ fn run_supervisor_loop(
                             });
                             pipe.request_immediate_idr();
                             current_phase = RuntimePhase::Warming;
-                            recovery_attempt = 0;
-                            last_error = None;
+                            // Do NOT reset `recovery_attempt = 0` yet! `EpochHealthGate` resets `recovery_attempt`
+                            // only after BOTH video IDR and expected audio/AAC health survive `EPOCH_HEALTH_STABILITY_WINDOW`!
+                            epoch_health_opt =
+                                Some(EpochHealthGate::new(epoch, cfg.audio_mode, Instant::now()));
                             pipeline_opt = Some(pipe);
                         }
                         Err(e) => {
-                            let err_msg = format!("{e:#}");
-                            last_error = Some(err_msg.clone());
-                            let delay_ms = RECOVERY_BACKOFF_MS
-                                .get(recovery_attempt as usize)
-                                .copied()
-                                .unwrap_or(10_000);
-                            recovery_attempt = recovery_attempt.saturating_add(1);
-                            if recovery_attempt >= 8 {
-                                current_phase = RuntimePhase::Faulted(err_msg);
-                            } else {
-                                retry_after = Some(Instant::now() + Duration::from_millis(delay_ms));
-                                current_phase = RuntimePhase::Recovering {
-                                    error: err_msg,
-                                    attempt: recovery_attempt,
-                                };
-                            }
+                            epoch_health_opt = None;
+                            schedule_pipeline_recovery(
+                                format!("{e:#}"),
+                                &mut recovery_attempt,
+                                &mut retry_after,
+                                &mut current_phase,
+                                &mut last_error,
+                            );
                         }
                     }
                 }
@@ -1339,8 +1403,15 @@ fn run_supervisor_loop(
                             let saved_game_label = ring_buffer.lock().current_game_name().to_string();
                             audio_ctrl.send(AudioWorkerCmd::StopStream);
                             keep_pipe = false;
+                            epoch_health_opt = None;
                             game_tracker.clear_accepted();
                             active_game_identity = None;
+                            if cfg.audio_mode == AudioMode::GameOnly {
+                                effective_audio_route = idle_audio_route_for_mode(
+                                    cfg.audio_mode,
+                                    game_tracker.pinned_exe_stem(),
+                                );
+                            }
                             frozen_unfocused_game = Some(saved_game_label.clone());
                             current_phase = RuntimePhase::Paused(
                                 PauseReason::GameUnfocusedLastAvailable {
@@ -1395,6 +1466,7 @@ fn run_supervisor_loop(
                             ready_pkts,
                             &ring_buffer,
                             &mut current_phase,
+                            epoch_health_opt.as_mut(),
                             &mut keep_pipe,
                         );
                     }
@@ -1457,6 +1529,7 @@ fn run_supervisor_loop(
                                                 out_pkts,
                                                 &ring_buffer,
                                                 &mut current_phase,
+                                                epoch_health_opt.as_mut(),
                                                 &mut keep_pipe,
                                             );
                                         }
@@ -1558,6 +1631,7 @@ fn run_supervisor_loop(
                                                         out_pkts,
                                                         &ring_buffer,
                                                         &mut current_phase,
+                                                        epoch_health_opt.as_mut(),
                                                         &mut keep_pipe,
                                                     );
                                                 }
@@ -1616,8 +1690,17 @@ fn run_supervisor_loop(
             }
 
             if keep_pipe {
+                if pipe.focus_grace_started.is_none()
+                    && epoch_health_opt
+                        .as_mut()
+                        .is_some_and(|h| h.check_ready_to_reset_recovery(Instant::now()))
+                {
+                    recovery_attempt = 0;
+                    last_error = None;
+                }
                 pipeline_opt = Some(pipe);
             } else {
+                epoch_health_opt = None;
                 pipe.retire();
             }
         } else if cfg.monitor_mode == MonitorMode::ActiveGame
@@ -1765,6 +1848,7 @@ fn ingest_encoded_video_packets(
     packets: Vec<crate::ring_buffer::EncodedPacket>,
     ring_buffer: &Arc<Mutex<ReplayRingBuffer>>,
     current_phase: &mut RuntimePhase,
+    mut epoch_health: Option<&mut EpochHealthGate>,
     keep_pipe: &mut bool,
 ) {
     if packets.is_empty() {
@@ -1793,6 +1877,9 @@ fn ingest_encoded_video_packets(
             {
                 pipe.has_received_idr = true;
                 *current_phase = RuntimePhase::Ready;
+                if let Some(ref mut h) = epoch_health {
+                    h.on_video_idr(pipe.epoch, Instant::now());
+                }
             }
         }
     }
@@ -1813,7 +1900,7 @@ fn ingest_encoded_video_packets(
     }
 }
 
-fn schedule_pipeline_recovery(
+pub fn schedule_pipeline_recovery(
     err_msg: String,
     recovery_attempt: &mut u32,
     retry_after: &mut Option<Instant>,

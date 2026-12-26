@@ -579,6 +579,22 @@ impl ActiveGameTracker {
         self.pinned_exe_stem = stem
             .map(|s| strip_exe_suffix(s.trim()).trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        if let Some(ref pin) = self.pinned_exe_stem {
+            if self
+                .accepted_game
+                .as_ref()
+                .is_some_and(|g| !g.exe_stem.eq_ignore_ascii_case(pin))
+            {
+                self.accepted_game = None;
+            }
+            if self
+                .pending_candidate
+                .as_ref()
+                .is_some_and(|(g, _)| !g.exe_stem.eq_ignore_ascii_case(pin))
+            {
+                self.pending_candidate = None;
+            }
+        }
     }
 
     pub fn pinned_exe_stem(&self) -> Option<&str> {
@@ -600,12 +616,14 @@ impl ActiveGameTracker {
     /// Pins the currently focused (or most recently focused before opening the tray) verified non-shell/non-chat app.
     pub fn pin_last_seen_or_foreground(&mut self) -> Option<String> {
         self.refresh_last_seen_foreground();
-        if let Some(ref g) = self.last_seen_eligible
-            && g.is_verified()
+        if let Some((stem, name)) = self
+            .last_seen_eligible
+            .as_ref()
+            .filter(|g| g.is_verified())
+            .map(|g| (g.exe_stem.clone(), g.game_name.clone()))
         {
-            let lower = g.exe_stem.to_ascii_lowercase();
-            self.pinned_exe_stem = Some(lower);
-            return Some(g.game_name.clone());
+            self.set_pinned_exe_stem(Some(stem));
+            return Some(name);
         }
         None
     }
@@ -615,6 +633,11 @@ impl ActiveGameTracker {
         let Some(ref accepted) = self.accepted_game else {
             return false;
         };
+        if let Some(ref pin) = self.pinned_exe_stem
+            && !accepted.exe_stem.eq_ignore_ascii_case(pin)
+        {
+            return false;
+        }
         self.is_identity_and_hwnd_still_foreground(&accepted.identity(), Some(accepted.hwnd_raw))
     }
 
@@ -730,18 +753,16 @@ impl ActiveGameTracker {
         self.last_seen_eligible = Some(candidate.clone());
 
         let stem_lower = candidate.exe_stem.to_ascii_lowercase();
-        let matches_pinned = self
-            .pinned_exe_stem
-            .as_ref()
-            .is_some_and(|p| p.eq_ignore_ascii_case(&stem_lower));
-        let matches_list = configured_game_exes
-            .iter()
-            .any(|g| strip_exe_suffix(g).eq_ignore_ascii_case(&stem_lower));
 
-        // Require explicit match when user configured `game_exes` or pinned a game;
-        // if both are empty in ActiveGame mode, accept any non-shell/non-chat/non-launcher top-level fullscreen/windowed app.
-        let eligible = if !configured_game_exes.is_empty() || self.pinned_exe_stem.is_some() {
-            matches_pinned || matches_list
+        // Single consistent pinning invariant:
+        // When `pinned_exe_stem` is active, ONLY that pinned executable is eligible in `ActiveGame`
+        // (another game present in `configured_game_exes` MUST NOT override the pin or trigger rebuild thrashing!).
+        let eligible = if let Some(ref pin) = self.pinned_exe_stem {
+            pin.eq_ignore_ascii_case(&stem_lower)
+        } else if !configured_game_exes.is_empty() {
+            configured_game_exes
+                .iter()
+                .any(|g| strip_exe_suffix(g).eq_ignore_ascii_case(&stem_lower))
         } else {
             true
         };
