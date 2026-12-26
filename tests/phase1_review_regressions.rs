@@ -6,14 +6,18 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
 use parking_lot::Mutex;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
 use flashclip::audio::{
-    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
+    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd, GameAudioTarget,
+    is_process_still_alive_with_creation_time, query_process_creation_time_100ns,
+    verify_game_audio_target_with, verify_live_process_times,
 };
 use flashclip::budget::MIB;
 use flashclip::capture::{
@@ -29,8 +33,8 @@ use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
 };
 use flashclip::runtime::{
-    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, PauseReason, PrivacyClipboardGate,
-    RuntimePhase, SaveKind, active_mf_guard_count,
+    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, OwnedHandle, PauseReason,
+    PrivacyClipboardGate, RuntimePhase, SaveKind, active_mf_guard_count,
 };
 use flashclip::save::{SaveJob, execute_save_job};
 use flashclip::timeline::{
@@ -38,7 +42,7 @@ use flashclip::timeline::{
 };
 use flashclip::{
     ForegroundFocusSample, reconcile_foreground_game_poll, reconcile_monitor_mode_transition,
-    reset_phase_for_retry,
+    reset_phase_for_retry, resolve_epoch_game_audio_target,
 };
 
 static MF_TEST_LOCK: StdMutex<()> = StdMutex::new(());
@@ -90,6 +94,7 @@ fn regression_p0_1_full_channel_audio_shutdown_without_deadlock() {
         mode: AudioMode::GameOnly,
         bitrate_bps: 128_000,
         game_target: None,
+        pinned_exe_stem: None,
     });
     ctrl.send(AudioWorkerCmd::SetVideoOrigin {
         epoch: 1,
@@ -113,6 +118,7 @@ fn regression_p0_1_full_channel_audio_shutdown_without_deadlock() {
         mode: AudioMode::GameOnly,
         bitrate_bps: 128_000,
         game_target: None,
+        pinned_exe_stem: None,
     });
     ctrl.send(AudioWorkerCmd::SetVideoOrigin {
         epoch: 2,
@@ -693,6 +699,7 @@ fn regression_r2_2_audio_control_events_delivered_under_100_percent_packet_satur
         mode: AudioMode::GameOnly,
         bitrate_bps: 128_000,
         game_target: None,
+        pinned_exe_stem: None,
     });
     ctrl.send(AudioWorkerCmd::SetVideoOrigin {
         epoch: 10,
@@ -857,11 +864,16 @@ fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_au
     assert_eq!(rb.lock().current_game_name(), "cyberpunk2077");
     assert_eq!(active_id, Some(game_b_same_mon.identity()));
     assert_eq!(
-        active_id.as_ref().unwrap().to_audio_target().pid,
+        active_id.as_ref().unwrap().try_to_audio_target().unwrap().pid,
         5200
     );
     assert_eq!(
-        active_id.as_ref().unwrap().to_audio_target().create_time_100ns,
+        active_id
+            .as_ref()
+            .unwrap()
+            .try_to_audio_target()
+            .unwrap()
+            .create_time_100ns,
         133_000_000_222
     );
     assert!(
@@ -1134,4 +1146,375 @@ fn regression_r2_5_wm_nccreate_setwindowlongptr_failure_frees_userdata_with_zero
     assert_eq!(rx.try_recv(), Ok(ControlWindowEvent::Wake));
     drop(win);
     pump_thread_messages();
+}
+
+// ============================================================================
+// Review-3 Fix #1 (P0): Pinned game exit under GameOnly NEVER falls back to another foreground app
+// ============================================================================
+#[test]
+fn regression_r3_1_pinned_game_exit_never_falls_back_to_other_foreground_app_in_game_only() {
+    let pinned_elden = EligibleGameWindow {
+        hwnd_raw: 0x3100,
+        pid: 6100,
+        create_time_100ns: 133_111_000_111,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 88,
+    };
+    let other_fg_app = EligibleGameWindow {
+        hwnd_raw: 0x3200,
+        pid: 7200,
+        create_time_100ns: 133_222_000_222,
+        exe_stem: "cyberpunk2077".to_string(),
+        game_name: "cyberpunk2077".to_string(),
+        hmonitor_raw: 88,
+    };
+
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+
+    let mut tracker = ActiveGameTracker::new();
+    tracker.record_eligible_foreground(pinned_elden.clone());
+    tracker.set_pinned_exe_stem(Some("eldenring.exe".to_string()));
+    assert_eq!(tracker.pinned_exe_stem(), Some("eldenring"));
+
+    let mut active_id = Some(pinned_elden.identity());
+    let mut frozen = None;
+
+    // 1. While pinned `eldenring` (PID 6100) is alive, `GameOnly` resolves strictly to `eldenring`:
+    let alive_before_exit = resolve_epoch_game_audio_target(
+        tracker.pinned_exe_stem(),
+        &mut active_id,
+        Some(&pinned_elden.identity()),
+        tracker.last_seen_eligible(),
+        |pid, ct| (pid, ct) == (6100, 133_111_000_111),
+    );
+    assert_eq!(
+        alive_before_exit.game_target.as_ref().map(|t| t.pid),
+        Some(6100)
+    );
+    assert_eq!(
+        alive_before_exit.pinned_exe_stem.as_deref(),
+        Some("eldenring")
+    );
+
+    // 2. Pinned `eldenring` EXITS (`is_alive(6100, ..) == false`) while `other_fg_app` (`cyberpunk2077`, PID 7200)
+    // is alive AND holds foreground focus!
+    let poll_dec = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        Instant::now(),
+        ForegroundFocusSample::EligibleGame(other_fg_app.clone()),
+        Some(88),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert!(
+        !poll_dec.rebuild_epoch,
+        "Blocked-by-pin foreground app must not hijack GameOnly epoch"
+    );
+    assert_ne!(
+        active_id,
+        Some(other_fg_app.identity()),
+        "active_game_identity must NEVER switch to unpinned foreground app"
+    );
+
+    // Epoch rebuild (triggered by `RouteInvalidated` when watched PID 6100 exited):
+    // Both `bound_identity` AND `tracker.last_seen_eligible()` point to live `other_fg_app` (PID 7200),
+    // yet `resolve_epoch_game_audio_target` MUST fail closed (`game_target: None`)!
+    let after_pinned_exit = resolve_epoch_game_audio_target(
+        tracker.pinned_exe_stem(),
+        &mut active_id,
+        Some(&other_fg_app.identity()),
+        tracker.last_seen_eligible(),
+        |pid, ct| (pid, ct) == (7200, 133_222_000_222), // 6100 is dead; 7200 is alive!
+    );
+    assert!(
+        after_pinned_exit.game_target.is_none(),
+        "P0 FAIL-CLOSED VIOLATION: Pinned game exit must NEVER fall back to foreground app's audio!"
+    );
+    assert!(
+        active_id.is_none(),
+        "Dead pinned active_game_identity must be cleared without adopting unpinned app"
+    );
+    assert_eq!(
+        after_pinned_exit.pinned_exe_stem.as_deref(),
+        Some("eldenring")
+    );
+
+    // Defense-in-depth in `audio.rs`: even if `other_fg_app`'s `GameAudioTarget` were passed directly
+    // alongside `pinned_exe_stem = Some("eldenring")`, `verify_game_audio_target_with` rejects it!
+    let wrong_target = other_fg_app.identity().try_to_audio_target().unwrap();
+    assert!(
+        verify_game_audio_target_with(Some(&wrong_target), Some("eldenring"), |_| {
+            Some(133_222_000_222)
+        })
+        .is_none()
+    );
+
+    // Live `AudioCaptureController` surfaces explicit `WaitingForPinnedGame { pinned_stem: "eldenring" }` muted status:
+    let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (pkt_tx, _pkt_rx) = bounded::<AudioPacketMsg>(8);
+    let mut ctrl = AudioCaptureController::spawn(pkt_tx);
+    ctrl.send(AudioWorkerCmd::StartEpoch {
+        epoch: 31,
+        mode: AudioMode::GameOnly,
+        bitrate_bps: 128_000,
+        game_target: after_pinned_exit.game_target,
+        pinned_exe_stem: after_pinned_exit.pinned_exe_stem,
+    });
+    let mut saw_waiting_pinned = false;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        for ev in ctrl.drain_control_events() {
+            if let AudioControlEvent::EpochFormat {
+                epoch: 31,
+                route: EffectiveAudioRoute::WaitingForPinnedGame { ref pinned_stem },
+                ..
+            } = ev
+            {
+                assert_eq!(pinned_stem, "eldenring");
+                saw_waiting_pinned = true;
+            }
+        }
+        if saw_waiting_pinned {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_waiting_pinned,
+        "Expected explicit WaitingForPinnedGame('eldenring') muted status when pinned game is gone"
+    );
+    ctrl.shutdown_and_join();
+
+    // 3. Once the user explicitly unpins (`tracker.clear_pin()`), `GameOnly` is permitted to target `other_fg_app`:
+    assert!(tracker.clear_pin());
+    assert!(tracker.pinned_exe_stem().is_none());
+    let after_unpin = resolve_epoch_game_audio_target(
+        tracker.pinned_exe_stem(),
+        &mut active_id,
+        Some(&other_fg_app.identity()),
+        tracker.last_seen_eligible(),
+        |pid, ct| (pid, ct) == (7200, 133_222_000_222),
+    );
+    assert_eq!(after_unpin.game_target.as_ref().map(|t| t.pid), Some(7200));
+    assert!(after_unpin.pinned_exe_stem.is_none());
+}
+
+// ============================================================================
+// Review-3 Fix #2 (P1): Zero create_time_100ns is strictly rejected across display & audio
+// ============================================================================
+#[test]
+fn regression_r3_2_zero_create_time_100ns_rejected_across_display_and_audio_verification() {
+    let self_pid = std::process::id();
+    let real_ct = query_process_creation_time_100ns(self_pid)
+        .expect("Current test process must have a valid non-zero GetProcessTimes creation time");
+    assert_ne!(real_ct, 0);
+
+    // 1. `display.rs`: `GameIdentity` and `EligibleGameWindow` with `create_time_100ns == 0` fail closed
+    // EVEN when `pid` matches `self_pid`!
+    let unverified_win = EligibleGameWindow {
+        hwnd_raw: 0x4400,
+        pid: self_pid,
+        create_time_100ns: 0,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 99,
+    };
+    let unverified_id = unverified_win.identity();
+    assert!(!unverified_win.is_verified());
+    assert!(!unverified_id.is_verified());
+    assert!(
+        !unverified_id.same_process(&unverified_id),
+        "create_time_100ns == 0 must NEVER match as same_process even with identical PID"
+    );
+    assert!(
+        !unverified_win.same_process(&unverified_win),
+        "EligibleGameWindow with create_time_100ns == 0 must NEVER match same_process"
+    );
+    assert!(
+        unverified_id.try_to_audio_target().is_none(),
+        "try_to_audio_target must return None when create_time_100ns == 0"
+    );
+
+    let mut tracker = ActiveGameTracker::new();
+    tracker.record_eligible_foreground(unverified_win.clone());
+    assert!(
+        tracker.last_seen_eligible().is_none(),
+        "record_eligible_foreground must reject create_time_100ns == 0"
+    );
+    let t0 = Instant::now();
+    assert!(
+        tracker
+            .observe_candidate_for_active_game(Some(unverified_win.clone()), &[], t0)
+            .is_none()
+    );
+    assert!(
+        tracker
+            .observe_candidate_for_active_game(
+                Some(unverified_win.clone()),
+                &[],
+                t0 + Duration::from_secs(2)
+            )
+            .is_none(),
+        "observe_candidate_for_active_game must never accept create_time_100ns == 0"
+    );
+
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 16 * MIB));
+    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "Desktop");
+    let mut active_id: Option<GameIdentity> = None;
+    let mut frozen = None;
+    let dec = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0,
+        ForegroundFocusSample::EligibleGame(unverified_win.clone()),
+        Some(99),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!dec.rebuild_epoch);
+    assert!(active_id.is_none());
+
+    let mut seeded_bad_active = Some(unverified_id.clone());
+    let resolved = resolve_epoch_game_audio_target(
+        None,
+        &mut seeded_bad_active,
+        Some(&unverified_id),
+        Some(&unverified_win),
+        |_pid, _ct| true,
+    );
+    assert!(resolved.game_target.is_none());
+    assert!(seeded_bad_active.is_none());
+
+    // 2. `audio.rs`: `verify_live_process_times`, `is_process_still_alive_with_creation_time`,
+    // and `verify_game_audio_target_with` all reject `create_time_100ns == 0` even when PID is live `self_pid`!
+    assert!(!verify_live_process_times(self_pid, 0, real_ct, 0));
+    assert!(!verify_live_process_times(self_pid, real_ct, 0, 0));
+    assert!(!verify_live_process_times(self_pid, 0, 0, 0));
+    assert!(
+        !is_process_still_alive_with_creation_time(self_pid, 0),
+        "is_process_still_alive_with_creation_time MUST reject expected_creation_100ns == 0 on live PID!"
+    );
+    assert!(is_process_still_alive_with_creation_time(self_pid, real_ct));
+
+    let zero_ct_target = GameAudioTarget {
+        pid: self_pid,
+        create_time_100ns: 0,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+    };
+    assert!(!zero_ct_target.is_verified());
+    assert!(
+        verify_game_audio_target_with(Some(&zero_ct_target), None, |_| Some(real_ct)).is_none(),
+        "GameAudioTarget with create_time_100ns == 0 must be rejected even if live process exists"
+    );
+    assert!(
+        verify_game_audio_target_with(Some(&zero_ct_target), None, |_| Some(0)).is_none(),
+        "GameAudioTarget with create_time_100ns == 0 must be rejected even if query returns 0"
+    );
+
+    let verified_target = GameAudioTarget {
+        pid: self_pid,
+        create_time_100ns: real_ct,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+    };
+    assert!(
+        verify_game_audio_target_with(Some(&verified_target), None, |_| None).is_none(),
+        "GetProcessTimes failure (None) must fail closed"
+    );
+    assert!(
+        verify_game_audio_target_with(Some(&verified_target), None, |_| Some(0)).is_none(),
+        "GetProcessTimes returning 0 must fail closed"
+    );
+    assert_eq!(
+        verify_game_audio_target_with(Some(&verified_target), None, |_| Some(real_ct)),
+        Some((self_pid, real_ct, "eldenring".to_string()))
+    );
+}
+
+// ============================================================================
+// Review-3 Fix #3 (P1): Runtime AAC encoding failure delivers EncoderFailed under packet saturation
+// ============================================================================
+#[test]
+fn regression_r3_3_runtime_aac_encoding_error_delivers_encoder_failed_under_packet_saturation() {
+    let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let wake_ev = unsafe {
+        CreateEventW(None, true, false, None)
+            .ok()
+            .and_then(OwnedHandle::new)
+            .map(Arc::new)
+            .expect("CreateEventW for supervisor wake")
+    };
+
+    // Tiny capacity-2 AAC packet channel intentionally kept 100% FULL (`pkt_rx` never drained!):
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(2);
+    let mut ctrl = AudioCaptureController::spawn_with_wake(pkt_tx, Some(Arc::clone(&wake_ev)));
+
+    ctrl.send(AudioWorkerCmd::StartEpoch {
+        epoch: 42,
+        mode: AudioMode::GameOnly,
+        bitrate_bps: 128_000,
+        game_target: None,
+        pinned_exe_stem: None,
+    });
+    ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+        epoch: 42,
+        origin_qpc_hns: qpc_now_hns() - 7_000_000, // Synthesizes >30 AAC packets immediately, saturating `pkt_rx`!
+    });
+
+    let fill_deadline = Instant::now() + Duration::from_secs(2);
+    while !pkt_rx.is_full() && Instant::now() < fill_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pkt_rx.is_full(), "AAC packet queue must be 100% saturated");
+    let _ = ctrl.drain_control_events();
+    unsafe {
+        let _ = ResetEvent(wake_ev.raw());
+    }
+
+    // Inject a runtime AAC encoding error on the next `encode_grid_pcm` call inside `encode_and_send_grid_chunk`
+    // while `pkt_rx` remains 100% saturated:
+    ctrl.send(AudioWorkerCmd::SimulateRuntimeEncodeFailure {
+        epoch: 42,
+        error: "Simulated MFT ProcessOutput runtime failure".to_string(),
+    });
+
+    // Supervisor wake event MUST be signaled immediately when `EncoderFailed` is published to `AudioControlMailbox`:
+    let wait_rc = unsafe { WaitForSingleObject(wake_ev.raw(), 1500) };
+    assert_eq!(
+        wait_rc, WAIT_OBJECT_0,
+        "Runtime AAC failure must wake supervisor event immediately!"
+    );
+
+    let events = ctrl.drain_control_events();
+    let saw_encoder_failed = events.iter().any(|ev| {
+        matches!(
+            ev,
+            AudioControlEvent::EncoderFailed { epoch: 42, error }
+                if error.contains("Simulated MFT ProcessOutput runtime failure")
+        )
+    });
+    assert!(
+        saw_encoder_failed,
+        "Expected AudioControlEvent::EncoderFailed(epoch=42) via lossless mailbox under saturation; got {events:?}"
+    );
+    assert!(
+        pkt_rx.is_full(),
+        "Packet queue remained 100% saturated throughout lossless EncoderFailed delivery"
+    );
+
+    ctrl.shutdown_and_join();
+    drop(pkt_rx);
 }

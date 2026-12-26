@@ -149,14 +149,33 @@ pub fn query_process_creation_time_100ns(pid: u32) -> Option<u64> {
     }
 }
 
+/// Pure fail-closed validator ensuring both `expected_creation_100ns` and `live_creation_100ns` are strictly non-zero
+/// and identical, and the process has not exited (`exit_time_100ns == 0`).
+#[inline]
+pub fn verify_live_process_times(
+    pid: u32,
+    expected_creation_100ns: u64,
+    live_creation_100ns: u64,
+    exit_time_100ns: u64,
+) -> bool {
+    pid != 0
+        && expected_creation_100ns != 0
+        && live_creation_100ns != 0
+        && live_creation_100ns == expected_creation_100ns
+        && exit_time_100ns == 0
+}
+
 pub fn is_process_still_alive_with_creation_time(pid: u32, expected_creation_100ns: u64) -> bool {
+    if pid == 0 || expected_creation_100ns == 0 {
+        return false;
+    }
     unsafe {
         let Ok(h_sync) = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             false,
             pid,
         ) else {
-            // If SYNCHRONIZE isn't granted, fall back to creation time + exit_ft == 0 check.
+            // If SYNCHRONIZE isn't granted, fall back to strict non-zero creation time + exit_ft == 0 check.
             return query_process_alive_via_times(pid, expected_creation_100ns);
         };
         let Some(guard) = OwnedHandle::new(h_sync) else {
@@ -170,6 +189,9 @@ pub fn is_process_still_alive_with_creation_time(pid: u32, expected_creation_100
 }
 
 fn query_process_alive_via_times(pid: u32, expected_creation_100ns: u64) -> bool {
+    if pid == 0 || expected_creation_100ns == 0 {
+        return false;
+    }
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -194,7 +216,7 @@ fn query_process_alive_via_times(pid: u32, expected_creation_100ns: u64) -> bool
         }
         let ct = ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64);
         let et = ((exit_ft.dwHighDateTime as u64) << 32) | (exit_ft.dwLowDateTime as u64);
-        (expected_creation_100ns == 0 || ct == expected_creation_100ns) && et == 0
+        verify_live_process_times(pid, expected_creation_100ns, ct, et)
     }
 }
 
@@ -651,17 +673,54 @@ fn initialize_default_endpoint_stream() -> Result<ActiveWasapiStream> {
 pub struct GameAudioTarget {
     pub pid: u32,
     pub create_time_100ns: u64,
+    pub exe_stem: String,
     pub game_name: String,
+}
+
+impl GameAudioTarget {
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        self.pid != 0 && self.create_time_100ns != 0
+    }
+}
+
+/// Fail-closed verifier for `AudioMode::GameOnly` targets:
+/// - Rejects `pid == 0` or `create_time_100ns == 0` unconditionally (never matches an unverified process).
+/// - When `pinned_exe_stem` is `Some(pin)`, rejects any target whose `exe_stem` does not match `pin`.
+/// - Requires `query_live_ct(pid)` to return a non-zero timestamp identical to `target.create_time_100ns`.
+pub fn verify_game_audio_target_with<F>(
+    target: Option<&GameAudioTarget>,
+    pinned_exe_stem: Option<&str>,
+    query_live_ct: F,
+) -> Option<(u32, u64, String)>
+where
+    F: FnOnce(u32) -> Option<u64>,
+{
+    let t = target?;
+    if !t.is_verified() {
+        return None;
+    }
+    if let Some(pin) = pinned_exe_stem.map(str::trim).filter(|s| !s.is_empty())
+        && !t.exe_stem.eq_ignore_ascii_case(pin)
+    {
+        return None;
+    }
+    let live_ct = query_live_ct(t.pid)?;
+    if live_ct == 0 || live_ct != t.create_time_100ns {
+        return None;
+    }
+    Some((t.pid, live_ct, t.game_name.clone()))
 }
 
 /// Opens the requested `AudioMode` strictly adhering to the Section 2.4 privacy rules:
 /// - `ExcludeDiscord` NEVER falls back to unrestricted endpoint capture; if Discord is closed, ambiguous, or activation fails, render audio is muted (`MutedExclusionUnavailable`).
 /// - `IncludeAll` prefers process loopback excluding FlashClip's own PID (capturing across playback devices while omitting FlashClip's chime), with labeled `DefaultEndpointLoopback` fallback.
-/// - `GameOnly` captures ONLY the verified `(pid, create_time_100ns)` game tree, muting (`WaitingForGameAudio`) when absent or mismatched.
+/// - `GameOnly` captures ONLY the verified non-zero `(pid, create_time_100ns)` game tree (and strictly respects `pinned_exe_stem`), failing closed when absent or mismatched.
 /// - `VideoOnly` opens no audio devices.
 fn open_route(
     mode: AudioMode,
     game_target: Option<&GameAudioTarget>,
+    pinned_exe_stem: Option<&str>,
 ) -> (Option<ActiveWasapiStream>, EffectiveAudioRoute) {
     match mode {
         AudioMode::VideoOnly => (None, EffectiveAudioRoute::VideoOnly),
@@ -725,26 +784,29 @@ fn open_route(
             }
         }
         AudioMode::GameOnly => {
-            if let Some(target) = game_target
-                && target.pid != 0
-                && let Some(live_ct) = query_process_creation_time_100ns(target.pid)
-                && (target.create_time_100ns == 0 || live_ct == target.create_time_100ns)
-                && let Ok(client) = activate_process_loopback_client(
-                    target.pid,
-                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-                )
+            if let Some((pid, verified_ct, game_name)) = verify_game_audio_target_with(
+                game_target,
+                pinned_exe_stem,
+                query_process_creation_time_100ns,
+            ) && let Ok(client) = activate_process_loopback_client(
+                pid,
+                PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            ) && is_process_still_alive_with_creation_time(pid, verified_ct)
                 && let Ok(stream) =
-                    initialize_started_process_client(client, Some((target.pid, live_ct)))
+                    initialize_started_process_client(client, Some((pid, verified_ct)))
             {
                 return (
                     Some(stream),
-                    EffectiveAudioRoute::GameOnly {
-                        pid: target.pid,
-                        game_name: target.game_name.clone(),
-                    },
+                    EffectiveAudioRoute::GameOnly { pid, game_name },
                 );
             }
-            (None, EffectiveAudioRoute::WaitingForGameAudio)
+            let waiting_route = match pinned_exe_stem.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pin) => EffectiveAudioRoute::WaitingForPinnedGame {
+                    pinned_stem: pin.to_string(),
+                },
+                None => EffectiveAudioRoute::WaitingForGameAudio,
+            };
+            (None, waiting_route)
         }
     }
 }
@@ -756,6 +818,7 @@ pub enum AudioWorkerCmd {
         mode: AudioMode,
         bitrate_bps: u32,
         game_target: Option<GameAudioTarget>,
+        pinned_exe_stem: Option<String>,
     },
     SetVideoOrigin {
         epoch: u64,
@@ -769,6 +832,10 @@ pub enum AudioWorkerCmd {
     SimulateRouteInvalidated {
         epoch: u64,
         reason: String,
+    },
+    SimulateRuntimeEncodeFailure {
+        epoch: u64,
+        error: String,
     },
     StopStream,
     Shutdown,
@@ -1073,6 +1140,7 @@ fn run_audio_worker(
                     mode,
                     bitrate_bps,
                     game_target,
+                    pinned_exe_stem,
                 }) => {
                     // Drop old stream BEFORE opening new route!
                     session_opt = None;
@@ -1110,7 +1178,8 @@ fn run_audio_worker(
                         }
                     };
 
-                    let (stream, route) = open_route(mode, game_target.as_ref());
+                    let (stream, route) =
+                        open_route(mode, game_target.as_ref(), pinned_exe_stem.as_deref());
                     let src_rate = stream
                         .as_ref()
                         .map(|s| s.fmt.sample_rate)
@@ -1161,15 +1230,18 @@ fn run_audio_worker(
                             sess.staging_frames =
                                 sess.staging_frames.saturating_sub(samples_48k.len() / 2);
                             let rel_pts = qpc_hns - origin_qpc_hns - sess.paused_accum_hns;
-                            feed_48k_into_grid_and_aac(
+                            if !feed_48k_into_grid_and_aac(
                                 sess,
                                 &samples_48k,
                                 rel_pts,
                                 discont,
                                 &packet_tx,
+                                &control_mailbox,
                                 &stop_flag,
                                 &active_epoch,
-                            );
+                            ) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1202,6 +1274,14 @@ fn run_audio_worker(
                             epoch,
                             AudioControlEvent::RouteInvalidated { epoch, reason },
                         );
+                    }
+                }
+                Ok(AudioWorkerCmd::SimulateRuntimeEncodeFailure { epoch, error }) => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && let Some(ref mut aac) = sess.aac_encoder
+                    {
+                        aac.inject_next_encode_error(error);
                     }
                 }
                 Err(_) => break,
@@ -1404,15 +1484,18 @@ fn run_audio_worker(
 
                             if let Some(origin) = sess.origin_qpc_hns {
                                 let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
-                                feed_48k_into_grid_and_aac(
+                                if !feed_48k_into_grid_and_aac(
                                     sess,
                                     &samples_48k,
                                     rel_pts,
                                     is_discont,
                                     &packet_tx,
+                                    &control_mailbox,
                                     &stop_flag,
                                     &active_epoch,
-                                );
+                                ) {
+                                    break;
+                                }
                             } else {
                                 // Retain up to ~100 ms (4,800 frames) pre-origin audio so straddling packet aligns to pts 0:
                                 let f48 = samples_48k.len() / 2;
@@ -1465,14 +1548,16 @@ fn run_audio_worker(
                 now_rel - 250_000
             };
             if silence_target > sess.grid.next_pts_hns()
+                && sess.aac_encoder.is_some()
                 && let Some(chunk) = sess.grid.advance_silence_to(silence_target)
             {
-                encode_and_send_grid_chunk(
+                let _ = encode_and_send_grid_chunk(
                     sess,
                     &chunk.samples_i16,
                     chunk.start_pts_hns,
                     chunk.duration_hns,
                     &packet_tx,
+                    &control_mailbox,
                     &stop_flag,
                     &active_epoch,
                 );
@@ -1501,6 +1586,7 @@ fn handle_deferred_idle_cmd(
         mode,
         bitrate_bps,
         game_target,
+        pinned_exe_stem,
     } = cmd
     {
         *session_opt = None;
@@ -1535,7 +1621,8 @@ fn handle_deferred_idle_cmd(
                 return;
             }
         };
-        let (stream, route) = open_route(mode, game_target.as_ref());
+        let (stream, route) =
+            open_route(mode, game_target.as_ref(), pinned_exe_stem.as_deref());
         let src_rate = stream
             .as_ref()
             .map(|s| s.fmt.sample_rate)
@@ -1571,15 +1658,17 @@ fn handle_deferred_idle_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn feed_48k_into_grid_and_aac(
     sess: &mut EpochAudioSession,
     samples_48k: &[i16],
     rel_pts_hns: i64,
     discontinuity: bool,
     packet_tx: &Sender<AudioPacketMsg>,
+    control_mailbox: &AudioControlMailbox,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
-) {
+) -> bool {
     let chunks = sess
         .grid
         .push_48k_stereo(samples_48k, rel_pts_hns, discontinuity);
@@ -1587,37 +1676,64 @@ fn feed_48k_into_grid_and_aac(
         if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != sess.epoch {
             break;
         }
-        encode_and_send_grid_chunk(
+        if !encode_and_send_grid_chunk(
             sess,
             &c.samples_i16,
             c.start_pts_hns,
             c.duration_hns,
             packet_tx,
+            control_mailbox,
             stop_flag,
             active_epoch,
-        );
+        ) {
+            return false;
+        }
     }
+    true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_and_send_grid_chunk(
     sess: &mut EpochAudioSession,
     samples_i16: &[i16],
     start_pts_hns: i64,
     duration_hns: i64,
     packet_tx: &Sender<AudioPacketMsg>,
+    control_mailbox: &AudioControlMailbox,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
-) {
-    if let Some(ref mut aac) = sess.aac_encoder
-        && let Ok(pkts) = aac.encode_grid_pcm(samples_i16, start_pts_hns, duration_hns)
-    {
-        for pkt in pkts {
-            if stop_flag.load(Ordering::Acquire)
-                || active_epoch.load(Ordering::Acquire) != sess.epoch
-            {
-                break;
+) -> bool {
+    let Some(mut aac) = sess.aac_encoder.take() else {
+        return false;
+    };
+    match aac.encode_grid_pcm(samples_i16, start_pts_hns, duration_hns) {
+        Ok(pkts) => {
+            sess.aac_encoder = Some(aac);
+            for pkt in pkts {
+                if stop_flag.load(Ordering::Acquire)
+                    || active_epoch.load(Ordering::Acquire) != sess.epoch
+                {
+                    break;
+                }
+                emit_audio_packet(packet_tx, stop_flag, active_epoch, sess.epoch, pkt);
             }
-            emit_audio_packet(packet_tx, stop_flag, active_epoch, sess.epoch, pkt);
+            true
+        }
+        Err(e) => {
+            // Do not swallow runtime AAC encoding errors: close broken audio stream and wake supervisor losslessly!
+            sess.stream = None;
+            sess.route_invalidated_sent = true;
+            emit_control_event(
+                control_mailbox,
+                stop_flag,
+                active_epoch,
+                sess.epoch,
+                AudioControlEvent::EncoderFailed {
+                    epoch: sess.epoch,
+                    error: format!("AAC runtime encoding failed: {e:#}"),
+                },
+            );
+            false
         }
     }
 }

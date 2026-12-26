@@ -1019,6 +1019,7 @@ pub struct AudioAacEncoder {
     output_sample_size: u32,
     codec_config: AudioCodecConfig,
     last_out_pts_hns: Option<i64>,
+    injected_runtime_error: Option<String>,
 }
 
 impl AudioAacEncoder {
@@ -1139,12 +1140,18 @@ impl AudioAacEncoder {
                 output_sample_size,
                 codec_config,
                 last_out_pts_hns: None,
+                injected_runtime_error: None,
             })
         }
     }
 
     pub fn audio_codec_config(&self) -> AudioCodecConfig {
         self.codec_config.clone()
+    }
+
+    /// Injects a deterministic runtime encoding failure on the next `encode_grid_pcm` call (for fault-recovery testing).
+    pub fn inject_next_encode_error(&mut self, msg: impl Into<String>) {
+        self.injected_runtime_error = Some(msg.into());
     }
 
     /// Feeds monotonic 48 kHz stereo `i16` PCM from `AudioSampleGrid` without backward PTS jumps.
@@ -1154,6 +1161,9 @@ impl AudioAacEncoder {
         start_pts_hns: i64,
         duration_hns: i64,
     ) -> Result<Vec<EncodedPacket>> {
+        if let Some(injected) = self.injected_runtime_error.take() {
+            return Err(anyhow!("{injected}"));
+        }
         if samples_i16.len() < 2 {
             return Ok(Vec::new());
         }

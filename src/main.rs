@@ -786,6 +786,13 @@ fn run_desktop_tray_app() -> Result<()> {
                 TrayCommand::PinCurrentGame => {
                     engine.send_cmd(SupervisorCmd::PinCurrentGame);
                 }
+                TrayCommand::ClearPinnedGame => {
+                    engine.send_cmd(SupervisorCmd::ClearPinnedGame);
+                    transient_notice = Some((
+                        "Cleared pinned game".to_string(),
+                        Instant::now() + Duration::from_secs(5),
+                    ));
+                }
                 TrayCommand::SelectSpecificDisplay(key) => {
                     cfg.monitor_mode = MonitorMode::Specific;
                     cfg.monitor_device_path = key;

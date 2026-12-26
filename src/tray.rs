@@ -30,6 +30,7 @@ pub enum TrayCommand {
     SelectMonitorPrimary,
     SelectMonitorActiveGame,
     PinCurrentGame,
+    ClearPinnedGame,
     SelectSpecificDisplay(String),
     RefreshDisplays,
     SetOutputPreset(OutputPreset),
@@ -148,6 +149,7 @@ pub struct FlashClipTray {
     mon_primary_item: CheckMenuItem,
     mon_active_game_item: CheckMenuItem,
     pin_game_item: MenuItem,
+    clear_pin_game_item: MenuItem,
     refresh_displays_item: MenuItem,
     dynamic_displays: Vec<DynamicDisplayEntry>,
 
@@ -172,6 +174,7 @@ pub struct FlashClipTray {
     id_mon_primary: MenuId,
     id_mon_active_game: MenuId,
     id_pin_game: MenuId,
+    id_clear_pin_game: MenuId,
     id_refresh_displays: MenuId,
     id_preset_native: MenuId,
     id_preset_1080: MenuId,
@@ -236,11 +239,13 @@ impl FlashClipTray {
             None,
         );
         let pin_game_item = MenuItem::new("Use Current / Last Focused Game", true, None);
+        let clear_pin_game_item = MenuItem::new("Clear Pinned Game", false, None);
         let refresh_displays_item = MenuItem::new("Refresh Connected Displays", true, None);
 
         display_submenu.append(&mon_primary_item)?;
         display_submenu.append(&mon_active_game_item)?;
         display_submenu.append(&pin_game_item)?;
+        display_submenu.append(&clear_pin_game_item)?;
         display_submenu.append(&PredefinedMenuItem::separator())?;
 
         let mut dynamic_displays = Vec::with_capacity(displays.len());
@@ -391,6 +396,7 @@ impl FlashClipTray {
         let id_mon_primary = mon_primary_item.id().clone();
         let id_mon_active_game = mon_active_game_item.id().clone();
         let id_pin_game = pin_game_item.id().clone();
+        let id_clear_pin_game = clear_pin_game_item.id().clone();
         let id_refresh_displays = refresh_displays_item.id().clone();
         let id_preset_native = preset_native_item.id().clone();
         let id_preset_1080 = preset_1080_item.id().clone();
@@ -431,6 +437,7 @@ impl FlashClipTray {
             mon_primary_item,
             mon_active_game_item,
             pin_game_item,
+            clear_pin_game_item,
             refresh_displays_item,
             dynamic_displays,
             preset_native_item,
@@ -451,6 +458,7 @@ impl FlashClipTray {
             id_mon_primary,
             id_mon_active_game,
             id_pin_game,
+            id_clear_pin_game,
             id_refresh_displays,
             id_preset_native,
             id_preset_1080,
@@ -610,9 +618,11 @@ impl FlashClipTray {
         if let Some(ref pinned) = snap.pinned_game_stem {
             self.pin_game_item
                 .set_text(format!("Pinned Game: {pinned} (Click to re-pin)"));
+            self.clear_pin_game_item.set_enabled(true);
         } else {
             self.pin_game_item
                 .set_text("Use Current / Last Focused Game");
+            self.clear_pin_game_item.set_enabled(false);
         }
 
         let res_part = if snap.source_width > 0 && snap.output_width > 0 {
@@ -731,6 +741,9 @@ impl FlashClipTray {
         }
         if *id == self.id_pin_game {
             return Some(TrayCommand::PinCurrentGame);
+        }
+        if *id == self.id_clear_pin_game {
+            return Some(TrayCommand::ClearPinnedGame);
         }
         if *id == self.id_refresh_displays {
             return Some(TrayCommand::RefreshDisplays);

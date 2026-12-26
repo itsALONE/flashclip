@@ -194,6 +194,7 @@ pub enum EffectiveAudioRoute {
     IncludingAllExcludingSelf,
     DefaultEndpointLoopback,
     GameOnly { pid: u32, game_name: String },
+    WaitingForPinnedGame { pinned_stem: String },
     WaitingForGameAudio,
     VideoOnly,
 }
@@ -209,6 +210,9 @@ impl EffectiveAudioRoute {
             Self::IncludingAllExcludingSelf => "All system audio".to_string(),
             Self::DefaultEndpointLoopback => "Default speakers loopback".to_string(),
             Self::GameOnly { game_name, .. } => format!("Game audio only ({game_name})"),
+            Self::WaitingForPinnedGame { pinned_stem } => {
+                format!("System audio muted (pinned '{pinned_stem}' not running)")
+            }
             Self::WaitingForGameAudio => "System audio muted (waiting for game)".to_string(),
             Self::VideoOnly => "Video only (audio off)".to_string(),
         }
@@ -345,6 +349,7 @@ pub enum SupervisorCmd {
     Pause(PauseReason),
     Resume(PauseReason),
     PinCurrentGame,
+    ClearPinnedGame,
     Save {
         kind: SaveKind,
         pressed_qpc_hns: i64,

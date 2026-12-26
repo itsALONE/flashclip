@@ -31,7 +31,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
 
 use crate::audio::{
-    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
+    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd, GameAudioTarget,
     is_process_still_alive_with_creation_time,
 };
 use crate::budget::{
@@ -456,6 +456,79 @@ pub struct GamePollDecision {
     pub unfreeze_same_monitor_active_game: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEpochAudioTarget {
+    pub game_target: Option<GameAudioTarget>,
+    pub pinned_exe_stem: Option<String>,
+}
+
+/// Fail-closed `AudioMode::GameOnly` target resolver for epoch start/rebuild:
+/// - Rejects any unverified candidate (`pid == 0` or `create_time_100ns == 0`) or exited process (`!is_alive`).
+/// - When `pinned_exe_stem` is `Some(pin)`, strictly restricts audio targeting to a live verified process
+///   whose `exe_stem` matches `pin` (case-insensitively). If the pinned game has exited — even while another
+///   eligible game or application is in the foreground — returns `game_target: None, pinned_exe_stem: Some(pin)`
+///   so `GameOnly` stays muted until the user unpins, pins a new game, relaunches the pinned game, or switches audio mode.
+pub fn resolve_epoch_game_audio_target<F>(
+    pinned_exe_stem: Option<&str>,
+    active_game_identity: &mut Option<GameIdentity>,
+    bound_identity: Option<&GameIdentity>,
+    last_seen_eligible: Option<&EligibleGameWindow>,
+    mut is_alive: F,
+) -> ResolvedEpochAudioTarget
+where
+    F: FnMut(u32, u64) -> bool,
+{
+    let pin_opt = pinned_exe_stem
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let mut verify_alive_and_pin = |cand: &GameIdentity| -> bool {
+        if !cand.is_verified() {
+            return false;
+        }
+        if let Some(ref pin) = pin_opt
+            && !cand.exe_stem.eq_ignore_ascii_case(pin)
+        {
+            return false;
+        }
+        is_alive(cand.pid, cand.create_time_100ns)
+    };
+
+    if active_game_identity
+        .as_ref()
+        .is_some_and(|id| !verify_alive_and_pin(id))
+    {
+        *active_game_identity = None;
+    }
+
+    if let Some(bid) = bound_identity
+        && verify_alive_and_pin(bid)
+    {
+        *active_game_identity = Some(bid.clone());
+    }
+
+    let chosen_target = if let Some(ref aid) = *active_game_identity {
+        aid.try_to_audio_target()
+    } else if let Some(last_win) = last_seen_eligible {
+        let lid = last_win.identity();
+        if verify_alive_and_pin(&lid) {
+            let t = lid.try_to_audio_target();
+            *active_game_identity = Some(lid);
+            t
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    ResolvedEpochAudioTarget {
+        game_target: chosen_target,
+        pinned_exe_stem: pin_opt,
+    }
+}
+
 /// Pure, unit-testable foreground game transition reconciler handling:
 /// - Same-monitor Game A -> Game B transitions (updating `(pid, create_time_100ns, name)` identity,
 ///   requesting a fresh IDR keyframe, and starting a new epoch when `AudioMode::GameOnly` is active so Game A's audio never bleeds into Game B).
@@ -537,6 +610,9 @@ pub fn reconcile_foreground_game_poll(
             }
         }
         ForegroundFocusSample::EligibleGame(fg_win) => {
+            if !fg_win.is_verified() {
+                return decision;
+            }
             game_tracker.record_eligible_foreground(fg_win.clone());
             let new_id = fg_win.identity();
             {
@@ -559,6 +635,15 @@ pub fn reconcile_foreground_game_poll(
                     if audio_mode == AudioMode::GameOnly && !is_hard_paused {
                         decision.rebuild_epoch = true;
                     }
+                }
+            } else if let Some(pin) = game_tracker.pinned_exe_stem()
+                && active_game_identity
+                    .as_ref()
+                    .is_some_and(|cur| !cur.exe_stem.eq_ignore_ascii_case(pin))
+            {
+                *active_game_identity = None;
+                if audio_mode == AudioMode::GameOnly && !is_hard_paused {
+                    decision.rebuild_epoch = true;
                 }
             }
         }
@@ -796,8 +881,10 @@ fn run_supervisor_loop(
                         && (cfg.monitor_mode == MonitorMode::ActiveGame
                             || cfg.audio_mode == AudioMode::GameOnly)
                     {
-                        active_game_identity =
-                            game_tracker.last_seen_eligible().map(|g| g.identity());
+                        active_game_identity = game_tracker
+                            .last_seen_eligible()
+                            .filter(|g| g.is_verified())
+                            .map(|g| g.identity());
                         reset_phase_for_retry(
                             &mut current_phase,
                             &mut recovery_attempt,
@@ -805,6 +892,22 @@ fn run_supervisor_loop(
                             &mut last_error,
                         );
                         force_rebuild = true;
+                    }
+                }
+                SupervisorCmd::ClearPinnedGame => {
+                    if game_tracker.clear_pin() {
+                        active_game_identity = None;
+                        if cfg.monitor_mode == MonitorMode::ActiveGame
+                            || cfg.audio_mode == AudioMode::GameOnly
+                        {
+                            reset_phase_for_retry(
+                                &mut current_phase,
+                                &mut recovery_attempt,
+                                &mut retry_after,
+                                &mut last_error,
+                            );
+                            force_rebuild = true;
+                        }
                     }
                 }
                 SupervisorCmd::CancelActiveSave => {
@@ -961,8 +1064,13 @@ fn run_supervisor_loop(
                             p.retire();
                         }
                         audio_ctrl.send(AudioWorkerCmd::StopStream);
-                        last_error = Some(error.clone());
-                        current_phase = RuntimePhase::Faulted(error);
+                        schedule_pipeline_recovery(
+                            format!("Audio encoder failure: {error}"),
+                            &mut recovery_attempt,
+                            &mut retry_after,
+                            &mut current_phase,
+                            &mut last_error,
+                        );
                     }
                 }
             }
@@ -1108,7 +1216,10 @@ fn run_supervisor_loop(
                     epoch = epoch.wrapping_add(1);
                     let (initial_game_name, bound_identity_opt) =
                         if cfg.monitor_mode == MonitorMode::ActiveGame {
-                            let id = game_tracker.accepted_game().map(|g| g.identity());
+                            let id = game_tracker
+                                .accepted_game()
+                                .filter(|g| g.is_verified())
+                                .map(|g| g.identity());
                             let label = id
                                 .as_ref()
                                 .map(|g| g.game_name.clone())
@@ -1122,10 +1233,14 @@ fn run_supervisor_loop(
                                 .clone()
                                 .or_else(|| game_tracker.last_seen_eligible().map(|g| g.identity()))
                                 .filter(|id| {
-                                    is_process_still_alive_with_creation_time(
-                                        id.pid,
-                                        id.create_time_100ns,
-                                    )
+                                    id.is_verified()
+                                        && game_tracker
+                                            .pinned_exe_stem()
+                                            .is_none_or(|pin| id.exe_stem.eq_ignore_ascii_case(pin))
+                                        && is_process_still_alive_with_creation_time(
+                                            id.pid,
+                                            id.create_time_100ns,
+                                        )
                                 });
                             let prev = ring_buffer.lock().current_game_name().to_string();
                             let label = if !prev.is_empty() && !prev.eq_ignore_ascii_case("Desktop")
@@ -1142,29 +1257,16 @@ fn run_supervisor_loop(
                             ("Desktop".to_string(), None)
                         };
 
-                    if let Some(ref bid) = bound_identity_opt {
-                        let blocked_by_pin = game_tracker
-                            .pinned_exe_stem()
-                            .is_some_and(|pin| !pin.eq_ignore_ascii_case(&bid.exe_stem));
-                        if !blocked_by_pin {
-                            active_game_identity = Some(bid.clone());
-                        }
-                    }
-
-                    let game_audio_target = active_game_identity
-                        .as_ref()
-                        .filter(|id| {
-                            is_process_still_alive_with_creation_time(id.pid, id.create_time_100ns)
-                        })
-                        .or_else(|| {
-                            bound_identity_opt.as_ref().filter(|id| {
-                                is_process_still_alive_with_creation_time(
-                                    id.pid,
-                                    id.create_time_100ns,
-                                )
-                            })
-                        })
-                        .map(|id| id.to_audio_target());
+                    // Fail-closed GameOnly audio target resolution:
+                    // When a game is pinned and exits, `resolved_audio.game_target` is strictly `None`
+                    // (NEVER falling back to another foreground app while the pin is active!).
+                    let resolved_audio = resolve_epoch_game_audio_target(
+                        game_tracker.pinned_exe_stem(),
+                        &mut active_game_identity,
+                        bound_identity_opt.as_ref(),
+                        game_tracker.last_seen_eligible(),
+                        is_process_still_alive_with_creation_time,
+                    );
 
                     match build_epoch_pipeline(
                         epoch,
@@ -1189,7 +1291,8 @@ fn run_supervisor_loop(
                                 epoch,
                                 mode: cfg.audio_mode,
                                 bitrate_bps: cfg.audio_bitrate_bps,
-                                game_target: game_audio_target,
+                                game_target: resolved_audio.game_target,
+                                pinned_exe_stem: resolved_audio.pinned_exe_stem,
                             });
                             pipe.request_immediate_idr();
                             current_phase = RuntimePhase::Warming;

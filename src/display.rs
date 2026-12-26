@@ -478,16 +478,30 @@ pub struct GameIdentity {
 }
 
 impl GameIdentity {
-    pub fn same_process(&self, other: &Self) -> bool {
-        self.pid == other.pid && self.create_time_100ns == other.create_time_100ns
+    /// Returns `true` strictly when both `pid` and `create_time_100ns` are non-zero verified process identifiers.
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        self.pid != 0 && self.create_time_100ns != 0
     }
 
-    pub fn to_audio_target(&self) -> crate::audio::GameAudioTarget {
-        crate::audio::GameAudioTarget {
+    pub fn same_process(&self, other: &Self) -> bool {
+        self.is_verified()
+            && other.is_verified()
+            && self.pid == other.pid
+            && self.create_time_100ns == other.create_time_100ns
+    }
+
+    /// Converts to a `GameAudioTarget` ONLY if `is_verified()` (`pid != 0 && create_time_100ns != 0`).
+    pub fn try_to_audio_target(&self) -> Option<crate::audio::GameAudioTarget> {
+        if !self.is_verified() {
+            return None;
+        }
+        Some(crate::audio::GameAudioTarget {
             pid: self.pid,
             create_time_100ns: self.create_time_100ns,
+            exe_stem: self.exe_stem.clone(),
             game_name: self.game_name.clone(),
-        }
+        })
     }
 }
 
@@ -502,6 +516,11 @@ pub struct EligibleGameWindow {
 }
 
 impl EligibleGameWindow {
+    #[inline]
+    pub fn is_verified(&self) -> bool {
+        self.pid != 0 && self.create_time_100ns != 0
+    }
+
     pub fn identity(&self) -> GameIdentity {
         GameIdentity {
             pid: self.pid,
@@ -512,7 +531,10 @@ impl EligibleGameWindow {
     }
 
     pub fn same_process(&self, other: &Self) -> bool {
-        self.pid == other.pid && self.create_time_100ns == other.create_time_100ns
+        self.is_verified()
+            && other.is_verified()
+            && self.pid == other.pid
+            && self.create_time_100ns == other.create_time_100ns
     }
 }
 
@@ -563,6 +585,10 @@ impl ActiveGameTracker {
         self.pinned_exe_stem.as_deref()
     }
 
+    pub fn clear_pin(&mut self) -> bool {
+        self.pinned_exe_stem.take().is_some()
+    }
+
     pub fn last_seen_eligible(&self) -> Option<&EligibleGameWindow> {
         self.last_seen_eligible.as_ref()
     }
@@ -571,10 +597,12 @@ impl ActiveGameTracker {
         self.accepted_game.as_ref()
     }
 
-    /// Pins the currently focused (or most recently focused before opening the tray) non-shell/non-chat app.
+    /// Pins the currently focused (or most recently focused before opening the tray) verified non-shell/non-chat app.
     pub fn pin_last_seen_or_foreground(&mut self) -> Option<String> {
         self.refresh_last_seen_foreground();
-        if let Some(ref g) = self.last_seen_eligible {
+        if let Some(ref g) = self.last_seen_eligible
+            && g.is_verified()
+        {
             let lower = g.exe_stem.to_ascii_lowercase();
             self.pinned_exe_stem = Some(lower);
             return Some(g.game_name.clone());
@@ -608,6 +636,9 @@ impl ActiveGameTracker {
         target: &GameIdentity,
         hint_hwnd_raw: Option<isize>,
     ) -> bool {
+        if !target.is_verified() {
+            return false;
+        }
         unsafe {
             let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
             if fg.0.is_null() {
@@ -621,9 +652,8 @@ impl ActiveGameTracker {
             if pid == 0 || pid != target.pid {
                 return false;
             }
-            if target.create_time_100ns != 0
-                && crate::audio::query_process_creation_time_100ns(pid)
-                    != Some(target.create_time_100ns)
+            if crate::audio::query_process_creation_time_100ns(pid)
+                != Some(target.create_time_100ns)
             {
                 return false;
             }
@@ -634,15 +664,19 @@ impl ActiveGameTracker {
         }
     }
 
-    /// Updates `last_seen_eligible` explicitly (used by deterministic game-switch tests and live polling).
+    /// Updates `last_seen_eligible` explicitly ONLY when `win.is_verified()` (`pid != 0 && create_time_100ns != 0`).
     pub fn record_eligible_foreground(&mut self, win: EligibleGameWindow) {
+        if !win.is_verified() {
+            return;
+        }
         self.last_seen_eligible = Some(win);
     }
 
-    /// Updates `last_seen_eligible` whenever a non-FlashClip, non-shell, non-chat, non-launcher top-level app is focused.
+    /// Updates `last_seen_eligible` whenever a verified non-FlashClip, non-shell, non-chat, non-launcher top-level app is focused.
+    /// Fails closed (`None`) if `GetProcessTimes` cannot verify a non-zero process creation timestamp.
     pub fn refresh_last_seen_foreground(&mut self) -> Option<EligibleGameWindow> {
         let info = inspect_foreground_window()?;
-        if info.exe_stem.is_empty() || is_non_game_process_stem(&info.exe_stem) {
+        if info.pid == 0 || info.exe_stem.is_empty() || is_non_game_process_stem(&info.exe_stem) {
             return None;
         }
         if !is_eligible_top_level_window(info.hwnd) {
@@ -652,7 +686,8 @@ impl ActiveGameTracker {
         if hmon.0.is_null() {
             return None;
         }
-        let create_time_100ns = crate::audio::query_process_creation_time_100ns(info.pid).unwrap_or(0);
+        let create_time_100ns =
+            crate::audio::query_process_creation_time_100ns(info.pid).filter(|&ct| ct != 0)?;
         let win = EligibleGameWindow {
             hwnd_raw: info.hwnd.0 as isize,
             pid: info.pid,
@@ -688,6 +723,10 @@ impl ActiveGameTracker {
             self.pending_candidate = None;
             return None;
         };
+        if !candidate.is_verified() {
+            self.pending_candidate = None;
+            return None;
+        }
         self.last_seen_eligible = Some(candidate.clone());
 
         let stem_lower = candidate.exe_stem.to_ascii_lowercase();
