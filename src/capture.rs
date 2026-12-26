@@ -137,6 +137,17 @@ impl SlotLeaseTable {
     }
 }
 
+/// Explicitly drops any cached static-screen read lease BEFORE scanning `SlotLeaseTable` for a writable slot,
+/// ensuring the cached slot's refcount drops to `0` and is immediately reusable when all other slots are in flight inside NVENC.
+pub fn acquire_writable_slot_releasing_cache(
+    table: &Arc<SlotLeaseTable>,
+    cached_static_slot: &mut Option<(Nv12SlotLease, i64)>,
+    epoch: u64,
+) -> Option<Nv12SlotLease> {
+    *cached_static_slot = None;
+    table.try_acquire_writable_slot(epoch)
+}
+
 /// RAII lease token for a single NV12 texture slot; releasing the last token makes the slot eligible for `VideoProcessorBlt` again.
 #[derive(Debug)]
 pub struct Nv12SlotLease {
@@ -891,16 +902,16 @@ impl GpuScreenCapturer {
                 )?;
             }
 
-            // Release our static-cache read lease BEFORE searching for a writable slot so it can be recycled if NVENC is also done with it!
-            let prev_cached = self.cached_static_slot.take();
-
-            let Some(write_lease) = self.lease_table.try_acquire_writable_slot(self.epoch) else {
-                // Restore previous static cache if all other 5 slots were busy in NVENC, and skip conversion!
-                self.cached_static_slot = prev_cached;
+            // Drop our static-cache read lease BEFORE searching for a writable slot so its refcount drops to 0
+            // immediately and it can be recycled when the other 5 slots are busy inside NVENC!
+            let Some(write_lease) = acquire_writable_slot_releasing_cache(
+                &self.lease_table,
+                &mut self.cached_static_slot,
+                self.epoch,
+            ) else {
                 frame_guard.close_now();
                 return Ok(AcquireFrameOutcome::DroppedNoFreeSlot);
             };
-            drop(prev_cached);
 
             let slot_idx = write_lease.slot_idx();
             let blit_res = self

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use crossbeam_channel::bounded;
 use muda::MenuId;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
@@ -16,7 +15,6 @@ use windows::Win32::System::Console::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, SW_SHOWNORMAL, TranslateMessage,
@@ -31,13 +29,13 @@ use flashclip::clipboard::{
 };
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_QUICK,
-    MonitorMode, OutputPreset, RamMode, parse_hotkey,
+    MonitorMode, OutputPreset, RamMode,
 };
-use flashclip::control_window::{ControlWindow, ControlWindowEvent};
+use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
 use flashclip::runtime::{
-    AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase, SaveKind,
-    SupervisorCmd, UiEvent,
+    AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, PrivacyClipboardGate, RuntimePhase,
+    SaveKind, SupervisorCmd, UiEvent,
 };
 use flashclip::save::{SaveJob, execute_save_job};
 use flashclip::timeline::qpc_now_hns;
@@ -63,92 +61,6 @@ fn open_in_explorer_or_default(path: &Path) {
     unsafe {
         let target = HSTRING::from(path.as_os_str());
         let _ = ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL);
-    }
-}
-
-#[derive(Default)]
-struct HotkeyBindings {
-    hwnd: Option<HWND>,
-    quick_registered: bool,
-    full_registered: bool,
-    alias_registered: bool,
-    quick_label: String,
-    full_label: String,
-}
-
-impl HotkeyBindings {
-    fn register_for(hwnd: HWND, cfg: &FlashClipConfig) -> Self {
-        let mut s = Self::default();
-        s.hwnd = Some(hwnd);
-        s.rebind(cfg);
-        s
-    }
-
-    /// Unregisters previous bindings and registers working combinations only (never displaying failed bindings as active!).
-    fn rebind(&mut self, cfg: &FlashClipConfig) {
-        self.unregister_all();
-        let Some(hwnd) = self.hwnd else {
-            return;
-        };
-
-        if !cfg.quick_hotkey.is_empty()
-            && let Ok(hk) = parse_hotkey(&cfg.quick_hotkey)
-            && unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32) }
-                .is_ok()
-        {
-            self.quick_registered = true;
-            self.quick_label = cfg.quick_hotkey.clone();
-        }
-
-        let mut full_labels = Vec::new();
-        if !cfg.full_hotkey.is_empty()
-            && let Ok(hk) = parse_hotkey(&cfg.full_hotkey)
-            && unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32) }
-                .is_ok()
-        {
-            self.full_registered = true;
-            full_labels.push(cfg.full_hotkey.clone());
-        }
-
-        if !cfg.full_alias_hotkey.is_empty()
-            && let Ok(hk) = parse_hotkey(&cfg.full_alias_hotkey)
-            && unsafe {
-                RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS, hk.modifiers, hk.vk.0 as u32)
-            }
-            .is_ok()
-        {
-            self.alias_registered = true;
-            full_labels.push(cfg.full_alias_hotkey.clone());
-        }
-
-        self.full_label = full_labels.join(" / ");
-    }
-
-    fn unregister_all(&mut self) {
-        if let Some(hwnd) = self.hwnd {
-            unsafe {
-                if self.quick_registered {
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_QUICK);
-                }
-                if self.full_registered {
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL);
-                }
-                if self.alias_registered {
-                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
-                }
-            }
-        }
-        self.quick_registered = false;
-        self.full_registered = false;
-        self.alias_registered = false;
-        self.quick_label.clear();
-        self.full_label.clear();
-    }
-}
-
-impl Drop for HotkeyBindings {
-    fn drop(&mut self) {
-        self.unregister_all();
     }
 }
 
@@ -466,6 +378,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         let full_out = execute_save_job(
             SaveJob {
                 kind: SaveKind::FullReplay,
+                privacy_revision: 1,
                 snapshot: full_snap, // Consumed by value & streamed block-by-block!
                 output_root: isolated_root.clone(),
                 clipboard_seq: clip_seq_before,
@@ -525,6 +438,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     let quick_out = execute_save_job(
         SaveJob {
             kind: SaveKind::QuickDiscord,
+            privacy_revision: 1,
             snapshot: quick_snap,
             output_root: isolated_root.clone(),
             clipboard_seq: capture_clipboard_sequence(),
@@ -618,7 +532,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let (menu_tx, menu_rx) = bounded::<MenuId>(64);
     install_menu_event_handler(menu_tx, wake_handle);
 
-    let mut hotkeys = HotkeyBindings::register_for(control_win.hwnd(), &cfg);
+    let (mut hotkeys, hk_warnings) = HotkeyBindings::register_initial(control_win.hwnd(), &cfg);
     let initial_displays = enumerate_displays();
 
     let mut tray = FlashClipTray::new(
@@ -632,11 +546,13 @@ fn run_desktop_tray_app() -> Result<()> {
     let mut engine = CaptureEngine::start_with_ui(&cfg, ui_ev_tx, Some(wake_handle));
 
     let mut config_revision: u64 = 1;
+    let mut privacy_gate = PrivacyClipboardGate::new();
     let mut last_discord_clip: Option<PathBuf> = None;
     let mut transient_notice: Option<(String, Instant)> = load_report
         .notices
         .first()
         .cloned()
+        .or_else(|| hk_warnings.first().cloned())
         .map(|n| (n, Instant::now() + Duration::from_secs(12)));
 
     tray.apply_runtime_status(
@@ -664,17 +580,20 @@ fn run_desktop_tray_app() -> Result<()> {
                 ControlWindowEvent::HotkeyPressed(hk_id) => {
                     let pressed_qpc = qpc_now_hns();
                     let clip_seq = capture_clipboard_sequence();
+                    let priv_rev = privacy_gate.current_revision();
                     if hk_id == HOTKEY_ID_QUICK {
                         engine.send_cmd(SupervisorCmd::Save {
                             kind: SaveKind::QuickDiscord,
                             pressed_qpc_hns: pressed_qpc,
                             clipboard_seq: clip_seq,
+                            privacy_revision: priv_rev,
                         });
                     } else if hk_id == HOTKEY_ID_FULL || hk_id == HOTKEY_ID_FULL_ALIAS {
                         engine.send_cmd(SupervisorCmd::Save {
                             kind: SaveKind::FullReplay,
                             pressed_qpc_hns: pressed_qpc,
                             clipboard_seq: clip_seq,
+                            privacy_revision: priv_rev,
                         });
                     }
                 }
@@ -682,6 +601,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     engine.send_cmd(SupervisorCmd::RefreshDisplays);
                 }
                 ControlWindowEvent::SessionLocked => {
+                    privacy_gate.bump();
                     last_discord_clip = None;
                     tray.set_last_clip_available(None);
                     engine.send_cmd(SupervisorCmd::Pause(PauseReason::SessionLocked));
@@ -690,6 +610,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     engine.send_cmd(SupervisorCmd::Resume(PauseReason::SessionLocked));
                 }
                 ControlWindowEvent::SystemSuspending => {
+                    privacy_gate.bump();
                     last_discord_clip = None;
                     tray.set_last_clip_available(None);
                     engine.send_cmd(SupervisorCmd::Pause(PauseReason::SystemSuspended));
@@ -737,7 +658,13 @@ fn run_desktop_tray_app() -> Result<()> {
                             ));
                         }
                         SaveKind::QuickDiscord => {
-                            if let ClipboardStatus::ReadyToCopy {
+                            if !privacy_gate.admits_clipboard_copy(outcome.privacy_revision) {
+                                transient_notice = Some((
+                                    "Saved Discord clip · Auto-copy suppressed after privacy change"
+                                        .to_string(),
+                                    Instant::now() + Duration::from_secs(8),
+                                ));
+                            } else if let ClipboardStatus::ReadyToCopy {
                                 ref path,
                                 press_seq,
                             } = outcome.clipboard
@@ -801,6 +728,7 @@ fn run_desktop_tray_app() -> Result<()> {
                         kind: SaveKind::QuickDiscord,
                         pressed_qpc_hns: qpc_now_hns(),
                         clipboard_seq: capture_clipboard_sequence(),
+                        privacy_revision: privacy_gate.current_revision(),
                     });
                 }
                 TrayCommand::SaveFullReplay => {
@@ -808,6 +736,7 @@ fn run_desktop_tray_app() -> Result<()> {
                         kind: SaveKind::FullReplay,
                         pressed_qpc_hns: qpc_now_hns(),
                         clipboard_seq: capture_clipboard_sequence(),
+                        privacy_revision: privacy_gate.current_revision(),
                     });
                 }
                 TrayCommand::CopyLastDiscordClip => {
@@ -891,7 +820,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     config_mutated = true;
                 }
                 TrayCommand::SetAudioMode(mode) => {
-                    if cfg.audio_mode != mode {
+                    if privacy_gate.on_audio_mode_change(cfg.audio_mode, mode) {
                         last_discord_clip = None;
                         tray.set_last_clip_available(None);
                     }
@@ -911,8 +840,13 @@ fn run_desktop_tray_app() -> Result<()> {
                 TrayCommand::ReloadConfig => {
                     match FlashClipConfig::load_or_create_at(&cfg_path) {
                         Ok((reloaded, rep)) => {
+                            if privacy_gate.on_audio_mode_change(cfg.audio_mode, reloaded.audio_mode)
+                            {
+                                last_discord_clip = None;
+                                tray.set_last_clip_available(None);
+                            }
+                            let hk_rebind_err = hotkeys.try_rebind(&reloaded).err();
                             cfg = reloaded;
-                            hotkeys.rebind(&cfg);
                             config_revision += 1;
                             engine.send_cmd(SupervisorCmd::ApplyConfig {
                                 revision: config_revision,
@@ -923,13 +857,16 @@ fn run_desktop_tray_app() -> Result<()> {
                                 &hotkeys.quick_label,
                                 &hotkeys.full_label,
                             );
-                            let note = rep
-                                .notices
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| "Reloaded config.toml".to_string());
+                            let note = if let Some(hk_err) = hk_rebind_err {
+                                format!("Reloaded config · Kept previous hotkeys ({hk_err})")
+                            } else {
+                                rep.notices
+                                    .first()
+                                    .cloned()
+                                    .unwrap_or_else(|| "Reloaded config.toml".to_string())
+                            };
                             transient_notice =
-                                Some((note, Instant::now() + Duration::from_secs(6)));
+                                Some((note, Instant::now() + Duration::from_secs(8)));
                         }
                         Err(e) => {
                             // Keep last good config active on parse/validation failure!

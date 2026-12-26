@@ -1,20 +1,24 @@
-use std::ptr;
-use std::sync::OnceLock;
-
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMSUSPEND, PostMessageW, RegisterClassW, SetTimer, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_POWERBROADCAST, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, KillTimer, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_NCCREATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows_core::w;
+
+use crate::config::{
+    FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_QUICK, ParsedHotkey,
+    parse_hotkey,
+};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 pub const UI_REFRESH_TIMER_ID: usize = 1;
@@ -31,7 +35,9 @@ pub enum ControlWindowEvent {
     Wake,
 }
 
-static WINDOW_EVENT_TX: OnceLock<Sender<ControlWindowEvent>> = OnceLock::new();
+struct ControlWindowUserData {
+    event_tx: Sender<ControlWindowEvent>,
+}
 
 unsafe extern "system" fn control_wnd_proc(
     hwnd: HWND,
@@ -39,31 +45,56 @@ unsafe extern "system" fn control_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ev_opt = match msg {
-        WM_HOTKEY => Some(ControlWindowEvent::HotkeyPressed(wparam.0 as i32)),
-        WM_DISPLAYCHANGE => Some(ControlWindowEvent::DisplayChanged),
-        WM_POWERBROADCAST => match wparam.0 as u32 {
-            PBT_APMSUSPEND => Some(ControlWindowEvent::SystemSuspending),
-            PBT_APMRESUMEAUTOMATIC => Some(ControlWindowEvent::SystemResumed),
-            _ => None,
-        },
-        WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
-            WTS_SESSION_LOCK => Some(ControlWindowEvent::SessionLocked),
-            WTS_SESSION_UNLOCK => Some(ControlWindowEvent::SessionUnlocked),
-            _ => None,
-        },
-        WM_TIMER if wparam.0 == UI_REFRESH_TIMER_ID => Some(ControlWindowEvent::TimerTick),
-        WM_APP_WAKE => Some(ControlWindowEvent::Wake),
-        _ => None,
-    };
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<ControlWindowUserData>>;
+                if !slot_ptr.is_null()
+                    && let Some(boxed) = (*slot_ptr).take()
+                {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
 
-    if let Some(ev) = ev_opt
-        && let Some(tx) = WINDOW_EVENT_TX.get()
-    {
-        let _ = tx.try_send(ev);
+        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlWindowUserData;
+
+        if msg == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if !user_ptr.is_null() {
+                drop(Box::from_raw(user_ptr));
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let ev_opt = match msg {
+            WM_HOTKEY => Some(ControlWindowEvent::HotkeyPressed(wparam.0 as i32)),
+            WM_DISPLAYCHANGE => Some(ControlWindowEvent::DisplayChanged),
+            WM_POWERBROADCAST => match wparam.0 as u32 {
+                PBT_APMSUSPEND => Some(ControlWindowEvent::SystemSuspending),
+                PBT_APMRESUMEAUTOMATIC => Some(ControlWindowEvent::SystemResumed),
+                _ => None,
+            },
+            WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
+                WTS_SESSION_LOCK => Some(ControlWindowEvent::SessionLocked),
+                WTS_SESSION_UNLOCK => Some(ControlWindowEvent::SessionUnlocked),
+                _ => None,
+            },
+            WM_TIMER if wparam.0 == UI_REFRESH_TIMER_ID => Some(ControlWindowEvent::TimerTick),
+            WM_APP_WAKE => Some(ControlWindowEvent::Wake),
+            _ => None,
+        };
+
+        if let Some(ev) = ev_opt
+            && !user_ptr.is_null()
+        {
+            let _ = (*user_ptr).event_tx.try_send(ev);
+        }
+
+        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
-
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Thread-safe handle allowing worker threads and `muda` menu callbacks to wake the STA message loop immediately.
@@ -87,8 +118,8 @@ impl UiWakeHandle {
     }
 }
 
-/// Hidden top-level Win32 window (NOT `HWND_MESSAGE`, because top-level windows receive `WM_DISPLAYCHANGE` & `WM_POWERBROADCAST`)
-/// serving as the clipboard owner, hotkey target, and session/display broadcast sink.
+/// Hidden top-level Win32 window owning per-instance `GWLP_USERDATA` state (repeatable creation/destruction
+/// across tests and Phase 2 windows with zero global `OnceLock` state).
 pub struct ControlWindow {
     hwnd: HWND,
     wts_registered: bool,
@@ -97,8 +128,6 @@ pub struct ControlWindow {
 
 impl ControlWindow {
     pub fn create(event_tx: Sender<ControlWindowEvent>) -> Result<Self> {
-        let _ = WINDOW_EVENT_TX.set(event_tx);
-
         unsafe {
             let hinstance = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
             let class_name = w!("FlashClipHiddenControlTopWindow");
@@ -111,7 +140,11 @@ impl ControlWindow {
             };
             let _ = RegisterClassW(&wc);
 
-            let hwnd = CreateWindowExW(
+            let mut init_slot: Option<Box<ControlWindowUserData>> =
+                Some(Box::new(ControlWindowUserData { event_tx }));
+            let init_ptr: *mut Option<Box<ControlWindowUserData>> = &mut init_slot;
+
+            let hwnd_res = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 class_name,
                 w!("FlashClipControl"),
@@ -120,16 +153,21 @@ impl ControlWindow {
                 0,
                 0,
                 0,
-                None, // Top-level window so Windows delivers WM_DISPLAYCHANGE & WM_POWERBROADCAST!
+                None,
                 None,
                 Some(hinstance.into()),
-                Some(ptr::null()),
-            )
-            .context("CreateWindowExW for hidden top-level control window failed")?;
+                Some(init_ptr.cast()),
+            );
 
-            if hwnd.0.is_null() {
-                return Err(anyhow!("CreateWindowExW returned null HWND"));
-            }
+            let hwnd = match hwnd_res {
+                Ok(h) if !h.0.is_null() => h,
+                Ok(_) => {
+                    return Err(anyhow!("CreateWindowExW returned null HWND"));
+                }
+                Err(e) => {
+                    return Err(e).context("CreateWindowExW for hidden control window failed");
+                }
+            };
 
             let wts_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
@@ -164,8 +202,327 @@ impl Drop for ControlWindow {
                 let _ = WTSUnRegisterSessionNotification(self.hwnd);
             }
             if !self.hwnd.0.is_null() {
+                // DestroyWindow triggers WM_NCDESTROY synchronously, freeing `ControlWindowUserData`.
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ActiveSlot {
+    spec: String,
+    parsed: Option<ParsedHotkey>,
+    registered: bool,
+}
+
+/// Manages Win32 global hotkeys (`0x1001..0x1003`) on a `ControlWindow` with atomic rollback:
+/// if registering any requested shortcut in a new configuration fails (e.g. OS/other-app conflict),
+/// previous working bindings are automatically restored!
+#[derive(Default)]
+pub struct HotkeyBindings {
+    hwnd: Option<HWND>,
+    quick: ActiveSlot,
+    full: ActiveSlot,
+    alias: ActiveSlot,
+    pub quick_label: String,
+    pub full_label: String,
+}
+
+impl HotkeyBindings {
+    /// Initial startup registration: binds all available shortcuts without failing startup if one key is taken externally.
+    pub fn register_initial(hwnd: HWND, cfg: &FlashClipConfig) -> (Self, Vec<String>) {
+        let mut s = Self::default();
+        s.hwnd = Some(hwnd);
+        let warnings = s.bind_best_effort(cfg);
+        (s, warnings)
+    }
+
+    /// Transactional rebind used on config reload / settings apply:
+    /// supports swapping keys between Quick and Full, and rolls back to the exact previous working bindings
+    /// if any non-empty target shortcut cannot be registered with Windows!
+    pub fn try_rebind(&mut self, cfg: &FlashClipConfig) -> Result<()> {
+        let Some(hwnd) = self.hwnd else {
+            bail!("HotkeyBindings has no target HWND");
+        };
+
+        let new_q = Self::parse_optional(&cfg.quick_hotkey)?;
+        let new_f = Self::parse_optional(&cfg.full_hotkey)?;
+        let new_a = Self::parse_optional(&cfg.full_alias_hotkey)?;
+
+        let prev_q = self.quick.clone();
+        let prev_f = self.full.clone();
+        let prev_a = self.alias.clone();
+
+        // Temporarily release existing OS registrations on `hwnd` so key swaps (e.g. Quick <-> Full) don't self-conflict:
+        self.unregister_os_only();
+
+        let mut q_ok = false;
+        let mut f_ok = false;
+        let mut a_ok = false;
+        let mut failure_msg: Option<String> = None;
+
+        if let Some(hk) = new_q {
+            match unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32) } {
+                Ok(()) => q_ok = true,
+                Err(e) => {
+                    failure_msg = Some(format!(
+                        "Failed registering quick_hotkey '{}' (already in use: {e})",
+                        cfg.quick_hotkey
+                    ));
+                }
+            }
+        }
+
+        if failure_msg.is_none()
+            && let Some(hk) = new_f
+        {
+            match unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32) } {
+                Ok(()) => f_ok = true,
+                Err(e) => {
+                    failure_msg = Some(format!(
+                        "Failed registering full_hotkey '{}' (already in use: {e})",
+                        cfg.full_hotkey
+                    ));
+                }
+            }
+        }
+
+        if failure_msg.is_none()
+            && let Some(hk) = new_a
+        {
+            match unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_ID_FULL_ALIAS,
+                    hk.modifiers,
+                    hk.vk.0 as u32,
+                )
+            } {
+                Ok(()) => a_ok = true,
+                Err(e) => {
+                    failure_msg = Some(format!(
+                        "Failed registering full_alias_hotkey '{}' (already in use: {e})",
+                        cfg.full_alias_hotkey
+                    ));
+                }
+            }
+        }
+
+        if let Some(err) = failure_msg {
+            // Undo partial new registrations and restore previous working bindings!
+            unsafe {
+                if q_ok {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_QUICK);
+                }
+                if f_ok {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL);
+                }
+                if a_ok {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
+                }
+            }
+            self.restore_previous(prev_q, prev_f, prev_a);
+            bail!("{err}");
+        }
+
+        self.quick = ActiveSlot {
+            spec: cfg.quick_hotkey.trim().to_string(),
+            parsed: new_q,
+            registered: q_ok,
+        };
+        self.full = ActiveSlot {
+            spec: cfg.full_hotkey.trim().to_string(),
+            parsed: new_f,
+            registered: f_ok,
+        };
+        self.alias = ActiveSlot {
+            spec: cfg.full_alias_hotkey.trim().to_string(),
+            parsed: new_a,
+            registered: a_ok,
+        };
+        self.refresh_labels();
+        Ok(())
+    }
+
+    fn bind_best_effort(&mut self, cfg: &FlashClipConfig) -> Vec<String> {
+        self.unregister_all();
+        let Some(hwnd) = self.hwnd else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+
+        if !cfg.quick_hotkey.trim().is_empty() {
+            match parse_hotkey(&cfg.quick_hotkey) {
+                Ok(hk) => {
+                    if unsafe {
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32)
+                    }
+                    .is_ok()
+                    {
+                        self.quick = ActiveSlot {
+                            spec: cfg.quick_hotkey.trim().to_string(),
+                            parsed: Some(hk),
+                            registered: true,
+                        };
+                    } else {
+                        warnings.push(format!(
+                            "Shortcut '{}' is in use by another app",
+                            cfg.quick_hotkey
+                        ));
+                    }
+                }
+                Err(e) => warnings.push(format!("Invalid quick_hotkey: {e}")),
+            }
+        }
+
+        if !cfg.full_hotkey.trim().is_empty() {
+            match parse_hotkey(&cfg.full_hotkey) {
+                Ok(hk) => {
+                    if unsafe {
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32)
+                    }
+                    .is_ok()
+                    {
+                        self.full = ActiveSlot {
+                            spec: cfg.full_hotkey.trim().to_string(),
+                            parsed: Some(hk),
+                            registered: true,
+                        };
+                    } else {
+                        warnings.push(format!(
+                            "Shortcut '{}' is in use by another app",
+                            cfg.full_hotkey
+                        ));
+                    }
+                }
+                Err(e) => warnings.push(format!("Invalid full_hotkey: {e}")),
+            }
+        }
+
+        if !cfg.full_alias_hotkey.trim().is_empty() {
+            match parse_hotkey(&cfg.full_alias_hotkey) {
+                Ok(hk) => {
+                    if unsafe {
+                        RegisterHotKey(
+                            Some(hwnd),
+                            HOTKEY_ID_FULL_ALIAS,
+                            hk.modifiers,
+                            hk.vk.0 as u32,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        self.alias = ActiveSlot {
+                            spec: cfg.full_alias_hotkey.trim().to_string(),
+                            parsed: Some(hk),
+                            registered: true,
+                        };
+                    } else {
+                        warnings.push(format!(
+                            "Shortcut '{}' is in use by another app",
+                            cfg.full_alias_hotkey
+                        ));
+                    }
+                }
+                Err(e) => warnings.push(format!("Invalid full_alias_hotkey: {e}")),
+            }
+        }
+
+        self.refresh_labels();
+        warnings
+    }
+
+    fn restore_previous(&mut self, mut prev_q: ActiveSlot, mut prev_f: ActiveSlot, mut prev_a: ActiveSlot) {
+        if let Some(hwnd) = self.hwnd {
+            unsafe {
+                if prev_q.registered
+                    && let Some(hk) = prev_q.parsed
+                {
+                    prev_q.registered =
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32)
+                            .is_ok();
+                }
+                if prev_f.registered
+                    && let Some(hk) = prev_f.parsed
+                {
+                    prev_f.registered =
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32)
+                            .is_ok();
+                }
+                if prev_a.registered
+                    && let Some(hk) = prev_a.parsed
+                {
+                    prev_a.registered = RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_ID_FULL_ALIAS,
+                        hk.modifiers,
+                        hk.vk.0 as u32,
+                    )
+                    .is_ok();
+                }
+            }
+        }
+        self.quick = prev_q;
+        self.full = prev_f;
+        self.alias = prev_a;
+        self.refresh_labels();
+    }
+
+    fn refresh_labels(&mut self) {
+        self.quick_label = if self.quick.registered {
+            self.quick.spec.clone()
+        } else {
+            String::new()
+        };
+
+        let mut full_parts = Vec::new();
+        if self.full.registered && !self.full.spec.is_empty() {
+            full_parts.push(self.full.spec.clone());
+        }
+        if self.alias.registered && !self.alias.spec.is_empty() {
+            full_parts.push(self.alias.spec.clone());
+        }
+        self.full_label = full_parts.join(" / ");
+    }
+
+    fn parse_optional(spec: &str) -> Result<Option<ParsedHotkey>> {
+        let t = spec.trim();
+        if t.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(parse_hotkey(t)?))
+        }
+    }
+
+    fn unregister_os_only(&self) {
+        if let Some(hwnd) = self.hwnd {
+            unsafe {
+                if self.quick.registered {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_QUICK);
+                }
+                if self.full.registered {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL);
+                }
+                if self.alias.registered {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
+                }
+            }
+        }
+    }
+
+    pub fn unregister_all(&mut self) {
+        self.unregister_os_only();
+        self.quick = ActiveSlot::default();
+        self.full = ActiveSlot::default();
+        self.alias = ActiveSlot::default();
+        self.quick_label.clear();
+        self.full_label.clear();
+    }
+}
+
+impl Drop for HotkeyBindings {
+    fn drop(&mut self) {
+        self.unregister_all();
     }
 }

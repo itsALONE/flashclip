@@ -98,6 +98,19 @@ impl EpochTimeline {
         self.origin_qpc_hns
     }
 
+    pub fn has_origin(&self) -> bool {
+        self.origin_qpc_hns.is_some()
+    }
+
+    /// Anchors this epoch's timeline origin strictly to the first actual WGC frame's `SystemRelativeTime` (`first_frame_qpc_hns`),
+    /// emitting `(slot = 0, pts_hns = 0)` without false discontinuity resets during slow display warm-up.
+    pub fn anchor_first_video_frame(&mut self, first_frame_qpc_hns: i64) -> (u64, i64) {
+        self.origin_qpc_hns = Some(first_frame_qpc_hns);
+        self.next_slot = 1;
+        self.last_accepted_pts_hns = Some(0);
+        (0, 0)
+    }
+
     pub fn dropped_slots(&self) -> u64 {
         self.dropped_slots
     }

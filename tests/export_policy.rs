@@ -4,10 +4,10 @@ use std::sync::atomic::AtomicBool;
 
 use flashclip::capture::CapturedNv12Frame;
 use flashclip::clipboard::normalize_verbatim_str;
-use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder, init_media_foundation};
+use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder};
 use flashclip::muxer::mux_snapshot_streaming_to_mp4;
 use flashclip::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer};
-use flashclip::runtime::ComThreadGuard;
+use flashclip::runtime::{AppMfGuard, ComThreadGuard};
 use flashclip::save::publish_partial_without_overwrite;
 use flashclip::transcoder::{
     DISCORD_MAX_BYTES, TranscodePlanDecision, compute_overshoot_retry_video_bps,
@@ -87,7 +87,7 @@ fn test_atomic_publish_never_overwrites_rapid_same_second_saves() {
 #[test]
 fn test_synthetic_av_eos_variants_and_preroll_trim_transcode() {
     let _com = ComThreadGuard::init(COINIT_MULTITHREADED).unwrap();
-    init_media_foundation().unwrap();
+    let _mf = AppMfGuard::acquire().unwrap();
 
     let dir = std::env::temp_dir()
         .join("flashclip_av_eos_test")

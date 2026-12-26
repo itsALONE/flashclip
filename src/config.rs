@@ -717,6 +717,32 @@ pub fn is_non_game_process_stem(stem: &str) -> bool {
     clean.is_empty() || NON_GAME_PROCESS_STEMS.contains(&clean.as_str())
 }
 
+/// Returns `true` when the foreground window is FlashClip itself (e.g. its tray popup menu),
+/// null (transitional focus switch), or the Windows taskbar/shell (`explorer`, `shellexperiencehost`, etc.).
+/// Used to prevent a tray-icon click from resetting active game attribution to `"Desktop"`.
+pub fn is_transient_shell_or_self_foreground() -> bool {
+    unsafe {
+        let hwnd: HWND = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return true;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return true;
+        }
+    }
+    match inspect_foreground_window() {
+        None => true,
+        Some(info) => {
+            let lower = strip_exe_suffix(info.exe_stem.trim())
+                .trim()
+                .to_ascii_lowercase();
+            lower.is_empty() || DESKTOP_SHELL_PROCESSES.contains(&lower.as_str())
+        }
+    }
+}
+
 /// Sanitizes an arbitrary process path, executable name, or UTF-8 window title into a safe Windows directory name.
 pub fn sanitize_game_name(raw: &str) -> String {
     let trimmed = raw.trim();

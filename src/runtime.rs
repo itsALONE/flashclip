@@ -7,13 +7,20 @@ use windows::Win32::Media::MediaFoundation::{MFSTARTUP_FULL, MFShutdown, MFStart
 use windows::Win32::System::Com::{COINIT, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::{RO_INIT_TYPE, RoInitialize, RoUninitialize};
 
-use crate::config::FlashClipConfig;
+use crate::config::{AudioMode, FlashClipConfig};
 use crate::display::DisplayCandidate;
 use crate::transcoder::DiscordTranscodePlan;
 
-static MF_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
+static MF_ACTIVE_GUARDS: AtomicUsize = AtomicUsize::new(0);
 
-/// Process-lifetime Media Foundation startup/shutdown RAII guard covering both Tray and CLI smoke modes.
+/// Returns the number of currently active `AppMfGuard` instances (each backed 1-to-1 by `MFStartup`/`MFShutdown`).
+pub fn active_mf_guard_count() -> usize {
+    MF_ACTIVE_GUARDS.load(Ordering::Acquire)
+}
+
+/// Balanced Media Foundation startup/shutdown RAII guard.
+/// Windows `mfplat.dll` internally reference-counts every `MFStartup` call 1-to-1 against `MFShutdown`;
+/// therefore every `AppMfGuard::acquire()` calls `MFStartup` and every `Drop` calls `MFShutdown`.
 pub struct AppMfGuard {
     active: bool,
 }
@@ -23,7 +30,7 @@ impl AppMfGuard {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).context("MFStartup failed")?;
         }
-        MF_REFCOUNT.fetch_add(1, Ordering::AcqRel);
+        MF_ACTIVE_GUARDS.fetch_add(1, Ordering::AcqRel);
         Ok(Self { active: true })
     }
 }
@@ -32,10 +39,9 @@ impl Drop for AppMfGuard {
     fn drop(&mut self) {
         if self.active {
             self.active = false;
-            if MF_REFCOUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
-                unsafe {
-                    let _ = MFShutdown();
-                }
+            MF_ACTIVE_GUARDS.fetch_sub(1, Ordering::AcqRel);
+            unsafe {
+                let _ = MFShutdown();
             }
         }
     }
@@ -221,9 +227,54 @@ pub enum ClipboardStatus {
     Failed { path: PathBuf, error: String },
 }
 
+/// Monotonic privacy epoch gate preventing completed save jobs from an older privacy state
+/// (pre-session-lock, pre-suspend, or less-restrictive audio route) from copying onto the clipboard.
+#[derive(Debug, Clone)]
+pub struct PrivacyClipboardGate {
+    revision: u64,
+}
+
+impl Default for PrivacyClipboardGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrivacyClipboardGate {
+    pub fn new() -> Self {
+        Self { revision: 1 }
+    }
+
+    pub fn current_revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Bumps the privacy revision unconditionally (used on `SessionLocked` and `SystemSuspending`).
+    pub fn bump(&mut self) -> u64 {
+        self.revision = self.revision.wrapping_add(1).max(1);
+        self.revision
+    }
+
+    /// Bumps the privacy revision whenever the audio privacy route changes.
+    pub fn on_audio_mode_change(&mut self, old_mode: AudioMode, new_mode: AudioMode) -> bool {
+        if old_mode != new_mode {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` only if `outcome_revision` matches the currently active privacy revision.
+    pub fn admits_clipboard_copy(&self, outcome_revision: u64) -> bool {
+        outcome_revision != 0 && outcome_revision == self.revision
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SaveOutcome {
     pub kind: SaveKind,
+    pub privacy_revision: u64,
     pub game_name: String,
     pub master_path: Option<PathBuf>,
     pub master_bytes: Option<u64>,
@@ -260,6 +311,7 @@ pub enum SupervisorCmd {
         kind: SaveKind,
         pressed_qpc_hns: i64,
         clipboard_seq: u32,
+        privacy_revision: u64,
     },
     CancelActiveSave,
     Stop,

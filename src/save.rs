@@ -17,7 +17,7 @@ use crate::config::sanitize_game_name;
 use crate::control_window::UiWakeHandle;
 use crate::muxer::mux_snapshot_streaming_to_mp4;
 use crate::ring_buffer::ReplaySnapshot;
-use crate::runtime::{ClipboardStatus, ComThreadGuard, SaveKind, SaveOutcome, UiEvent};
+use crate::runtime::{AppMfGuard, ClipboardStatus, ComThreadGuard, SaveKind, SaveOutcome, UiEvent};
 use crate::transcoder::{
     is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
 };
@@ -29,6 +29,7 @@ const MIN_FREE_DISK_CUSHION_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct SaveJob {
     pub kind: SaveKind,
+    pub privacy_revision: u64,
     pub snapshot: ReplaySnapshot,
     pub output_root: PathBuf,
     pub clipboard_seq: u32,
@@ -150,6 +151,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
 
             Ok(SaveOutcome {
                 kind: SaveKind::FullReplay,
+                privacy_revision: job.privacy_revision,
                 game_name,
                 master_path: Some(final_master),
                 master_bytes: Some(probe.file_bytes),
@@ -200,6 +202,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
                 )?;
                 return Ok(SaveOutcome {
                     kind: SaveKind::QuickDiscord,
+                    privacy_revision: job.privacy_revision,
                     game_name,
                     master_path: None,
                     master_bytes: None,
@@ -254,6 +257,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
 
                             Ok(SaveOutcome {
                                 kind: SaveKind::QuickDiscord,
+                                privacy_revision: job.privacy_revision,
                                 game_name,
                                 master_path: None,
                                 master_bytes: None,
@@ -334,6 +338,7 @@ impl SaveWorker {
             .name("flashclip-save-worker".into())
             .spawn(move || {
                 let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
+                let _mf = AppMfGuard::acquire();
                 run_save_loop(rx, busy_clone, cancel_clone, ui_tx, wake);
             })
             .expect("Failed spawning joinable MTA save worker");
@@ -375,7 +380,9 @@ impl SaveWorker {
         if cancel_in_flight {
             self.cancel_flag.store(true, Ordering::Release);
         }
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        let _ = self
+            .tx
+            .send_timeout(WorkerMsg::Shutdown, std::time::Duration::from_millis(250));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -405,7 +412,10 @@ fn run_save_loop(
                         .map(Box::new)
                         .map_err(|e| format!("{e:#}"))
                 };
-                let _ = ui_tx.send(UiEvent::SaveCompleted(outcome_res));
+                let _ = ui_tx.send_timeout(
+                    UiEvent::SaveCompleted(outcome_res),
+                    std::time::Duration::from_millis(250),
+                );
                 if let Some(ref w) = wake {
                     w.wake();
                 }

@@ -967,6 +967,21 @@ impl ReplayRingBuffer {
         let mut base_pts_hns_opt: Option<i64> = None;
         let mut attributed_game: Option<Arc<str>> = None;
 
+        // Preserve the most recent non-"Desktop" gameplay attribution in the selected window so clicking
+        // the taskbar/tray menu right before Save never relabels a gameplay clip to "Desktop"!
+        let update_attribution = |slot: &mut Option<Arc<str>>, candidate: &Arc<str>| {
+            let cand_is_desktop = candidate.as_ref().eq_ignore_ascii_case("Desktop");
+            match slot {
+                None => *slot = Some(Arc::clone(candidate)),
+                Some(existing) => {
+                    let existing_is_desktop = existing.as_ref().eq_ignore_ascii_case("Desktop");
+                    if !cand_is_desktop || existing_is_desktop {
+                        *slot = Some(Arc::clone(candidate));
+                    }
+                }
+            }
+        };
+
         // Check if `open_gop` itself is the latest IDR at or before `requested_cut_start`!
         let start_directly_in_open = self.open_gop.as_ref().is_some_and(|open| {
             open.start_pts_hns <= requested_cut_start && open.start_pts_hns < selection_end_pts_hns
@@ -975,7 +990,7 @@ impl ReplayRingBuffer {
         if start_directly_in_open {
             if let Some(ref open) = self.open_gop {
                 base_pts_hns_opt = Some(open.start_pts_hns);
-                attributed_game = Some(Arc::clone(&open.game_name));
+                update_attribution(&mut attributed_game, &open.game_name);
                 for lp in &open.packets {
                     if lp.pkt.pts_hns < selection_end_pts_hns {
                         total_payload_bytes += lp.pkt.data.len();
@@ -991,14 +1006,14 @@ impl ReplayRingBuffer {
                 if base_pts_hns_opt.is_none() {
                     base_pts_hns_opt = Some(gop.start_pts_hns);
                 }
-                attributed_game = Some(Arc::clone(&gop.game_name));
+                update_attribution(&mut attributed_game, &gop.game_name);
                 total_payload_bytes += gop.payload_bytes;
                 video_blocks.push_back(Arc::clone(gop));
             }
             if let Some(ref open) = self.open_gop
                 && open.start_pts_hns < selection_end_pts_hns
             {
-                attributed_game = Some(Arc::clone(&open.game_name));
+                update_attribution(&mut attributed_game, &open.game_name);
                 for lp in &open.packets {
                     if lp.pkt.pts_hns < selection_end_pts_hns {
                         total_payload_bytes += lp.pkt.data.len();
@@ -1010,7 +1025,7 @@ impl ReplayRingBuffer {
             && open.start_pts_hns < selection_end_pts_hns
         {
             base_pts_hns_opt = Some(open.start_pts_hns);
-            attributed_game = Some(Arc::clone(&open.game_name));
+            update_attribution(&mut attributed_game, &open.game_name);
             for lp in &open.packets {
                 if lp.pkt.pts_hns < selection_end_pts_hns {
                     total_payload_bytes += lp.pkt.data.len();

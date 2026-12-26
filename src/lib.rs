@@ -44,10 +44,10 @@ use crate::display::{
     ActiveGameTracker, DisplayCandidate, DisplayResolution, MonitorSpec, enumerate_displays,
     resolve_display_from_candidates,
 };
-use crate::encoder::{HardwareH264Encoder, init_media_foundation};
+use crate::encoder::HardwareH264Encoder;
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
 use crate::runtime::{
-    ComThreadGuard, EffectiveAudioRoute, OwnedHandle, PauseReason, RuntimePhase,
+    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, OwnedHandle, PauseReason, RuntimePhase,
     RuntimeStatusSnapshot, SaveKind, SupervisorCmd, UiEvent, WinRtThreadGuard,
 };
 use crate::save::{SaveJob, SaveWorker, execute_save_job};
@@ -175,7 +175,22 @@ impl CaptureEngine {
             .spawn(move || {
                 let _winrt = WinRtThreadGuard::init(RO_INIT_MULTITHREADED);
                 let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
-                let _ = init_media_foundation();
+                let _mf = match AppMfGuard::acquire() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let msg = format!("Media Foundation startup failed: {e:#}");
+                        {
+                            let mut st = status_clone.lock();
+                            st.phase = RuntimePhase::Faulted(msg.clone());
+                            st.last_error = Some(msg);
+                        }
+                        let _ = ui_tx.try_send(UiEvent::StateUpdated);
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
+                        return;
+                    }
+                };
 
                 run_supervisor_loop(
                     cfg_clone,
@@ -263,7 +278,7 @@ impl CaptureEngine {
 
     pub fn stop_and_join(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(SupervisorCmd::Stop);
+        let _ = self.cmd_tx.try_send(SupervisorCmd::Stop);
         if let Some(ref ev) = self.cmd_wake_event {
             unsafe {
                 let _ = SetEvent(ev.raw());
@@ -335,6 +350,55 @@ fn create_high_res_timer() -> Option<OwnedHandle> {
     }
 }
 
+/// Resets backoff counters and transitions `Faulted` / `Recovering` back to `Starting`
+/// so explicit user recovery actions (`ApplyConfig`, `RefreshDisplays`, `Resume`, `PinCurrentGame`)
+/// can immediately retry pipeline creation instead of remaining permanently wedged in `Faulted`.
+pub fn reset_phase_for_retry(
+    current_phase: &mut RuntimePhase,
+    recovery_attempt: &mut u32,
+    retry_after: &mut Option<Instant>,
+    last_error: &mut Option<String>,
+) {
+    *recovery_attempt = 0;
+    *retry_after = None;
+    *last_error = None;
+    if matches!(
+        *current_phase,
+        RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
+    ) {
+        *current_phase = RuntimePhase::Starting;
+    }
+}
+
+/// Clears stale `ActiveGame` unfocused freeze state whenever transitioning out of `ActiveGame`
+/// (e.g. `ActiveGame` -> `Primary` or `Specific`) or rebuilding the capture contract,
+/// ensuring the new monitor pipeline starts immediately without being permanently blocked.
+pub fn reconcile_monitor_mode_transition(
+    old_mode: MonitorMode,
+    new_mode: MonitorMode,
+    restart_needed: bool,
+    frozen_unfocused_game: &mut Option<String>,
+    current_phase: &mut RuntimePhase,
+    game_tracker: &mut ActiveGameTracker,
+    ring_buffer: &Mutex<ReplayRingBuffer>,
+) {
+    if new_mode != MonitorMode::ActiveGame || old_mode != new_mode || restart_needed {
+        if new_mode != MonitorMode::ActiveGame {
+            game_tracker.clear_accepted();
+        }
+        let had_frozen = frozen_unfocused_game.take().is_some();
+        if had_frozen || new_mode != MonitorMode::ActiveGame {
+            ring_buffer.lock().unfreeze_requiring_idr();
+            if matches!(
+                *current_phase,
+                RuntimePhase::Paused(PauseReason::GameUnfocusedLastAvailable { .. })
+            ) {
+                *current_phase = RuntimePhase::Starting;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_supervisor_loop(
     mut cfg: FlashClipConfig,
@@ -358,7 +422,7 @@ fn run_supervisor_loop(
 
     let mut game_tracker = ActiveGameTracker::new();
     let (audio_ev_tx, audio_ev_rx) = bounded::<AudioWorkerEvent>(256);
-    let audio_ctrl = AudioCaptureController::spawn(audio_ev_tx);
+    let mut audio_ctrl = AudioCaptureController::spawn(audio_ev_tx);
     let mut save_worker = SaveWorker::spawn(ui_tx.clone(), wake);
 
     let waitable_timer = create_high_res_timer();
@@ -397,6 +461,12 @@ fn run_supervisor_loop(
                     }
                 }
                 SupervisorCmd::RefreshDisplays => {
+                    reset_phase_for_retry(
+                        &mut current_phase,
+                        &mut recovery_attempt,
+                        &mut retry_after,
+                        &mut last_error,
+                    );
                     topology_debounce_until = Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
                 }
                 SupervisorCmd::Pause(reason) => {
@@ -438,8 +508,15 @@ fn run_supervisor_loop(
                         ring_buffer.lock().set_paused(false);
                         displays = enumerate_displays();
                         let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(displays.clone()));
-                        recovery_attempt = 0;
-                        retry_after = None;
+                        reset_phase_for_retry(
+                            &mut current_phase,
+                            &mut recovery_attempt,
+                            &mut retry_after,
+                            &mut last_error,
+                        );
+                        if matches!(current_phase, RuntimePhase::Paused(_)) {
+                            current_phase = RuntimePhase::Starting;
+                        }
                         force_rebuild = true;
                     }
                 }
@@ -448,8 +525,12 @@ fn run_supervisor_loop(
                         && (cfg.monitor_mode == MonitorMode::ActiveGame
                             || cfg.audio_mode == AudioMode::GameOnly)
                     {
-                        recovery_attempt = 0;
-                        retry_after = None;
+                        reset_phase_for_retry(
+                            &mut current_phase,
+                            &mut recovery_attempt,
+                            &mut retry_after,
+                            &mut last_error,
+                        );
                         force_rebuild = true;
                     }
                 }
@@ -460,6 +541,7 @@ fn run_supervisor_loop(
                     kind,
                     pressed_qpc_hns,
                     clipboard_seq,
+                    privacy_revision,
                 } => {
                     if save_worker.is_busy() {
                         let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
@@ -512,6 +594,7 @@ fn run_supervisor_loop(
 
                     let job = SaveJob {
                         kind,
+                        privacy_revision,
                         snapshot,
                         output_root: cfg.output_dir.clone(),
                         clipboard_seq,
@@ -534,9 +617,24 @@ fn run_supervisor_loop(
 
         // Apply coalesced config revision:
         if let Some((_rev, new_cfg)) = pending_config.take() {
+            let old_mode = cfg.monitor_mode;
             let restart_needed = capture_contract_changed(&cfg, &new_cfg);
             let privacy_route_changed = cfg.audio_mode != new_cfg.audio_mode;
+            let was_faulted = matches!(
+                current_phase,
+                RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
+            );
             cfg = new_cfg;
+
+            reconcile_monitor_mode_transition(
+                old_mode,
+                cfg.monitor_mode,
+                restart_needed,
+                &mut frozen_unfocused_game,
+                &mut current_phase,
+                &mut game_tracker,
+                &ring_buffer,
+            );
 
             // Replan RAM budget adding already-charged replay bytes back so in-place replan never self-shrinks!
             if let Ok(sys_mem) = probe_system_memory() {
@@ -571,9 +669,13 @@ fn run_supervisor_loop(
                 ring_buffer.lock().clear_packets();
             }
 
-            if restart_needed {
-                recovery_attempt = 0;
-                retry_after = None;
+            if restart_needed || was_faulted {
+                reset_phase_for_retry(
+                    &mut current_phase,
+                    &mut recovery_attempt,
+                    &mut retry_after,
+                    &mut last_error,
+                );
                 force_rebuild = true;
             }
         }
@@ -599,9 +701,16 @@ fn run_supervisor_loop(
             });
             let _ = displays.len();
             displays = fresh_displays;
-            if active_changed || pipeline_opt.is_none() {
-                recovery_attempt = 0;
-                retry_after = None;
+            if active_changed
+                || pipeline_opt.is_none()
+                || matches!(current_phase, RuntimePhase::Faulted(_))
+            {
+                reset_phase_for_retry(
+                    &mut current_phase,
+                    &mut recovery_attempt,
+                    &mut retry_after,
+                    &mut last_error,
+                );
                 force_rebuild = true;
             }
         }
@@ -700,8 +809,11 @@ fn run_supervisor_loop(
                 }
             } else if let Some(fg_game) = game_tracker.refresh_last_seen_foreground() {
                 ring_buffer.lock().set_current_game_name(&fg_game.game_name);
-            } else if pipeline_opt.is_some() {
-                // Only label new segments Desktop when no game is currently in foreground:
+            } else if pipeline_opt.is_some()
+                && !crate::config::is_transient_shell_or_self_foreground()
+            {
+                // Ignore FlashClip tray popup / taskbar clicks; only switch attribution to Desktop
+                // when an actual non-game application window holds foreground focus:
                 ring_buffer.lock().set_current_game_name("Desktop");
             }
         }
@@ -756,11 +868,20 @@ fn run_supervisor_loop(
                             .accepted_game()
                             .map(|g| g.game_name.clone())
                             .unwrap_or_else(|| "Desktop".to_string())
+                    } else if let Some(fg) = game_tracker.refresh_last_seen_foreground() {
+                        fg.game_name
+                    } else if crate::config::is_transient_shell_or_self_foreground() {
+                        let prev = ring_buffer.lock().current_game_name().to_string();
+                        if !prev.is_empty() && !prev.eq_ignore_ascii_case("Desktop") {
+                            prev
+                        } else {
+                            game_tracker
+                                .last_seen_eligible()
+                                .map(|g| g.game_name.clone())
+                                .unwrap_or_else(|| "Desktop".to_string())
+                        }
                     } else {
-                        game_tracker
-                            .refresh_last_seen_foreground()
-                            .map(|g| g.game_name)
-                            .unwrap_or_else(|| "Desktop".to_string())
+                        "Desktop".to_string()
                     };
                     let game_audio_target = game_tracker
                         .accepted_game()
@@ -917,98 +1038,182 @@ fn run_supervisor_loop(
                 }
 
                 if keep_pipe {
-                    match pipe.timeline.schedule_video_tick(now_qpc) {
-                        VideoTickDecision::NotDueYet { wait_hns } => {
-                            let wait_100ns = wait_hns.max(2_000); // >= 0.2 ms
-                            wait_until_due_or_cmd(
-                                waitable_timer.as_ref(),
-                                cmd_wake_event.as_deref(),
-                                wait_100ns,
-                            );
-                            next_wait_ms = 0;
-                        }
-                        VideoTickDecision::Discontinuity { gap_hns } => {
-                            log::warn!(
-                                "Video capture discontinuity ({:.1} ms); starting clean epoch",
-                                (gap_hns as f64) / 10_000.0
-                            );
-                            audio_ctrl.send(AudioWorkerCmd::StopStream);
-                            keep_pipe = false;
-                        }
-                        VideoTickDecision::Emit { pts_hns, .. } => {
-                            next_wait_ms = 0;
-                            // Check MFT input credit BEFORE running GPU BGRA->NV12 conversion!
-                            if pipe.video_encoder.has_input_credit() {
-                                match pipe.capturer.poll_frame(now_qpc) {
-                                    Ok(AcquireFrameOutcome::Frame {
-                                        frame,
-                                        qpc_hns,
-                                        is_duplicate: _,
-                                    }) => {
-                                        if !pipe.origin_sent_to_audio {
-                                            let origin =
-                                                pipe.timeline.origin_qpc_hns().unwrap_or(qpc_hns);
-                                            audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
-                                                epoch: pipe.epoch,
-                                                origin_qpc_hns: origin,
-                                            });
-                                            pipe.origin_sent_to_audio = true;
+                    if !pipe.timeline.has_origin() {
+                        // Pre-first-frame warm-up: anchor `origin_qpc_hns` strictly on the first actual WGC frame's
+                        // `SystemRelativeTime` so slow display/HDR warm-up (> 500 ms) never triggers a Discontinuity loop!
+                        if pipe.video_encoder.has_input_credit() {
+                            match pipe.capturer.poll_frame(now_qpc) {
+                                Ok(AcquireFrameOutcome::Frame {
+                                    frame,
+                                    qpc_hns,
+                                    is_duplicate: _,
+                                }) => {
+                                    let (_slot0, pts0) =
+                                        pipe.timeline.anchor_first_video_frame(qpc_hns);
+                                    if !pipe.origin_sent_to_audio {
+                                        audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+                                            epoch: pipe.epoch,
+                                            origin_qpc_hns: qpc_hns,
+                                        });
+                                        pipe.origin_sent_to_audio = true;
+                                    }
+                                    match pipe.video_encoder.encode_frame(frame, pts0) {
+                                        Ok(out_pkts) => {
+                                            ingest_encoded_video_packets(
+                                                &mut pipe,
+                                                out_pkts,
+                                                &ring_buffer,
+                                                &mut current_phase,
+                                                &mut keep_pipe,
+                                            );
                                         }
-                                        match pipe.video_encoder.encode_frame(frame, pts_hns) {
-                                            Ok(out_pkts) => {
-                                                ingest_encoded_video_packets(
-                                                    &mut pipe,
-                                                    out_pkts,
-                                                    &ring_buffer,
-                                                    &mut current_phase,
-                                                    &mut keep_pipe,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                schedule_pipeline_recovery(
-                                                    format!("H.264 encode failed: {e:#}"),
-                                                    &mut recovery_attempt,
-                                                    &mut retry_after,
-                                                    &mut current_phase,
-                                                    &mut last_error,
-                                                );
-                                                audio_ctrl.send(AudioWorkerCmd::StopStream);
-                                                keep_pipe = false;
-                                            }
+                                        Err(e) => {
+                                            schedule_pipeline_recovery(
+                                                format!("H.264 encode failed: {e:#}"),
+                                                &mut recovery_attempt,
+                                                &mut retry_after,
+                                                &mut current_phase,
+                                                &mut last_error,
+                                            );
+                                            audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                            keep_pipe = false;
                                         }
                                     }
-                                    Ok(AcquireFrameOutcome::WarmingEmpty)
-                                    | Ok(AcquireFrameOutcome::DroppedNoFreeSlot) => {}
-                                    Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
-                                    | Ok(AcquireFrameOutcome::ItemClosed) => {
-                                        audio_ctrl.send(AudioWorkerCmd::StopStream);
-                                        keep_pipe = false;
-                                        topology_debounce_until =
-                                            Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
-                                    }
-                                    Ok(AcquireFrameOutcome::DeviceLost { hr, reason_hr }) => {
-                                        schedule_pipeline_recovery(
-                                            format!(
-                                                "GPU device lost ({hr:?}, reason={reason_hr:?})"
-                                            ),
-                                            &mut recovery_attempt,
-                                            &mut retry_after,
-                                            &mut current_phase,
-                                            &mut last_error,
-                                        );
-                                        audio_ctrl.send(AudioWorkerCmd::StopStream);
-                                        keep_pipe = false;
-                                    }
-                                    Err(e) => {
-                                        schedule_pipeline_recovery(
-                                            format!("WGC frame poll error: {e:#}"),
-                                            &mut recovery_attempt,
-                                            &mut retry_after,
-                                            &mut current_phase,
-                                            &mut last_error,
-                                        );
-                                        audio_ctrl.send(AudioWorkerCmd::StopStream);
-                                        keep_pipe = false;
+                                    next_wait_ms = 0;
+                                }
+                                Ok(AcquireFrameOutcome::WarmingEmpty)
+                                | Ok(AcquireFrameOutcome::DroppedNoFreeSlot) => {
+                                    next_wait_ms = 4;
+                                }
+                                Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
+                                | Ok(AcquireFrameOutcome::ItemClosed) => {
+                                    audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                    keep_pipe = false;
+                                    topology_debounce_until =
+                                        Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+                                }
+                                Ok(AcquireFrameOutcome::DeviceLost { hr, reason_hr }) => {
+                                    schedule_pipeline_recovery(
+                                        format!("GPU device lost ({hr:?}, reason={reason_hr:?})"),
+                                        &mut recovery_attempt,
+                                        &mut retry_after,
+                                        &mut current_phase,
+                                        &mut last_error,
+                                    );
+                                    audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                    keep_pipe = false;
+                                }
+                                Err(e) => {
+                                    schedule_pipeline_recovery(
+                                        format!("WGC frame poll error: {e:#}"),
+                                        &mut recovery_attempt,
+                                        &mut retry_after,
+                                        &mut current_phase,
+                                        &mut last_error,
+                                    );
+                                    audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                    keep_pipe = false;
+                                }
+                            }
+                        } else {
+                            next_wait_ms = 2;
+                        }
+                    } else {
+                        match pipe.timeline.schedule_video_tick(now_qpc) {
+                            VideoTickDecision::NotDueYet { wait_hns } => {
+                                let wait_100ns = wait_hns.max(2_000); // >= 0.2 ms
+                                wait_until_due_or_cmd(
+                                    waitable_timer.as_ref(),
+                                    cmd_wake_event.as_deref(),
+                                    wait_100ns,
+                                );
+                                next_wait_ms = 0;
+                            }
+                            VideoTickDecision::Discontinuity { gap_hns } => {
+                                log::warn!(
+                                    "Video capture discontinuity ({:.1} ms); starting clean epoch",
+                                    (gap_hns as f64) / 10_000.0
+                                );
+                                audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                keep_pipe = false;
+                            }
+                            VideoTickDecision::Emit { pts_hns, .. } => {
+                                next_wait_ms = 0;
+                                // Check MFT input credit BEFORE running GPU BGRA->NV12 conversion!
+                                if pipe.video_encoder.has_input_credit() {
+                                    match pipe.capturer.poll_frame(now_qpc) {
+                                        Ok(AcquireFrameOutcome::Frame {
+                                            frame,
+                                            qpc_hns,
+                                            is_duplicate: _,
+                                        }) => {
+                                            if !pipe.origin_sent_to_audio {
+                                                let origin = pipe
+                                                    .timeline
+                                                    .origin_qpc_hns()
+                                                    .unwrap_or(qpc_hns);
+                                                audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+                                                    epoch: pipe.epoch,
+                                                    origin_qpc_hns: origin,
+                                                });
+                                                pipe.origin_sent_to_audio = true;
+                                            }
+                                            match pipe.video_encoder.encode_frame(frame, pts_hns) {
+                                                Ok(out_pkts) => {
+                                                    ingest_encoded_video_packets(
+                                                        &mut pipe,
+                                                        out_pkts,
+                                                        &ring_buffer,
+                                                        &mut current_phase,
+                                                        &mut keep_pipe,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    schedule_pipeline_recovery(
+                                                        format!("H.264 encode failed: {e:#}"),
+                                                        &mut recovery_attempt,
+                                                        &mut retry_after,
+                                                        &mut current_phase,
+                                                        &mut last_error,
+                                                    );
+                                                    audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                                    keep_pipe = false;
+                                                }
+                                            }
+                                        }
+                                        Ok(AcquireFrameOutcome::WarmingEmpty)
+                                        | Ok(AcquireFrameOutcome::DroppedNoFreeSlot) => {}
+                                        Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
+                                        | Ok(AcquireFrameOutcome::ItemClosed) => {
+                                            audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                            keep_pipe = false;
+                                            topology_debounce_until =
+                                                Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+                                        }
+                                        Ok(AcquireFrameOutcome::DeviceLost { hr, reason_hr }) => {
+                                            schedule_pipeline_recovery(
+                                                format!(
+                                                    "GPU device lost ({hr:?}, reason={reason_hr:?})"
+                                                ),
+                                                &mut recovery_attempt,
+                                                &mut retry_after,
+                                                &mut current_phase,
+                                                &mut last_error,
+                                            );
+                                            audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                            keep_pipe = false;
+                                        }
+                                        Err(e) => {
+                                            schedule_pipeline_recovery(
+                                                format!("WGC frame poll error: {e:#}"),
+                                                &mut recovery_attempt,
+                                                &mut retry_after,
+                                                &mut current_phase,
+                                                &mut last_error,
+                                            );
+                                            audio_ctrl.send(AudioWorkerCmd::StopStream);
+                                            keep_pipe = false;
+                                        }
                                     }
                                 }
                             }
@@ -1103,13 +1308,17 @@ fn run_supervisor_loop(
         }
     }
 
-    // Orderly shutdown: stop audio, retire GPU pipeline, finish/join save worker before MF shuts down!
-    audio_ctrl.send(AudioWorkerCmd::StopStream);
+    // Orderly deadlock-free shutdown:
+    // 1. Signal & join audio worker FIRST and drop `audio_ev_rx` so `event_tx` can never block even if full.
+    audio_ctrl.shutdown_and_join();
+    drop(audio_ctrl);
+    drop(audio_ev_rx);
+    // 2. Retire GPU capture + NVENC MFT pipeline.
     if let Some(pipe) = pipeline_opt.take() {
         pipe.retire();
     }
+    // 3. Finish/join save worker before `AppMfGuard` calls `MFShutdown`.
     save_worker.shutdown_and_join(false);
-    drop(audio_ctrl);
 }
 
 fn build_epoch_pipeline(
@@ -1259,7 +1468,7 @@ pub fn save_and_process_snapshot(
     discord_auto_compress: bool,
     play_sound: bool,
 ) -> Result<SavedClipReport> {
-    init_media_foundation()?;
+    let _mf = AppMfGuard::acquire()?;
 
     let mut snap = snapshot.clone();
     if let Some(g) = game_name_override {
@@ -1269,6 +1478,7 @@ pub fn save_and_process_snapshot(
     let master_outcome = execute_save_job(
         SaveJob {
             kind: SaveKind::FullReplay,
+            privacy_revision: 1,
             snapshot: snap.clone(),
             output_root: output_root.to_path_buf(),
             clipboard_seq: 0,
@@ -1284,6 +1494,7 @@ pub fn save_and_process_snapshot(
         let quick_outcome = execute_save_job(
             SaveJob {
                 kind: SaveKind::QuickDiscord,
+                privacy_revision: 1,
                 snapshot: snap,
                 output_root: output_root.to_path_buf(),
                 clipboard_seq: 0,
