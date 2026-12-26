@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use parking_lot::Mutex as ParkingMutex;
 use windows::Win32::Foundation::{FILETIME, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -32,7 +33,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{GUID, HRESULT, Interface, PCWSTR, Ref, implement};
@@ -148,7 +149,7 @@ pub fn query_process_creation_time_100ns(pid: u32) -> Option<u64> {
     }
 }
 
-fn is_process_still_alive_with_creation_time(pid: u32, expected_creation_100ns: u64) -> bool {
+pub fn is_process_still_alive_with_creation_time(pid: u32, expected_creation_100ns: u64) -> bool {
     unsafe {
         let Ok(h_sync) = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -193,7 +194,7 @@ fn query_process_alive_via_times(pid: u32, expected_creation_100ns: u64) -> bool
         }
         let ct = ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64);
         let et = ((exit_ft.dwHighDateTime as u64) << 32) | (exit_ft.dwLowDateTime as u64);
-        ct == expected_creation_100ns && et == 0
+        (expected_creation_100ns == 0 || ct == expected_creation_100ns) && et == 0
     }
 }
 
@@ -646,14 +647,21 @@ fn initialize_default_endpoint_stream() -> Result<ActiveWasapiStream> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameAudioTarget {
+    pub pid: u32,
+    pub create_time_100ns: u64,
+    pub game_name: String,
+}
+
 /// Opens the requested `AudioMode` strictly adhering to the Section 2.4 privacy rules:
 /// - `ExcludeDiscord` NEVER falls back to unrestricted endpoint capture; if Discord is closed, ambiguous, or activation fails, render audio is muted (`MutedExclusionUnavailable`).
 /// - `IncludeAll` prefers process loopback excluding FlashClip's own PID (capturing across playback devices while omitting FlashClip's chime), with labeled `DefaultEndpointLoopback` fallback.
-/// - `GameOnly` captures ONLY the verified pinned/active game PID tree, muting (`WaitingForGameAudio`) when absent.
+/// - `GameOnly` captures ONLY the verified `(pid, create_time_100ns)` game tree, muting (`WaitingForGameAudio`) when absent or mismatched.
 /// - `VideoOnly` opens no audio devices.
 fn open_route(
     mode: AudioMode,
-    game_target: Option<&(u32, String)>,
+    game_target: Option<&GameAudioTarget>,
 ) -> (Option<ActiveWasapiStream>, EffectiveAudioRoute) {
     match mode {
         AudioMode::VideoOnly => (None, EffectiveAudioRoute::VideoOnly),
@@ -717,20 +725,22 @@ fn open_route(
             }
         }
         AudioMode::GameOnly => {
-            if let Some((pid, game_name)) = game_target
-                && *pid != 0
-                && let Some(ct) = query_process_creation_time_100ns(*pid)
+            if let Some(target) = game_target
+                && target.pid != 0
+                && let Some(live_ct) = query_process_creation_time_100ns(target.pid)
+                && (target.create_time_100ns == 0 || live_ct == target.create_time_100ns)
                 && let Ok(client) = activate_process_loopback_client(
-                    *pid,
+                    target.pid,
                     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                 )
-                && let Ok(stream) = initialize_started_process_client(client, Some((*pid, ct)))
+                && let Ok(stream) =
+                    initialize_started_process_client(client, Some((target.pid, live_ct)))
             {
                 return (
                     Some(stream),
                     EffectiveAudioRoute::GameOnly {
-                        pid: *pid,
-                        game_name: game_name.clone(),
+                        pid: target.pid,
+                        game_name: target.game_name.clone(),
                     },
                 );
             }
@@ -745,7 +755,7 @@ pub enum AudioWorkerCmd {
         epoch: u64,
         mode: AudioMode,
         bitrate_bps: u32,
-        game_target: Option<(u32, String)>,
+        game_target: Option<GameAudioTarget>,
     },
     SetVideoOrigin {
         epoch: u64,
@@ -756,20 +766,29 @@ pub enum AudioWorkerCmd {
         paused: bool,
         added_paused_delta_hns: i64,
     },
+    SimulateRouteInvalidated {
+        epoch: u64,
+        reason: String,
+    },
     StopStream,
     Shutdown,
 }
 
+/// High-volume compressed AAC audio packet message carried on its own bounded data queue.
 #[derive(Debug, Clone)]
-pub enum AudioWorkerEvent {
+pub struct AudioPacketMsg {
+    pub epoch: u64,
+    pub packet: EncodedPacket,
+}
+
+/// Low-frequency audio control/state transitions delivered over a dedicated lossless `AudioControlMailbox`
+/// completely decoupled from AAC packet backpressure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioControlEvent {
     EpochFormat {
         epoch: u64,
         config: Option<AudioCodecConfig>,
         route: EffectiveAudioRoute,
-    },
-    Packet {
-        epoch: u64,
-        packet: EncodedPacket,
     },
     RouteInvalidated {
         epoch: u64,
@@ -781,19 +800,107 @@ pub enum AudioWorkerEvent {
     },
 }
 
+impl AudioControlEvent {
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Self::EpochFormat { epoch, .. }
+            | Self::RouteInvalidated { epoch, .. }
+            | Self::EncoderFailed { epoch, .. } => *epoch,
+        }
+    }
+}
+
+/// Non-blocking, lossless per-epoch control mailbox decoupling audio state transitions (`EpochFormat`,
+/// `RouteInvalidated`, `EncoderFailed`) from the bounded AAC packet queue.
+/// Even when the packet queue is 100% saturated, control events are never dropped and never block shutdown.
+pub struct AudioControlMailbox {
+    events: ParkingMutex<VecDeque<AudioControlEvent>>,
+    wake_event: Option<Arc<OwnedHandle>>,
+}
+
+impl AudioControlMailbox {
+    pub fn new(wake_event: Option<Arc<OwnedHandle>>) -> Arc<Self> {
+        Arc::new(Self {
+            events: ParkingMutex::new(VecDeque::with_capacity(4)),
+            wake_event,
+        })
+    }
+
+    pub fn publish(&self, ev: AudioControlEvent) {
+        let ev_epoch = ev.epoch();
+        {
+            let mut q = self.events.lock();
+            // Purge stale events from superseded epochs so memory stays strictly O(1):
+            q.retain(|existing| existing.epoch() >= ev_epoch);
+
+            // Coalesce same-epoch duplicate variants without ever losing distinct control transitions:
+            match &ev {
+                AudioControlEvent::EpochFormat { .. } => {
+                    if let Some(slot) = q.iter_mut().find(|e| {
+                        e.epoch() == ev_epoch && matches!(e, AudioControlEvent::EpochFormat { .. })
+                    }) {
+                        *slot = ev;
+                    } else {
+                        q.push_back(ev);
+                    }
+                }
+                AudioControlEvent::RouteInvalidated { .. } => {
+                    let already_queued = q.iter().any(|e| {
+                        e.epoch() == ev_epoch
+                            && matches!(e, AudioControlEvent::RouteInvalidated { .. })
+                    });
+                    if !already_queued {
+                        q.push_back(ev);
+                    }
+                }
+                AudioControlEvent::EncoderFailed { .. } => {
+                    let already_queued = q.iter().any(|e| {
+                        e.epoch() == ev_epoch
+                            && matches!(e, AudioControlEvent::EncoderFailed { .. })
+                    });
+                    if !already_queued {
+                        q.push_back(ev);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref wake) = self.wake_event {
+            unsafe {
+                let _ = SetEvent(wake.raw());
+            }
+        }
+    }
+
+    pub fn drain(&self) -> Vec<AudioControlEvent> {
+        let mut q = self.events.lock();
+        q.drain(..).collect()
+    }
+}
+
 pub struct AudioCaptureController {
     cmd_tx: Sender<AudioWorkerCmd>,
+    control_mailbox: Arc<AudioControlMailbox>,
     stop_flag: Arc<AtomicBool>,
     active_epoch: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl AudioCaptureController {
-    pub fn spawn(event_tx: Sender<AudioWorkerEvent>) -> Self {
+    pub fn spawn(packet_tx: Sender<AudioPacketMsg>) -> Self {
+        Self::spawn_with_wake(packet_tx, None)
+    }
+
+    pub fn spawn_with_wake(
+        packet_tx: Sender<AudioPacketMsg>,
+        wake_event: Option<Arc<OwnedHandle>>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = bounded::<AudioWorkerCmd>(64);
+        let control_mailbox = AudioControlMailbox::new(wake_event);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let active_epoch = Arc::new(AtomicU64::new(0));
 
+        let mailbox_clone = Arc::clone(&control_mailbox);
         let stop_clone = Arc::clone(&stop_flag);
         let epoch_clone = Arc::clone(&active_epoch);
 
@@ -802,16 +909,25 @@ impl AudioCaptureController {
             .spawn(move || {
                 let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
                 let _mf = AppMfGuard::acquire();
-                run_audio_worker(cmd_rx, event_tx, stop_clone, epoch_clone);
+                run_audio_worker(cmd_rx, packet_tx, mailbox_clone, stop_clone, epoch_clone);
             })
             .expect("Failed spawning audio worker thread");
 
         Self {
             cmd_tx,
+            control_mailbox,
             stop_flag,
             active_epoch,
             handle: Some(handle),
         }
+    }
+
+    pub fn drain_control_events(&self) -> Vec<AudioControlEvent> {
+        self.control_mailbox.drain()
+    }
+
+    pub fn control_mailbox(&self) -> &Arc<AudioControlMailbox> {
+        &self.control_mailbox
     }
 
     pub fn send(&self, cmd: AudioWorkerCmd) {
@@ -867,37 +983,35 @@ impl Drop for AudioCaptureController {
     }
 }
 
-/// Non-deadlocking event emitter for the audio thread:
-/// - `Packet` events use non-blocking `try_send` (dropping excess audio packets if the supervisor is stalled >5s rather than deadlocking).
-/// - Control events (`EpochFormat`, `RouteInvalidated`, `EncoderFailed`) retry briefly ONLY while `!stop_flag` and `active_epoch == ev_epoch`.
-fn emit_audio_event(
-    event_tx: &Sender<AudioWorkerEvent>,
+/// Publishes a control/status transition to the dedicated lossless `AudioControlMailbox` (never blocked or dropped by packet congestion).
+fn emit_control_event(
+    mailbox: &AudioControlMailbox,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
     ev_epoch: u64,
-    ev: AudioWorkerEvent,
+    ev: AudioControlEvent,
 ) {
     if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != ev_epoch {
         return;
     }
-    if matches!(ev, AudioWorkerEvent::Packet { .. }) {
-        let _ = event_tx.try_send(ev);
+    mailbox.publish(ev);
+}
+
+/// Emits a compressed AAC packet over the bounded high-volume data channel using non-blocking `try_send`.
+fn emit_audio_packet(
+    packet_tx: &Sender<AudioPacketMsg>,
+    stop_flag: &AtomicBool,
+    active_epoch: &AtomicU64,
+    ev_epoch: u64,
+    packet: EncodedPacket,
+) {
+    if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != ev_epoch {
         return;
     }
-
-    let mut pending = ev;
-    for _ in 0..40 {
-        if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != ev_epoch {
-            return;
-        }
-        match event_tx.try_send(pending) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => return,
-            Err(TrySendError::Full(returned)) => {
-                pending = returned;
-                thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
+    let _ = packet_tx.try_send(AudioPacketMsg {
+        epoch: ev_epoch,
+        packet,
+    });
 }
 
 struct EpochAudioSession {
@@ -919,7 +1033,8 @@ struct EpochAudioSession {
 
 fn run_audio_worker(
     cmd_rx: Receiver<AudioWorkerCmd>,
-    event_tx: Sender<AudioWorkerEvent>,
+    packet_tx: Sender<AudioPacketMsg>,
+    control_mailbox: Arc<AudioControlMailbox>,
     stop_flag: Arc<AtomicBool>,
     active_epoch: Arc<AtomicU64>,
 ) {
@@ -964,12 +1079,12 @@ fn run_audio_worker(
                     endpoint_changed.store(false, Ordering::Release);
 
                     if mode == AudioMode::VideoOnly {
-                        emit_audio_event(
-                            &event_tx,
+                        emit_control_event(
+                            &control_mailbox,
                             &stop_flag,
                             &active_epoch,
                             epoch,
-                            AudioWorkerEvent::EpochFormat {
+                            AudioControlEvent::EpochFormat {
                                 epoch,
                                 config: None,
                                 route: EffectiveAudioRoute::VideoOnly,
@@ -981,12 +1096,12 @@ fn run_audio_worker(
                     let aac_encoder = match AudioAacEncoder::new(bitrate_bps) {
                         Ok(enc) => enc,
                         Err(e) => {
-                            emit_audio_event(
-                                &event_tx,
+                            emit_control_event(
+                                &control_mailbox,
                                 &stop_flag,
                                 &active_epoch,
                                 epoch,
-                                AudioWorkerEvent::EncoderFailed {
+                                AudioControlEvent::EncoderFailed {
                                     epoch,
                                     error: format!("AAC encoder initialization failed: {e:#}"),
                                 },
@@ -1002,12 +1117,12 @@ fn run_audio_worker(
                         .unwrap_or(TARGET_SAMPLE_RATE);
                     let aac_cfg = aac_encoder.audio_codec_config();
 
-                    emit_audio_event(
-                        &event_tx,
+                    emit_control_event(
+                        &control_mailbox,
                         &stop_flag,
                         &active_epoch,
                         epoch,
-                        AudioWorkerEvent::EpochFormat {
+                        AudioControlEvent::EpochFormat {
                             epoch,
                             config: Some(aac_cfg),
                             route: route.clone(),
@@ -1051,7 +1166,7 @@ fn run_audio_worker(
                                 &samples_48k,
                                 rel_pts,
                                 discont,
-                                &event_tx,
+                                &packet_tx,
                                 &stop_flag,
                                 &active_epoch,
                             );
@@ -1071,6 +1186,22 @@ fn run_audio_worker(
                             sess.paused_accum_hns =
                                 sess.paused_accum_hns.saturating_add(added_paused_delta_hns);
                         }
+                    }
+                }
+                Ok(AudioWorkerCmd::SimulateRouteInvalidated { epoch, reason }) => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && !sess.route_invalidated_sent
+                    {
+                        sess.route_invalidated_sent = true;
+                        sess.stream = None;
+                        emit_control_event(
+                            &control_mailbox,
+                            &stop_flag,
+                            &active_epoch,
+                            epoch,
+                            AudioControlEvent::RouteInvalidated { epoch, reason },
+                        );
                     }
                 }
                 Err(_) => break,
@@ -1094,7 +1225,7 @@ fn run_audio_worker(
                             other,
                             &mut session_opt,
                             &endpoint_changed,
-                            &event_tx,
+                            &control_mailbox,
                             &stop_flag,
                             &active_epoch,
                         );
@@ -1112,12 +1243,12 @@ fn run_audio_worker(
                 {
                     sess.route_invalidated_sent = true;
                     sess.stream = None;
-                    emit_audio_event(
-                        &event_tx,
+                    emit_control_event(
+                        &control_mailbox,
                         &stop_flag,
                         &active_epoch,
                         sess.epoch,
-                        AudioWorkerEvent::RouteInvalidated {
+                        AudioControlEvent::RouteInvalidated {
                             epoch: sess.epoch,
                             reason: format!("Watched audio target PID {pid} exited"),
                         },
@@ -1127,12 +1258,12 @@ fn run_audio_worker(
                 if stream.uses_default_endpoint && endpoint_changed.swap(false, Ordering::AcqRel) {
                     sess.route_invalidated_sent = true;
                     sess.stream = None;
-                    emit_audio_event(
-                        &event_tx,
+                    emit_control_event(
+                        &control_mailbox,
                         &stop_flag,
                         &active_epoch,
                         sess.epoch,
-                        AudioWorkerEvent::RouteInvalidated {
+                        AudioControlEvent::RouteInvalidated {
                             epoch: sess.epoch,
                             reason: "Default render audio endpoint changed".to_string(),
                         },
@@ -1158,12 +1289,12 @@ fn run_audio_worker(
                         DiscordRootResolution::SingleRoot { pid: new_pid, .. },
                     ) => {
                         sess.route_invalidated_sent = true;
-                        emit_audio_event(
-                            &event_tx,
+                        emit_control_event(
+                            &control_mailbox,
                             &stop_flag,
                             &active_epoch,
                             sess.epoch,
-                            AudioWorkerEvent::RouteInvalidated {
+                            AudioControlEvent::RouteInvalidated {
                                 epoch: sess.epoch,
                                 reason: format!("Discord launched (PID {new_pid}); activating exclusion"),
                             },
@@ -1173,12 +1304,12 @@ fn run_audio_worker(
                     (EffectiveAudioRoute::ExcludingDiscord { .. }, _other) => {
                         sess.route_invalidated_sent = true;
                         sess.stream = None;
-                        emit_audio_event(
-                            &event_tx,
+                        emit_control_event(
+                            &control_mailbox,
                             &stop_flag,
                             &active_epoch,
                             sess.epoch,
-                            AudioWorkerEvent::RouteInvalidated {
+                            AudioControlEvent::RouteInvalidated {
                                 epoch: sess.epoch,
                                 reason: "Discord process tree changed; muting for privacy".to_string(),
                             },
@@ -1278,7 +1409,7 @@ fn run_audio_worker(
                                     &samples_48k,
                                     rel_pts,
                                     is_discont,
-                                    &event_tx,
+                                    &packet_tx,
                                     &stop_flag,
                                     &active_epoch,
                                 );
@@ -1308,12 +1439,12 @@ fn run_audio_worker(
         if invalidated_hr && !sess.route_invalidated_sent {
             sess.route_invalidated_sent = true;
             sess.stream = None;
-            emit_audio_event(
-                &event_tx,
+            emit_control_event(
+                &control_mailbox,
                 &stop_flag,
                 &active_epoch,
                 sess.epoch,
-                AudioWorkerEvent::RouteInvalidated {
+                AudioControlEvent::RouteInvalidated {
                     epoch: sess.epoch,
                     reason: "WASAPI audio endpoint invalidated".to_string(),
                 },
@@ -1341,7 +1472,7 @@ fn run_audio_worker(
                     &chunk.samples_i16,
                     chunk.start_pts_hns,
                     chunk.duration_hns,
-                    &event_tx,
+                    &packet_tx,
                     &stop_flag,
                     &active_epoch,
                 );
@@ -1361,7 +1492,7 @@ fn handle_deferred_idle_cmd(
     cmd: AudioWorkerCmd,
     session_opt: &mut Option<EpochAudioSession>,
     endpoint_changed: &AtomicBool,
-    event_tx: &Sender<AudioWorkerEvent>,
+    control_mailbox: &AudioControlMailbox,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
 ) {
@@ -1375,12 +1506,12 @@ fn handle_deferred_idle_cmd(
         *session_opt = None;
         endpoint_changed.store(false, Ordering::Release);
         if mode == AudioMode::VideoOnly {
-            emit_audio_event(
-                event_tx,
+            emit_control_event(
+                control_mailbox,
                 stop_flag,
                 active_epoch,
                 epoch,
-                AudioWorkerEvent::EpochFormat {
+                AudioControlEvent::EpochFormat {
                     epoch,
                     config: None,
                     route: EffectiveAudioRoute::VideoOnly,
@@ -1391,12 +1522,12 @@ fn handle_deferred_idle_cmd(
         let aac_encoder = match AudioAacEncoder::new(bitrate_bps) {
             Ok(enc) => enc,
             Err(e) => {
-                emit_audio_event(
-                    event_tx,
+                emit_control_event(
+                    control_mailbox,
                     stop_flag,
                     active_epoch,
                     epoch,
-                    AudioWorkerEvent::EncoderFailed {
+                    AudioControlEvent::EncoderFailed {
                         epoch,
                         error: format!("AAC encoder initialization failed: {e:#}"),
                     },
@@ -1410,12 +1541,12 @@ fn handle_deferred_idle_cmd(
             .map(|s| s.fmt.sample_rate)
             .unwrap_or(TARGET_SAMPLE_RATE);
         let aac_cfg = aac_encoder.audio_codec_config();
-        emit_audio_event(
-            event_tx,
+        emit_control_event(
+            control_mailbox,
             stop_flag,
             active_epoch,
             epoch,
-            AudioWorkerEvent::EpochFormat {
+            AudioControlEvent::EpochFormat {
                 epoch,
                 config: Some(aac_cfg),
                 route: route.clone(),
@@ -1445,7 +1576,7 @@ fn feed_48k_into_grid_and_aac(
     samples_48k: &[i16],
     rel_pts_hns: i64,
     discontinuity: bool,
-    event_tx: &Sender<AudioWorkerEvent>,
+    packet_tx: &Sender<AudioPacketMsg>,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
 ) {
@@ -1461,7 +1592,7 @@ fn feed_48k_into_grid_and_aac(
             &c.samples_i16,
             c.start_pts_hns,
             c.duration_hns,
-            event_tx,
+            packet_tx,
             stop_flag,
             active_epoch,
         );
@@ -1473,7 +1604,7 @@ fn encode_and_send_grid_chunk(
     samples_i16: &[i16],
     start_pts_hns: i64,
     duration_hns: i64,
-    event_tx: &Sender<AudioWorkerEvent>,
+    packet_tx: &Sender<AudioPacketMsg>,
     stop_flag: &AtomicBool,
     active_epoch: &AtomicU64,
 ) {
@@ -1486,16 +1617,7 @@ fn encode_and_send_grid_chunk(
             {
                 break;
             }
-            emit_audio_event(
-                event_tx,
-                stop_flag,
-                active_epoch,
-                sess.epoch,
-                AudioWorkerEvent::Packet {
-                    epoch: sess.epoch,
-                    packet: pkt,
-                },
-            );
+            emit_audio_packet(packet_tx, stop_flag, active_epoch, sess.epoch, pkt);
         }
     }
 }

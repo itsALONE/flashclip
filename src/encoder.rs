@@ -1,6 +1,7 @@
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -271,6 +272,7 @@ pub struct HardwareH264Encoder {
     pending_packet: Option<EncodedPacket>,
     last_output_pts_hns: Option<i64>,
     last_idr_instant: Option<Instant>,
+    forced_keyframe_requests: AtomicU64,
     shut_down: bool,
 }
 
@@ -632,6 +634,7 @@ impl HardwareH264Encoder {
                 pending_packet: None,
                 last_output_pts_hns: None,
                 last_idr_instant: None,
+                forced_keyframe_requests: AtomicU64::new(0),
                 shut_down: false,
             })
         }
@@ -671,9 +674,14 @@ impl HardwareH264Encoder {
 
     /// Requests an immediate IDR keyframe on the next input submission (used on epoch start, focus resume, or >1.5s IDR watchdog).
     pub fn request_keyframe(&self) {
+        self.forced_keyframe_requests.fetch_add(1, Ordering::Relaxed);
         if let Some(ref api) = self.codec_api {
             set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
+    }
+
+    pub fn forced_keyframe_request_count(&self) -> u64 {
+        self.forced_keyframe_requests.load(Ordering::Relaxed)
     }
 
     /// Drains ready output packets and updates async `METransformNeedInput` credits BEFORE `GpuScreenCapturer`

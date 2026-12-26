@@ -467,13 +467,53 @@ pub fn compute_output_dimensions(
     Ok((out_w, out_h))
 }
 
+/// Canonical process identity `(pid, create_time_100ns, game_name)` preventing PID reuse or same-monitor game switches
+/// from keeping a previous game's audio target or replay attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameIdentity {
+    pub pid: u32,
+    pub create_time_100ns: u64,
+    pub exe_stem: String,
+    pub game_name: String,
+}
+
+impl GameIdentity {
+    pub fn same_process(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.create_time_100ns == other.create_time_100ns
+    }
+
+    pub fn to_audio_target(&self) -> crate::audio::GameAudioTarget {
+        crate::audio::GameAudioTarget {
+            pid: self.pid,
+            create_time_100ns: self.create_time_100ns,
+            game_name: self.game_name.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EligibleGameWindow {
     pub hwnd_raw: isize,
     pub pid: u32,
+    pub create_time_100ns: u64,
     pub exe_stem: String,
     pub game_name: String,
     pub hmonitor_raw: isize,
+}
+
+impl EligibleGameWindow {
+    pub fn identity(&self) -> GameIdentity {
+        GameIdentity {
+            pid: self.pid,
+            create_time_100ns: self.create_time_100ns,
+            exe_stem: self.exe_stem.clone(),
+            game_name: self.game_name.clone(),
+        }
+    }
+
+    pub fn same_process(&self, other: &Self) -> bool {
+        self.pid == other.pid && self.create_time_100ns == other.create_time_100ns
+    }
 }
 
 fn is_eligible_top_level_window(hwnd: HWND) -> bool {
@@ -547,21 +587,56 @@ impl ActiveGameTracker {
         let Some(ref accepted) = self.accepted_game else {
             return false;
         };
+        self.is_identity_and_hwnd_still_foreground(&accepted.identity(), Some(accepted.hwnd_raw))
+    }
+
+    /// Verifies whether a specific bound `GameIdentity` `(pid, create_time_100ns)` still owns the foreground window.
+    pub fn is_bound_game_still_foreground(&self, bound: Option<&GameIdentity>) -> bool {
+        let Some(target) = bound else {
+            return false;
+        };
+        let hint_hwnd = self
+            .accepted_game
+            .as_ref()
+            .filter(|a| a.identity().same_process(target))
+            .map(|a| a.hwnd_raw);
+        self.is_identity_and_hwnd_still_foreground(target, hint_hwnd)
+    }
+
+    fn is_identity_and_hwnd_still_foreground(
+        &self,
+        target: &GameIdentity,
+        hint_hwnd_raw: Option<isize>,
+    ) -> bool {
         unsafe {
             let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
             if fg.0.is_null() {
                 return false;
-            }
-            if (fg.0 as isize) == accepted.hwnd_raw {
-                return true;
             }
             let mut pid = 0u32;
             let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
                 fg,
                 Some(&mut pid),
             );
-            pid != 0 && pid == accepted.pid && is_eligible_top_level_window(fg)
+            if pid == 0 || pid != target.pid {
+                return false;
+            }
+            if target.create_time_100ns != 0
+                && crate::audio::query_process_creation_time_100ns(pid)
+                    != Some(target.create_time_100ns)
+            {
+                return false;
+            }
+            if Some(fg.0 as isize) == hint_hwnd_raw {
+                return true;
+            }
+            is_eligible_top_level_window(fg)
         }
+    }
+
+    /// Updates `last_seen_eligible` explicitly (used by deterministic game-switch tests and live polling).
+    pub fn record_eligible_foreground(&mut self, win: EligibleGameWindow) {
+        self.last_seen_eligible = Some(win);
     }
 
     /// Updates `last_seen_eligible` whenever a non-FlashClip, non-shell, non-chat, non-launcher top-level app is focused.
@@ -577,9 +652,11 @@ impl ActiveGameTracker {
         if hmon.0.is_null() {
             return None;
         }
+        let create_time_100ns = crate::audio::query_process_creation_time_100ns(info.pid).unwrap_or(0);
         let win = EligibleGameWindow {
             hwnd_raw: info.hwnd.0 as isize,
             pid: info.pid,
+            create_time_100ns,
             exe_stem: info.exe_stem,
             game_name: info.sanitized_name,
             hmonitor_raw: hmon.0 as isize,
@@ -590,16 +667,28 @@ impl ActiveGameTracker {
 
     /// 4 Hz discovery poll for `ActiveGame` mode: checks explicit `configured_game_exes` or `pinned_exe_stem`
     /// (or any non-shell/non-chat/non-launcher foreground game if `configured_game_exes` is empty and user selected Active Game),
-    /// requiring 750 ms stable identity before accepting a monitor/game switch.
+    /// requiring 750 ms stable `(pid, create_time_100ns, hmonitor)` identity before accepting a monitor or game switch.
     pub fn poll_active_game(
         &mut self,
         configured_game_exes: &[String],
         now: Instant,
     ) -> Option<EligibleGameWindow> {
-        let Some(candidate) = self.refresh_last_seen_foreground() else {
+        let candidate = self.refresh_last_seen_foreground();
+        self.observe_candidate_for_active_game(candidate, configured_game_exes, now)
+    }
+
+    /// Pure deterministic core of `poll_active_game` operating on a sampled foreground candidate.
+    pub fn observe_candidate_for_active_game(
+        &mut self,
+        candidate_opt: Option<EligibleGameWindow>,
+        configured_game_exes: &[String],
+        now: Instant,
+    ) -> Option<EligibleGameWindow> {
+        let Some(candidate) = candidate_opt else {
             self.pending_candidate = None;
             return None;
         };
+        self.last_seen_eligible = Some(candidate.clone());
 
         let stem_lower = candidate.exe_stem.to_ascii_lowercase();
         let matches_pinned = self
@@ -624,7 +713,7 @@ impl ActiveGameTracker {
         }
 
         if let Some(ref cur) = self.accepted_game
-            && cur.pid == candidate.pid
+            && cur.same_process(&candidate)
             && cur.hmonitor_raw == candidate.hmonitor_raw
         {
             self.pending_candidate = None;
@@ -633,7 +722,7 @@ impl ActiveGameTracker {
 
         match &self.pending_candidate {
             Some((pend, since))
-                if pend.pid == candidate.pid && pend.hmonitor_raw == candidate.hmonitor_raw =>
+                if pend.same_process(&candidate) && pend.hmonitor_raw == candidate.hmonitor_raw =>
             {
                 if now.saturating_duration_since(*since) >= ACTIVE_GAME_STABILITY {
                     self.accepted_game = Some(candidate.clone());

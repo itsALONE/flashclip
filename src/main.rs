@@ -34,8 +34,8 @@ use flashclip::config::{
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
 use flashclip::runtime::{
-    AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, PrivacyClipboardGate, RuntimePhase,
-    SaveKind, SupervisorCmd, UiEvent,
+    AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase, SaveKind,
+    SupervisorCmd, UiEvent,
 };
 use flashclip::save::{SaveJob, execute_save_job};
 use flashclip::timeline::qpc_now_hns;
@@ -546,7 +546,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let mut engine = CaptureEngine::start_with_ui(&cfg, ui_ev_tx, Some(wake_handle));
 
     let mut config_revision: u64 = 1;
-    let mut privacy_gate = PrivacyClipboardGate::new();
+    let privacy_gate = engine.privacy_gate().clone();
     let mut last_discord_clip: Option<PathBuf> = None;
     let mut transient_notice: Option<(String, Instant)> = load_report
         .notices

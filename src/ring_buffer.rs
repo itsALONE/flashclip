@@ -56,18 +56,35 @@ impl EncodedPacket {
     }
 }
 
-/// Packet paired with a shared `Arc<ChargeLease>` so live ring blocks, open tails, and detached snapshots
-/// charge `BudgetTracker` **strictly once** and release memory immediately when the last holder drops!
+#[inline]
+fn combine_privacy_revisions(existing: Option<u64>, candidate: u64) -> Option<u64> {
+    match existing {
+        None => Some(candidate),
+        Some(prev) => {
+            if prev == 0 || candidate == 0 {
+                Some(0)
+            } else {
+                Some(prev.min(candidate))
+            }
+        }
+    }
+}
+
+/// Packet paired with a shared `Arc<ChargeLease>` and the `privacy_revision` active when it was recorded,
+/// so live ring blocks, open tails, and detached snapshots charge `BudgetTracker` **strictly once**
+/// and preserve exact per-packet privacy provenance.
 #[derive(Debug, Clone)]
 pub struct LeasedPacket {
     pub pkt: EncodedPacket,
+    pub privacy_revision: u64,
     lease: Arc<ChargeLease>,
 }
 
 impl LeasedPacket {
-    fn new(pkt: EncodedPacket, lease: ChargeLease) -> Self {
+    fn new(pkt: EncodedPacket, lease: ChargeLease, privacy_revision: u64) -> Self {
         Self {
             pkt,
+            privacy_revision,
             lease: Arc::new(lease),
         }
     }
@@ -83,6 +100,7 @@ impl LeasedPacket {
 #[derive(Debug)]
 pub struct SealedGopSegment {
     pub epoch: u64,
+    pub privacy_revision: u64,
     pub game_name: Arc<str>,
     pub start_pts_hns: i64,
     pub end_pts_hns: i64,
@@ -95,6 +113,7 @@ pub struct SealedGopSegment {
 #[derive(Debug)]
 struct OpenGopSegment {
     epoch: u64,
+    privacy_revision: u64,
     game_name: Arc<str>,
     start_pts_hns: i64,
     end_pts_hns: i64,
@@ -110,8 +129,10 @@ impl OpenGopSegment {
         let end = keyframe.pkt.end_pts_hns();
         let payload = keyframe.pkt.data.len();
         let charged = keyframe.charged_bytes();
+        let priv_rev = keyframe.privacy_revision;
         Self {
             epoch,
+            privacy_revision: priv_rev,
             game_name,
             start_pts_hns: start,
             end_pts_hns: end,
@@ -122,6 +143,9 @@ impl OpenGopSegment {
     }
 
     fn push_delta(&mut self, delta: LeasedPacket) {
+        self.privacy_revision =
+            combine_privacy_revisions(Some(self.privacy_revision), delta.privacy_revision)
+                .unwrap_or(0);
         self.end_pts_hns = self.end_pts_hns.max(delta.pkt.end_pts_hns());
         self.payload_bytes += delta.pkt.data.len();
         self.charged_bytes += delta.charged_bytes();
@@ -131,6 +155,7 @@ impl OpenGopSegment {
     fn into_sealed(self) -> Arc<SealedGopSegment> {
         Arc::new(SealedGopSegment {
             epoch: self.epoch,
+            privacy_revision: self.privacy_revision,
             game_name: self.game_name,
             start_pts_hns: self.start_pts_hns,
             end_pts_hns: self.end_pts_hns,
@@ -145,6 +170,7 @@ impl OpenGopSegment {
 #[derive(Debug)]
 pub struct SealedAudioBlock {
     pub epoch: u64,
+    pub privacy_revision: u64,
     pub start_pts_hns: i64,
     pub end_pts_hns: i64,
     pub payload_bytes: usize,
@@ -155,6 +181,7 @@ pub struct SealedAudioBlock {
 #[derive(Debug, Default)]
 struct OpenAudioTail {
     epoch: u64,
+    privacy_revision: u64,
     start_pts_hns: i64,
     end_pts_hns: i64,
     payload_bytes: usize,
@@ -166,9 +193,13 @@ impl OpenAudioTail {
     fn push(&mut self, epoch: u64, pkt: LeasedPacket) {
         if self.packets.is_empty() {
             self.epoch = epoch;
+            self.privacy_revision = pkt.privacy_revision;
             self.start_pts_hns = pkt.pkt.pts_hns;
             self.end_pts_hns = pkt.pkt.end_pts_hns();
         } else {
+            self.privacy_revision =
+                combine_privacy_revisions(Some(self.privacy_revision), pkt.privacy_revision)
+                    .unwrap_or(0);
             self.end_pts_hns = self.end_pts_hns.max(pkt.pkt.end_pts_hns());
         }
         self.payload_bytes += pkt.pkt.data.len();
@@ -176,8 +207,17 @@ impl OpenAudioTail {
         self.packets.push(pkt);
     }
 
+    fn recompute_privacy_revision(&mut self) {
+        let mut rev = None;
+        for lp in &self.packets {
+            rev = combine_privacy_revisions(rev, lp.privacy_revision);
+        }
+        self.privacy_revision = rev.unwrap_or(0);
+    }
+
     fn clear(&mut self) {
         self.packets.clear();
+        self.privacy_revision = 0;
         self.payload_bytes = 0;
         self.charged_bytes = 0;
         self.start_pts_hns = 0;
@@ -191,12 +231,14 @@ impl OpenAudioTail {
         let pkts = std::mem::take(&mut self.packets);
         let block = Arc::new(SealedAudioBlock {
             epoch: self.epoch,
+            privacy_revision: self.privacy_revision,
             start_pts_hns: self.start_pts_hns,
             end_pts_hns: self.end_pts_hns,
             payload_bytes: self.payload_bytes,
             charged_bytes: self.charged_bytes,
             packets: pkts,
         });
+        self.privacy_revision = 0;
         self.payload_bytes = 0;
         self.charged_bytes = 0;
         self.start_pts_hns = 0;
@@ -210,6 +252,8 @@ impl OpenAudioTail {
 #[derive(Debug, Clone)]
 pub struct ReplaySnapshot {
     pub epoch: u64,
+    /// Oldest (minimum) `privacy_revision` across every video GOP/packet and audio block/packet included in this snapshot.
+    pub effective_privacy_revision: u64,
     pub game_name: String,
     pub video_config: VideoCodecConfig,
     pub audio_config: Option<AudioCodecConfig>,
@@ -234,6 +278,23 @@ pub struct ReplaySnapshot {
 }
 
 impl ReplaySnapshot {
+    /// Computes the clip's effective privacy stamp from its actual recorded video & audio contents,
+    /// forcing `0` (clipboard copy suppressed) if a pending privacy tightening has not yet flushed/applied.
+    pub fn effective_privacy_stamp(
+        &self,
+        requested_revision: u64,
+        pending_privacy_tightening: bool,
+    ) -> u64 {
+        if pending_privacy_tightening
+            || self.effective_privacy_revision == 0
+            || requested_revision == 0
+        {
+            0
+        } else {
+            self.effective_privacy_revision.min(requested_revision)
+        }
+    }
+
     pub fn video_packet_count(&self) -> usize {
         let mut n = 0usize;
         for b in &self.video_blocks {
@@ -323,6 +384,7 @@ impl ReplaySnapshot {
 /// Multi-minute GOP-aligned circular RAM buffer backed by sealed `Arc` blocks and shared `BudgetTracker` leases.
 pub struct ReplayRingBuffer {
     epoch: u64,
+    current_privacy_revision: u64,
     current_game_name: Arc<str>,
     sealed_gops: VecDeque<Arc<SealedGopSegment>>,
     open_gop: Option<OpenGopSegment>,
@@ -359,6 +421,7 @@ impl ReplayRingBuffer {
     ) -> Self {
         Self {
             epoch,
+            current_privacy_revision: 1,
             current_game_name: Arc::from("Desktop"),
             sealed_gops: VecDeque::with_capacity(512),
             open_gop: None,
@@ -385,6 +448,14 @@ impl ReplayRingBuffer {
         self.epoch
     }
 
+    pub fn privacy_revision(&self) -> u64 {
+        self.current_privacy_revision
+    }
+
+    pub fn set_privacy_revision(&mut self, privacy_revision: u64) {
+        self.current_privacy_revision = privacy_revision.max(1);
+    }
+
     pub fn budget_tracker(&self) -> &Arc<BudgetTracker> {
         &self.budget_tracker
     }
@@ -408,8 +479,21 @@ impl ReplayRingBuffer {
         audio_cfg: Option<AudioCodecConfig>,
         game_name: &str,
     ) {
+        let priv_rev = self.current_privacy_revision;
+        self.start_new_epoch_with_privacy(new_epoch, priv_rev, video_cfg, audio_cfg, game_name);
+    }
+
+    pub fn start_new_epoch_with_privacy(
+        &mut self,
+        new_epoch: u64,
+        privacy_revision: u64,
+        video_cfg: Option<VideoCodecConfig>,
+        audio_cfg: Option<AudioCodecConfig>,
+        game_name: &str,
+    ) {
         self.clear_packets();
         self.epoch = new_epoch;
+        self.current_privacy_revision = privacy_revision.max(1);
         self.current_game_name = Arc::from(game_name);
         self.video_config = video_cfg;
         self.audio_config = audio_cfg;
@@ -441,6 +525,14 @@ impl ReplayRingBuffer {
 
     pub fn frozen_end_pts_hns(&self) -> Option<i64> {
         self.frozen_end_pts_hns
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen_end_pts_hns.is_some()
+    }
+
+    pub fn is_awaiting_clean_idr(&self) -> bool {
+        self.awaiting_clean_idr
     }
 
     /// Updates duration AND byte limits together (growing forward or evicting immediately by whole GOP when shrinking).
@@ -664,7 +756,7 @@ impl ReplayRingBuffer {
             return false;
         };
 
-        let leased = LeasedPacket::new(pkt, lease);
+        let leased = LeasedPacket::new(pkt, lease, self.current_privacy_revision);
         if leased.pkt.is_keyframe {
             self.awaiting_clean_idr = false;
             if let Some(prev_open) = self.open_gop.take() {
@@ -732,7 +824,7 @@ impl ReplayRingBuffer {
             return false;
         };
 
-        let leased = LeasedPacket::new(pkt, lease);
+        let leased = LeasedPacket::new(pkt, lease, self.current_privacy_revision);
         self.live_audio_payload_bytes += leased.pkt.data.len();
         self.live_audio_charged_bytes += leased.charged_bytes();
         self.open_audio.push(self.epoch, leased);
@@ -879,6 +971,7 @@ impl ReplayRingBuffer {
                         self.live_audio_charged_bytes.saturating_sub(drop_charged);
                     if let Some(first) = self.open_audio.packets.first() {
                         self.open_audio.start_pts_hns = first.pkt.pts_hns;
+                        self.open_audio.recompute_privacy_revision();
                     } else {
                         self.open_audio.clear();
                     }
@@ -966,6 +1059,7 @@ impl ReplayRingBuffer {
         let mut total_payload_bytes = 0usize;
         let mut base_pts_hns_opt: Option<i64> = None;
         let mut attributed_game: Option<Arc<str>> = None;
+        let mut effective_priv_rev_opt: Option<u64> = None;
 
         // Preserve the most recent non-"Desktop" gameplay attribution in the selected window so clicking
         // the taskbar/tray menu right before Save never relabels a gameplay clip to "Desktop"!
@@ -991,8 +1085,12 @@ impl ReplayRingBuffer {
             if let Some(ref open) = self.open_gop {
                 base_pts_hns_opt = Some(open.start_pts_hns);
                 update_attribution(&mut attributed_game, &open.game_name);
+                effective_priv_rev_opt =
+                    combine_privacy_revisions(effective_priv_rev_opt, open.privacy_revision);
                 for lp in &open.packets {
                     if lp.pkt.pts_hns < selection_end_pts_hns {
+                        effective_priv_rev_opt =
+                            combine_privacy_revisions(effective_priv_rev_opt, lp.privacy_revision);
                         total_payload_bytes += lp.pkt.data.len();
                         video_tail.push(lp.clone());
                     }
@@ -1007,6 +1105,8 @@ impl ReplayRingBuffer {
                     base_pts_hns_opt = Some(gop.start_pts_hns);
                 }
                 update_attribution(&mut attributed_game, &gop.game_name);
+                effective_priv_rev_opt =
+                    combine_privacy_revisions(effective_priv_rev_opt, gop.privacy_revision);
                 total_payload_bytes += gop.payload_bytes;
                 video_blocks.push_back(Arc::clone(gop));
             }
@@ -1014,8 +1114,12 @@ impl ReplayRingBuffer {
                 && open.start_pts_hns < selection_end_pts_hns
             {
                 update_attribution(&mut attributed_game, &open.game_name);
+                effective_priv_rev_opt =
+                    combine_privacy_revisions(effective_priv_rev_opt, open.privacy_revision);
                 for lp in &open.packets {
                     if lp.pkt.pts_hns < selection_end_pts_hns {
+                        effective_priv_rev_opt =
+                            combine_privacy_revisions(effective_priv_rev_opt, lp.privacy_revision);
                         total_payload_bytes += lp.pkt.data.len();
                         video_tail.push(lp.clone());
                     }
@@ -1026,8 +1130,12 @@ impl ReplayRingBuffer {
         {
             base_pts_hns_opt = Some(open.start_pts_hns);
             update_attribution(&mut attributed_game, &open.game_name);
+            effective_priv_rev_opt =
+                combine_privacy_revisions(effective_priv_rev_opt, open.privacy_revision);
             for lp in &open.packets {
                 if lp.pkt.pts_hns < selection_end_pts_hns {
+                    effective_priv_rev_opt =
+                        combine_privacy_revisions(effective_priv_rev_opt, lp.privacy_revision);
                     total_payload_bytes += lp.pkt.data.len();
                     video_tail.push(lp.clone());
                 }
@@ -1054,12 +1162,26 @@ impl ReplayRingBuffer {
         if self.audio_config.is_some() {
             for ab in &self.sealed_audio {
                 if ab.end_pts_hns > base_pts_hns && ab.start_pts_hns < selection_end_pts_hns {
+                    effective_priv_rev_opt =
+                        combine_privacy_revisions(effective_priv_rev_opt, ab.privacy_revision);
+                    for lp in &ab.packets {
+                        if lp.pkt.end_pts_hns() > base_pts_hns
+                            && lp.pkt.pts_hns < selection_end_pts_hns
+                        {
+                            effective_priv_rev_opt = combine_privacy_revisions(
+                                effective_priv_rev_opt,
+                                lp.privacy_revision,
+                            );
+                        }
+                    }
                     total_payload_bytes += ab.payload_bytes;
                     audio_blocks.push_back(Arc::clone(ab));
                 }
             }
             for lp in &self.open_audio.packets {
                 if lp.pkt.pts_hns >= base_pts_hns && lp.pkt.end_pts_hns() <= selection_end_pts_hns {
+                    effective_priv_rev_opt =
+                        combine_privacy_revisions(effective_priv_rev_opt, lp.privacy_revision);
                     total_payload_bytes += lp.pkt.data.len();
                     audio_tail.push(lp.clone());
                 }
@@ -1079,8 +1201,11 @@ impl ReplayRingBuffer {
             .unwrap_or(self.current_game_name.as_ref())
             .to_string();
 
+        let effective_privacy_revision = effective_priv_rev_opt.unwrap_or(0);
+
         Some(ReplaySnapshot {
             epoch: self.epoch,
+            effective_privacy_revision,
             game_name,
             video_config,
             audio_config: self.audio_config.clone(),

@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,25 +12,34 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
-use flashclip::audio::{AudioCaptureController, AudioWorkerCmd, AudioWorkerEvent};
+use flashclip::audio::{
+    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
+};
 use flashclip::budget::MIB;
 use flashclip::capture::{
     CapturedNv12Frame, NV12_SLOT_COUNT, SlotLeaseTable, acquire_writable_slot_releasing_cache,
 };
 use flashclip::config::{AudioMode, FlashClipConfig, MonitorMode, parse_hotkey};
-use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
-use flashclip::display::ActiveGameTracker;
+use flashclip::control_window::{
+    ControlWindow, ControlWindowEvent, HotkeyBindings, attach_userdata_on_nccreate,
+};
+use flashclip::display::{ActiveGameTracker, EligibleGameWindow, GameIdentity};
 use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder};
-use flashclip::ring_buffer::{EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig};
+use flashclip::ring_buffer::{
+    AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
+};
 use flashclip::runtime::{
-    AppMfGuard, ComThreadGuard, PauseReason, PrivacyClipboardGate, RuntimePhase, SaveKind,
-    active_mf_guard_count,
+    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, PauseReason, PrivacyClipboardGate,
+    RuntimePhase, SaveKind, active_mf_guard_count,
 };
 use flashclip::save::{SaveJob, execute_save_job};
 use flashclip::timeline::{
     EpochTimeline, VIDEO_DISCONTINUITY_HNS, VideoTickDecision, qpc_now_hns, slot_to_pts_hns,
 };
-use flashclip::{reconcile_monitor_mode_transition, reset_phase_for_retry};
+use flashclip::{
+    ForegroundFocusSample, reconcile_foreground_game_poll, reconcile_monitor_mode_transition,
+    reset_phase_for_retry,
+};
 
 static MF_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
@@ -70,7 +80,7 @@ fn pump_thread_messages() {
 fn regression_p0_1_full_channel_audio_shutdown_without_deadlock() {
     let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Tiny capacity-2 channel whose receiver (`ev_rx`) is intentionally NEVER drained until AFTER join!
-    let (ev_tx, ev_rx) = bounded::<AudioWorkerEvent>(2);
+    let (ev_tx, ev_rx) = bounded::<AudioPacketMsg>(2);
     let mut ctrl = AudioCaptureController::spawn(ev_tx);
 
     // `GameOnly` with `game_target: None` opens `WaitingForGameAudio` (`stream: None`) which deterministically
@@ -249,7 +259,7 @@ fn regression_p0_3_balanced_app_mf_guard_across_threads() {
 #[test]
 fn regression_p0_4_stale_privacy_revision_suppresses_clipboard_and_propagates_in_save() {
     let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut gate = PrivacyClipboardGate::new();
+    let gate = PrivacyClipboardGate::new();
     let rev_initial = gate.current_revision();
     assert_eq!(rev_initial, 1);
     assert!(gate.admits_clipboard_copy(rev_initial));
@@ -572,5 +582,556 @@ fn regression_p1_8_faulted_recovery_hotkey_rollback_and_repeatable_control_windo
     drop(hk_a);
     drop(win_a);
     drop(win_b);
+    pump_thread_messages();
+}
+
+fn a_cfg_48k() -> AudioCodecConfig {
+    AudioCodecConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        bits_per_sample: 16,
+        avg_bytes_per_sec: 16_000,
+        block_align: 1,
+        user_data: vec![0x11, 0x90],
+    }
+}
+
+// ============================================================================
+// Review-2 Fix #1 (P0): Stale/older-policy buffered audio cannot get newer privacy_revision
+// ============================================================================
+#[test]
+fn regression_r2_1_stale_buffered_audio_cannot_be_stamped_with_newer_privacy_revision() {
+    let gate = PrivacyClipboardGate::new();
+    assert_eq!(gate.current_revision(), 1);
+
+    let mut rb = ReplayRingBuffer::new(60, 64 * MIB);
+    rb.start_new_epoch_with_privacy(1, 1, Some(v_cfg()), Some(a_cfg_48k()), "eldenring");
+
+    // Record 3 seconds of video + >60 AAC packets (spanning BOTH a `SealedAudioBlock` AND `OpenAudioTail`)
+    // under `privacy_revision = 1` (`IncludeAll`):
+    for sec in 0..3 {
+        let t = sec as f64;
+        assert!(rb.push_video_packet_epoch(1, pkt(35_000, t, 0.5, true)));
+        assert!(rb.push_video_packet_epoch(1, pkt(18_000, t + 0.5, 0.5, false)));
+    }
+    for i in 0..120 {
+        let t = (i as f64) * 0.020; // 0.0s .. 2.4s (seals 2 `SealedAudioBlock`s + leaves `OpenAudioTail`)
+        assert!(rb.push_audio_packet_epoch(1, pkt(384, t, 0.020, true)));
+    }
+
+    // Suppose UI switches to stricter `ExcludeDiscord` (`gate` bumps 1 -> 2):
+    assert!(PrivacyClipboardGate::is_stricter_audio_transition(
+        AudioMode::IncludeAll,
+        AudioMode::ExcludeDiscord
+    ));
+    assert!(gate.on_audio_mode_change(AudioMode::IncludeAll, AudioMode::ExcludeDiscord));
+    assert_eq!(gate.current_revision(), 2);
+
+    // Case A: Even if a caller attempts to stamp a Save request with `requested_revision = 2` BEFORE
+    // the ring flushes (or while `pending_privacy_tightening == true`), the snapshot's own recorded blocks
+    // carry `privacy_revision == 1`!
+    let snap_with_old_audio = rb.snapshot().expect("snapshot with rev-1 audio");
+    assert_eq!(snap_with_old_audio.effective_privacy_revision, 1);
+    assert_eq!(
+        snap_with_old_audio.effective_privacy_stamp(2, false),
+        1,
+        "Snapshot containing rev-1 audio must NEVER be stamped with rev 2"
+    );
+    assert!(
+        !gate.admits_clipboard_copy(snap_with_old_audio.effective_privacy_stamp(2, false)),
+        "Auto-clipboard copy must be strictly suppressed for rev-1 content!"
+    );
+    assert_eq!(
+        snap_with_old_audio.effective_privacy_stamp(2, true),
+        0,
+        "Pending privacy tightening must force stamp to 0 (suppressed)"
+    );
+    assert!(!gate.admits_clipboard_copy(0));
+
+    // Case B: Even if new rev-2 video/audio packets were hypothetically appended without flushing old rev-1 audio,
+    // ANY rev-1 audio packet/block inside the selected cut keeps `effective_privacy_revision == 1`:
+    rb.set_privacy_revision(2);
+    assert!(rb.push_video_packet_epoch(1, pkt(35_000, 3.0, 1.0, true)));
+    for i in 120..195 {
+        let t = (i as f64) * 0.020; // 2.4s .. 3.9s stamped at rev 2
+        assert!(rb.push_audio_packet_epoch(1, pkt(384, t, 0.020, true)));
+    }
+    let mixed_tail = rb.snapshot_tail(None, 3).expect("mixed tail snapshot");
+    assert_eq!(
+        mixed_tail.effective_privacy_revision, 1,
+        "Any rev-1 audio/video block inside snapshot_tail must cap effective_privacy_revision at 1"
+    );
+    assert!(!gate.admits_clipboard_copy(mixed_tail.effective_privacy_stamp(2, false)));
+
+    // Case C: Synchronous epoch bump + flush on privacy transition (`start_new_epoch_with_privacy(2, 2, ...)`):
+    // Pre-change audio is completely purged (`snapshot() == None`), and newly buffered post-transition
+    // segments carry `effective_privacy_revision == 2` cleanly!
+    rb.start_new_epoch_with_privacy(2, 2, Some(v_cfg()), Some(a_cfg_48k()), "eldenring");
+    assert!(rb.snapshot().is_none(), "Flushed ring must not retain pre-change audio");
+    assert!(rb.push_video_packet_epoch(2, pkt(35_000, 0.0, 1.0, true)));
+    for i in 0..50 {
+        assert!(rb.push_audio_packet_epoch(2, pkt(384, (i as f64) * 0.020, 0.020, true)));
+    }
+    let clean_rev2_snap = rb.snapshot().expect("post-transition rev-2 snapshot");
+    assert_eq!(clean_rev2_snap.effective_privacy_revision, 2);
+    assert!(gate.admits_clipboard_copy(clean_rev2_snap.effective_privacy_stamp(2, false)));
+}
+
+// ============================================================================
+// Review-2 Fix #2 (P1): Audio control/status events never drop under 100% packet saturation
+// ============================================================================
+#[test]
+fn regression_r2_2_audio_control_events_delivered_under_100_percent_packet_saturation() {
+    let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Capacity-2 AAC packet channel that we intentionally keep 100% FULL for the entire test!
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(2);
+    let mut ctrl = AudioCaptureController::spawn(pkt_tx);
+
+    ctrl.send(AudioWorkerCmd::StartEpoch {
+        epoch: 10,
+        mode: AudioMode::GameOnly,
+        bitrate_bps: 128_000,
+        game_target: None,
+    });
+    ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+        epoch: 10,
+        origin_qpc_hns: qpc_now_hns() - 7_000_000, // Synthesizes >30 AAC packets immediately, filling cap=2 queue!
+    });
+
+    let fill_deadline = Instant::now() + Duration::from_secs(2);
+    while !pkt_rx.is_full() && Instant::now() < fill_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pkt_rx.is_full(), "Packet channel must be 100% saturated");
+
+    // Drain initial `EpochFormat(epoch=10)` from the decoupled control mailbox while `pkt_rx` stays 100% full:
+    let mut saw_epoch10_format = false;
+    let fmt_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < fmt_deadline {
+        for ev in ctrl.drain_control_events() {
+            if matches!(
+                ev,
+                AudioControlEvent::EpochFormat {
+                    epoch: 10,
+                    route: EffectiveAudioRoute::WaitingForGameAudio,
+                    ..
+                }
+            ) {
+                saw_epoch10_format = true;
+            }
+        }
+        if saw_epoch10_format {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_epoch10_format,
+        "Decoupled mailbox must deliver EpochFormat(WaitingForGameAudio) while packet channel is full"
+    );
+    assert!(pkt_rx.is_full());
+
+    // Now emit `RouteInvalidated` FROM INSIDE the audio worker thread while `pkt_rx` is STILL 100% full
+    // (previously dropped after 40 x 2ms retries = 80ms, causing silent unrecovered mute!):
+    thread::sleep(Duration::from_millis(100));
+    assert!(pkt_rx.is_full());
+    ctrl.send(AudioWorkerCmd::SimulateRouteInvalidated {
+        epoch: 10,
+        reason: "WASAPI device lost under packet saturation".to_string(),
+    });
+
+    let mut saw_invalidated = false;
+    let inv_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < inv_deadline {
+        for ev in ctrl.drain_control_events() {
+            if let AudioControlEvent::RouteInvalidated { epoch: 10, reason } = ev {
+                assert!(reason.contains("saturation"));
+                saw_invalidated = true;
+            }
+        }
+        if saw_invalidated {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_invalidated,
+        "RouteInvalidated MUST be delivered losslessly even when AAC packet queue is 100% saturated!"
+    );
+    assert!(pkt_rx.is_full());
+
+    ctrl.shutdown_and_join();
+    drop(pkt_rx);
+}
+
+// ============================================================================
+// Review-2 Fix #3 (P1): Same-monitor Game A -> Game B switch updates attribution & GameOnly audio
+// ============================================================================
+#[test]
+fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_audio_target() {
+    let game_a = EligibleGameWindow {
+        hwnd_raw: 0x1001,
+        pid: 4100,
+        create_time_100ns: 133_000_000_111,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 77,
+    };
+    let game_b_same_mon = EligibleGameWindow {
+        hwnd_raw: 0x2002,
+        pid: 5200,
+        create_time_100ns: 133_000_000_222,
+        exe_stem: "cyberpunk2077".to_string(),
+        game_name: "cyberpunk2077".to_string(),
+        hmonitor_raw: 77, // Exact same monitor!
+    };
+    let game_b_restarted_same_pid = EligibleGameWindow {
+        hwnd_raw: 0x2003,
+        pid: 5200, // Recycled PID!
+        create_time_100ns: 133_000_999_999, // New process creation timestamp!
+        exe_stem: "baldursgate3".to_string(),
+        game_name: "baldursgate3".to_string(),
+        hmonitor_raw: 77,
+    };
+
+    // 1. Primary Monitor + `AudioMode::GameOnly`:
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "Desktop");
+    let mut tracker = ActiveGameTracker::new();
+    let mut active_id: Option<GameIdentity> = None;
+    let mut frozen: Option<String> = None;
+    let t0 = Instant::now();
+
+    // Focus Game A on monitor 77:
+    let d1 = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0,
+        ForegroundFocusSample::EligibleGame(game_a.clone()),
+        Some(77),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert_eq!(rb.lock().current_game_name(), "eldenring");
+    assert_eq!(active_id, Some(game_a.identity()));
+    assert!(d1.rebuild_epoch, "GameOnly must start epoch targeting Game A");
+
+    // Transient tray click (`TransientShellOrSelf`): must NOT relabel or rebuild audio!
+    let d_tray = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(250),
+        ForegroundFocusSample::TransientShellOrSelf,
+        Some(77),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert_eq!(rb.lock().current_game_name(), "eldenring");
+    assert_eq!(active_id, Some(game_a.identity()));
+    assert!(!d_tray.rebuild_epoch);
+    assert!(!d_tray.request_keyframe);
+
+    // Switch to Game B on the SAME monitor (77): must update attribution AND rebuild `GameOnly` epoch!
+    let d2 = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(500),
+        ForegroundFocusSample::EligibleGame(game_b_same_mon.clone()),
+        Some(77),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert_eq!(rb.lock().current_game_name(), "cyberpunk2077");
+    assert_eq!(active_id, Some(game_b_same_mon.identity()));
+    assert_eq!(
+        active_id.as_ref().unwrap().to_audio_target().pid,
+        5200
+    );
+    assert_eq!(
+        active_id.as_ref().unwrap().to_audio_target().create_time_100ns,
+        133_000_000_222
+    );
+    assert!(
+        d2.rebuild_epoch,
+        "Switching Game A -> Game B on same monitor under GameOnly MUST start a new epoch!"
+    );
+
+    // Recycled PID with new `create_time_100ns` on same monitor MUST also retarget `GameOnly` audio:
+    let d3 = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(750),
+        ForegroundFocusSample::EligibleGame(game_b_restarted_same_pid.clone()),
+        Some(77),
+        false,
+        &mut active_id,
+        &mut frozen,
+        &mut tracker,
+        &rb,
+    );
+    assert_eq!(rb.lock().current_game_name(), "baldursgate3");
+    assert!(d3.rebuild_epoch);
+    assert_eq!(
+        active_id.as_ref().unwrap().create_time_100ns,
+        133_000_999_999
+    );
+
+    // 2. ActiveGame Mode on SAME monitor (77): Game A -> Game B after 750ms stability
+    let rb_ag = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    rb_ag.lock().start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+    let mut tracker_ag = ActiveGameTracker::new();
+    let mut active_id_ag = Some(game_a.identity());
+    let mut frozen_ag = None;
+
+    // Seed Game A accepted on monitor 77:
+    let _ = tracker_ag.observe_candidate_for_active_game(Some(game_a.clone()), &[], t0);
+    let _ = tracker_ag.observe_candidate_for_active_game(
+        Some(game_a.clone()),
+        &[],
+        t0 + Duration::from_millis(800),
+    );
+    assert_eq!(tracker_ag.accepted_game(), Some(&game_a));
+
+    // Switch to Game B on same monitor 77: first sample starts 750ms stability timer, second sample at +800ms accepts Game B:
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::ExcludeDiscord,
+        &[],
+        t0 + Duration::from_millis(1000),
+        ForegroundFocusSample::EligibleGame(game_b_same_mon.clone()),
+        Some(77),
+        false,
+        &mut active_id_ag,
+        &mut frozen_ag,
+        &mut tracker_ag,
+        &rb_ag,
+    );
+    let d_ag_exclude = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::ExcludeDiscord,
+        &[],
+        t0 + Duration::from_millis(1800),
+        ForegroundFocusSample::EligibleGame(game_b_same_mon.clone()),
+        Some(77),
+        false,
+        &mut active_id_ag,
+        &mut frozen_ag,
+        &mut tracker_ag,
+        &rb_ag,
+    );
+    assert_eq!(rb_ag.lock().current_game_name(), "cyberpunk2077");
+    assert_eq!(active_id_ag, Some(game_b_same_mon.identity()));
+    assert!(d_ag_exclude.unfreeze_same_monitor_active_game);
+    assert!(d_ag_exclude.request_keyframe);
+    assert!(!d_ag_exclude.rebuild_epoch);
+
+    // Same ActiveGame same-monitor switch under `AudioMode::GameOnly` MUST rebuild epoch to retarget audio:
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(2000),
+        ForegroundFocusSample::EligibleGame(game_a.clone()),
+        Some(77),
+        false,
+        &mut active_id_ag,
+        &mut frozen_ag,
+        &mut tracker_ag,
+        &rb_ag,
+    );
+    let d_ag_game_only = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(2800),
+        ForegroundFocusSample::EligibleGame(game_a.clone()),
+        Some(77),
+        false,
+        &mut active_id_ag,
+        &mut frozen_ag,
+        &mut tracker_ag,
+        &rb_ag,
+    );
+    assert!(d_ag_game_only.rebuild_epoch);
+    assert_eq!(active_id_ag, Some(game_a.identity()));
+}
+
+// ============================================================================
+// Review-2 Fix #4 (P1): Benign Primary/Specific config reload preserves delta frames (no unrequested IDR wait)
+// ============================================================================
+#[test]
+fn regression_r2_4_benign_config_reload_keeps_delta_frames_and_forced_idr_fires_when_needed() {
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    {
+        let mut guard = rb.lock();
+        guard.start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+        assert!(guard.push_video_packet_epoch(1, pkt(40_000, 0.0, 0.016, true)));
+        assert!(guard.push_video_packet_epoch(1, pkt(12_000, 0.016, 0.016, false)));
+        assert!(!guard.is_awaiting_clean_idr());
+    }
+
+    let mut frozen_unfocused_game: Option<String> = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut tracker = ActiveGameTracker::new();
+
+    // Benign config reload in `MonitorMode::Primary` (e.g. `quick_seconds` or `buffer_seconds` changed, `restart_needed = false`):
+    let unfroze_primary = reconcile_monitor_mode_transition(
+        MonitorMode::Primary,
+        MonitorMode::Primary,
+        false,
+        &mut frozen_unfocused_game,
+        &mut current_phase,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!unfroze_primary);
+    assert!(
+        !rb.lock().is_awaiting_clean_idr(),
+        "Benign Primary config reload MUST NOT set awaiting_clean_idr!"
+    );
+    // Intermediate delta P-frames immediately after reload MUST be accepted with ZERO frame drops:
+    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.033, 0.016, false)));
+    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.050, 0.016, false)));
+
+    // Benign config reload in `MonitorMode::Specific` (`restart_needed = false`) also preserves delta stream:
+    let unfroze_specific = reconcile_monitor_mode_transition(
+        MonitorMode::Specific,
+        MonitorMode::Specific,
+        false,
+        &mut frozen_unfocused_game,
+        &mut current_phase,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!unfroze_specific);
+    assert!(!rb.lock().is_awaiting_clean_idr());
+    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.066, 0.016, false)));
+
+    // Conversely, when genuinely unfreezing from `ActiveGame`, `reconcile_monitor_mode_transition` returns `true`
+    // AND `HardwareH264Encoder::request_keyframe()` triggers `CODECAPI_AVEncVideoForceKeyFrame`:
+    rb.lock().freeze_at_current_boundary();
+    frozen_unfocused_game = Some("eldenring".to_string());
+    current_phase = RuntimePhase::Paused(PauseReason::GameUnfocusedLastAvailable {
+        game_name: "eldenring".to_string(),
+    });
+    let unfroze_from_active = reconcile_monitor_mode_transition(
+        MonitorMode::ActiveGame,
+        MonitorMode::Primary,
+        true,
+        &mut frozen_unfocused_game,
+        &mut current_phase,
+        &mut tracker,
+        &rb,
+    );
+    assert!(unfroze_from_active);
+    assert!(rb.lock().is_awaiting_clean_idr());
+
+    let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _com = ComThreadGuard::init(COINIT_MULTITHREADED).unwrap();
+    let _mf = AppMfGuard::acquire().unwrap();
+    let mut enc = HardwareH264Encoder::new(None, 640, 360, 30, 1_500_000).unwrap();
+    assert_eq!(enc.forced_keyframe_request_count(), 0);
+    enc.request_keyframe();
+    assert_eq!(enc.forced_keyframe_request_count(), 1);
+
+    let nv12 = vec![128u8; 640 * 360 * 3 / 2];
+    let mut got_idr = false;
+    for f in 0..4u64 {
+        let out = enc
+            .encode_frame(
+                CapturedNv12Frame::CpuBuffer(nv12.clone()),
+                (f as i64) * (HNS_PER_SEC / 30),
+            )
+            .unwrap();
+        if out.iter().any(|p| p.is_keyframe) {
+            got_idr = true;
+            break;
+        }
+    }
+    if !got_idr {
+        got_idr = enc.drain().unwrap().iter().any(|p| p.is_keyframe);
+    }
+    assert!(got_idr, "Forced keyframe request must produce an IDR keyframe");
+}
+
+// ============================================================================
+// Review-2 Fix #5: WM_NCCREATE SetWindowLongPtrW failure frees userdata with zero leak / zero double-free
+// ============================================================================
+#[test]
+fn regression_r2_5_wm_nccreate_setwindowlongptr_failure_frees_userdata_with_zero_leak_or_double_free() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // 1. Simulated `SetWindowLongPtrW` failure (`prev == 0` AND `GetLastError() == 5` ERROR_ACCESS_DENIED):
+    let drops_fail = Arc::new(AtomicUsize::new(0));
+    {
+        let mut init_slot = Some(Box::new(DropCounter(Arc::clone(&drops_fail))));
+        let attached = attach_userdata_on_nccreate(&mut init_slot, |_raw_ptr| (0, 5));
+        assert!(
+            !attached,
+            "attach_userdata_on_nccreate must return false (LRESULT(0)) when SetWindowLongPtrW fails"
+        );
+        assert!(
+            init_slot.is_none(),
+            "init_slot must be consumed so caller does not double-free"
+        );
+        assert_eq!(
+            drops_fail.load(Ordering::Acquire),
+            1,
+            "Allocation must be freed immediately on SetWindowLongPtrW failure (zero leak)"
+        );
+    }
+    // Scope exit dropping `init_slot` (`None`) must NOT double-free:
+    assert_eq!(drops_fail.load(Ordering::Acquire), 1);
+
+    // 2. Simulated `SetWindowLongPtrW` success (`prev == 0` AND `GetLastError() == 0`) + single `WM_NCDESTROY` free:
+    let drops_ok = Arc::new(AtomicUsize::new(0));
+    let mut stored_gwlp_userdata: isize = 0;
+    {
+        let mut init_slot = Some(Box::new(DropCounter(Arc::clone(&drops_ok))));
+        let attached = attach_userdata_on_nccreate(&mut init_slot, |raw_ptr| {
+            stored_gwlp_userdata = raw_ptr;
+            (0, 0) // Legitimate Win32 first-time success: previous value was 0, last error is 0!
+        });
+        assert!(attached);
+        assert!(init_slot.is_none());
+        assert_ne!(stored_gwlp_userdata, 0);
+        assert_eq!(
+            drops_ok.load(Ordering::Acquire),
+            0,
+            "Allocation must stay alive in GWLP_USERDATA until WM_NCDESTROY"
+        );
+    }
+    // Simulate `WM_NCDESTROY` freeing `GWLP_USERDATA` strictly once:
+    unsafe {
+        drop(Box::from_raw(stored_gwlp_userdata as *mut DropCounter));
+    }
+    assert_eq!(drops_ok.load(Ordering::Acquire), 1);
+
+    // 3. Real Win32 `ControlWindow` create + wake + destroy lifecycle exercises live `SetLastError(0)` + `WM_NCDESTROY`:
+    let (tx, rx) = bounded::<ControlWindowEvent>(8);
+    let win = ControlWindow::create(tx).expect("Live ControlWindow creation");
+    win.wake_handle().wake();
+    pump_thread_messages();
+    assert_eq!(rx.try_recv(), Ok(ControlWindowEvent::Wake));
+    drop(win);
     pump_thread_messages();
 }

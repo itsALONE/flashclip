@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, HWND, LPARAM, LRESULT, SetLastError, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
@@ -39,6 +41,31 @@ struct ControlWindowUserData {
     event_tx: Sender<ControlWindowEvent>,
 }
 
+/// Attaches heap-allocated `T` to `GWLP_USERDATA` during `WM_NCCREATE` using the Win32 `SetLastError(0)`
+/// error-detection contract. If `set_window_long_ptr` returns `prev == 0` with `last_err != 0`,
+/// immediately frees `Box::from_raw(raw_ptr)` and returns `false` (so `WM_NCCREATE` returns `LRESULT(0)`
+/// to abort `CreateWindowExW` cleanly with zero memory leak and zero double-free).
+pub fn attach_userdata_on_nccreate<T, F>(
+    init_slot: &mut Option<Box<T>>,
+    set_window_long_ptr: F,
+) -> bool
+where
+    F: FnOnce(isize) -> (isize, u32),
+{
+    let Some(boxed) = init_slot.take() else {
+        return true;
+    };
+    let raw_ptr = Box::into_raw(boxed);
+    let (prev, last_err) = set_window_long_ptr(raw_ptr as isize);
+    if prev == 0 && last_err != 0 {
+        unsafe {
+            drop(Box::from_raw(raw_ptr));
+        }
+        return false;
+    }
+    true
+}
+
 unsafe extern "system" fn control_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -50,10 +77,16 @@ unsafe extern "system" fn control_wnd_proc(
             let cs = lparam.0 as *const CREATESTRUCTW;
             if !cs.is_null() {
                 let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<ControlWindowUserData>>;
-                if !slot_ptr.is_null()
-                    && let Some(boxed) = (*slot_ptr).take()
-                {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
+                if !slot_ptr.is_null() {
+                    let attached = attach_userdata_on_nccreate(&mut *slot_ptr, |val| {
+                        SetLastError(WIN32_ERROR(0));
+                        let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
+                        let err = GetLastError().0;
+                        (prev, err)
+                    });
+                    if !attached {
+                        return LRESULT(0);
+                    }
                 }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);

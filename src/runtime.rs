@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -227,11 +228,12 @@ pub enum ClipboardStatus {
     Failed { path: PathBuf, error: String },
 }
 
-/// Monotonic privacy epoch gate preventing completed save jobs from an older privacy state
-/// (pre-session-lock, pre-suspend, or less-restrictive audio route) from copying onto the clipboard.
+/// Shared atomic monotonic privacy epoch gate preventing completed save jobs or buffered packets
+/// from an older privacy state (pre-session-lock, pre-suspend, or pre-privacy-tightening audio route)
+/// from ever being auto-copied onto the Windows clipboard.
 #[derive(Debug, Clone)]
 pub struct PrivacyClipboardGate {
-    revision: u64,
+    revision: Arc<AtomicU64>,
 }
 
 impl Default for PrivacyClipboardGate {
@@ -242,21 +244,57 @@ impl Default for PrivacyClipboardGate {
 
 impl PrivacyClipboardGate {
     pub fn new() -> Self {
-        Self { revision: 1 }
+        Self {
+            revision: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     pub fn current_revision(&self) -> u64 {
-        self.revision
+        self.revision.load(Ordering::Acquire)
     }
 
-    /// Bumps the privacy revision unconditionally (used on `SessionLocked` and `SystemSuspending`).
-    pub fn bump(&mut self) -> u64 {
-        self.revision = self.revision.wrapping_add(1).max(1);
-        self.revision
+    /// Bumps the privacy revision atomically (used on `SessionLocked`, `SystemSuspending`, and privacy route changes).
+    pub fn bump(&self) -> u64 {
+        let mut cur = self.revision.load(Ordering::Acquire);
+        loop {
+            let next = cur.wrapping_add(1).max(1);
+            match self.revision.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Advances the gate to at least `min_next` (or bumps by 1 if currently `<= prev_rev`),
+    /// avoiding double-bumps when UI and supervisor coordinate on the same transition.
+    pub fn advance_past(&self, prev_rev: u64) -> u64 {
+        let cur = self.current_revision();
+        if cur > prev_rev {
+            cur
+        } else {
+            self.bump()
+        }
+    }
+
+    /// Returns `true` when `new_mode` tightens or changes the audio privacy boundary relative to `old_mode`
+    /// (including transitions into `ExcludeDiscord`, `GameOnly`, or `VideoOnly`).
+    pub fn is_stricter_audio_transition(old_mode: AudioMode, new_mode: AudioMode) -> bool {
+        if old_mode == new_mode {
+            return false;
+        }
+        matches!(
+            new_mode,
+            AudioMode::ExcludeDiscord | AudioMode::GameOnly | AudioMode::VideoOnly
+        )
     }
 
     /// Bumps the privacy revision whenever the audio privacy route changes.
-    pub fn on_audio_mode_change(&mut self, old_mode: AudioMode, new_mode: AudioMode) -> bool {
+    pub fn on_audio_mode_change(&self, old_mode: AudioMode, new_mode: AudioMode) -> bool {
         if old_mode != new_mode {
             self.bump();
             true
@@ -265,9 +303,9 @@ impl PrivacyClipboardGate {
         }
     }
 
-    /// Returns `true` only if `outcome_revision` matches the currently active privacy revision.
+    /// Returns `true` strictly when `outcome_revision` is non-zero and equals the currently active live privacy revision.
     pub fn admits_clipboard_copy(&self, outcome_revision: u64) -> bool {
-        outcome_revision != 0 && outcome_revision == self.revision
+        outcome_revision != 0 && outcome_revision == self.current_revision()
     }
 }
 
