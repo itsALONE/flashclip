@@ -512,11 +512,10 @@ impl FlashClipConfig {
             self.full_alias_hotkey.clear();
         }
 
-        // Normalize configured game exe entries to clean lowercase stems.
+        // Normalize configured `game_exes` entries to canonical idempotent lowercase `.exe` filenames
+        // (e.g. "game" / "GAME.EXE" -> "game.exe", while "game.exe.exe" stays "game.exe.exe").
         for g in &mut self.game_exes {
-            let trimmed = g.trim();
-            let stem = strip_exe_suffix(trimmed);
-            *g = stem.trim().to_string();
+            *g = normalize_config_game_exe_entry(g);
         }
         self.game_exes.retain(|g| !g.is_empty());
 
@@ -701,10 +700,11 @@ const DESKTOP_SHELL_PROCESSES: &[&str] = &[
     "flashclip",
 ];
 
-/// UTF-8-safe case-insensitive `.exe` suffix stripper (never panics on multi-byte Unicode boundaries).
+/// UTF-8-safe single-pass case-insensitive `.exe` suffix stripper (strips at most ONE trailing `.exe`,
+/// never panicking on multi-byte Unicode boundaries).
 pub fn strip_exe_suffix(s: &str) -> &str {
     let bytes = s.as_bytes();
-    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         // Since bytes[len - 4] == b'.' (0x2E ASCII), len - 4 is guaranteed to be a valid UTF-8 char boundary.
         &s[..bytes.len() - 4]
     } else {
@@ -712,8 +712,42 @@ pub fn strip_exe_suffix(s: &str) -> &str {
     }
 }
 
+/// Single-pass raw process filename/path normalizer used strictly at Win32 process-name ingestion:
+/// extracts the basename and strips at most ONE trailing `.exe` (ASCII case-insensitively).
+/// Example: `"C:\\Games\\game.exe"` -> `"game"`, `"C:\\Games\\GAME.EXE"` -> `"GAME"`,
+/// `"C:\\Games\\game.exe.exe"` -> `"game.exe"`.
+pub fn normalize_process_exe_stem(raw_path_or_filename: &str) -> String {
+    let trimmed = raw_path_or_filename.trim();
+    let file_name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    strip_exe_suffix(file_name).trim().to_string()
+}
+
+/// Extracts the single-pass expected stem from a `game_exes` configuration entry (stripping at most ONE `.exe`).
+/// Works identically on both `FlashClipConfig`-validated entries (`"game.exe"`, `"game.exe.exe"`)
+/// and raw caller entries (`"game"`, `"GAME.EXE"`, `"game.exe.exe"`).
+pub fn config_game_exe_entry_stem(entry: &str) -> &str {
+    let trimmed = entry.trim();
+    let file_name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    strip_exe_suffix(file_name).trim()
+}
+
+/// Canonicalizes a `config.toml` `game_exes` entry into a clean, idempotent lowercase `.exe` filename:
+/// - Bare `"game"`, `"game.exe"`, or `"GAME.EXE"` -> `"game.exe"`
+/// - `"game.exe.exe"` or `"GAME.EXE.EXE"` -> `"game.exe.exe"` (stays distinguishable from `"game.exe"` across reloads!)
+/// - Empty or `".exe"` -> `""`
+pub fn normalize_config_game_exe_entry(raw: &str) -> String {
+    let stem = config_game_exe_entry_stem(raw);
+    if stem.is_empty() {
+        String::new()
+    } else {
+        format!("{}.exe", stem.to_ascii_lowercase())
+    }
+}
+
+/// Checks whether an already-ingested `exe_stem` belongs to a known shell/chat/browser/launcher non-game process.
+/// Does NOT strip `.exe` a second time so `explorer.exe.exe` (`exe_stem == "explorer.exe"`) never spoofs `explorer.exe`.
 pub fn is_non_game_process_stem(stem: &str) -> bool {
-    let clean = strip_exe_suffix(stem.trim()).trim().to_ascii_lowercase();
+    let clean = stem.trim().to_ascii_lowercase();
     clean.is_empty() || NON_GAME_PROCESS_STEMS.contains(&clean.as_str())
 }
 
@@ -735,9 +769,7 @@ pub fn is_transient_shell_or_self_foreground() -> bool {
     match inspect_foreground_window() {
         None => true,
         Some(info) => {
-            let lower = strip_exe_suffix(info.exe_stem.trim())
-                .trim()
-                .to_ascii_lowercase();
+            let lower = info.exe_stem.trim().to_ascii_lowercase();
             lower.is_empty() || DESKTOP_SHELL_PROCESSES.contains(&lower.as_str())
         }
     }
@@ -861,8 +893,7 @@ pub fn inspect_foreground_window() -> Option<ForegroundProcessInfo> {
 
             if ok.is_ok() && len > 0 {
                 let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-                let file_name = exe_path.rsplit(['\\', '/']).next().unwrap_or(&exe_path);
-                let exe_stem = strip_exe_suffix(file_name).trim().to_string();
+                let exe_stem = normalize_process_exe_stem(&exe_path);
                 let sanitized_name = sanitize_game_name(&exe_path);
                 return Some(ForegroundProcessInfo {
                     hwnd,

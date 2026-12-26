@@ -701,7 +701,7 @@ where
         return None;
     }
     if let Some(pin) = pinned_exe_stem.map(str::trim).filter(|s| !s.is_empty())
-        && !t.exe_stem.eq_ignore_ascii_case(pin)
+        && !t.exe_stem.trim().eq_ignore_ascii_case(pin)
     {
         return None;
     }

@@ -23,13 +23,16 @@ use flashclip::budget::MIB;
 use flashclip::capture::{
     CapturedNv12Frame, NV12_SLOT_COUNT, SlotLeaseTable, acquire_writable_slot_releasing_cache,
 };
-use flashclip::config::{AudioMode, FlashClipConfig, MonitorMode, parse_hotkey};
+use flashclip::config::{
+    AudioMode, FlashClipConfig, MonitorMode, is_non_game_process_stem, normalize_process_exe_stem,
+    parse_hotkey,
+};
 use flashclip::control_window::{
     ControlWindow, ControlWindowEvent, HotkeyBindings, attach_userdata_on_nccreate,
 };
 use flashclip::display::{
     ActiveGameTracker, DisplayCandidate, EligibleGameWindow, GameIdentity,
-    display_topology_matches,
+    display_topology_matches, is_exe_eligible_for_policy,
 };
 use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder};
 use flashclip::ring_buffer::{
@@ -2253,4 +2256,315 @@ fn regression_r5_2_automatic_wm_displaychange_vs_manual_refresh_displays() {
     assert!(retry_after.is_none());
     assert!(last_error.is_none());
     assert_eq!(faulted_phase, RuntimePhase::Starting);
+}
+
+// ============================================================================
+// Review-6 Fix (P1): Single-pass .exe normalization prevents `game.exe.exe` spoofing `game.exe`
+// ============================================================================
+#[test]
+fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_distinguishes_entries() {
+    let stem_real_lower = normalize_process_exe_stem(r"C:\Games\game.exe");
+    let stem_real_upper = normalize_process_exe_stem(r"C:\Games\GAME.EXE");
+    let stem_double_lower = normalize_process_exe_stem(r"C:\Spoof\game.exe.exe");
+    let stem_double_upper = normalize_process_exe_stem(r"C:\Spoof\GAME.EXE.EXE");
+    let stem_triple = normalize_process_exe_stem(r"C:\Spoof\game.exe.exe.exe");
+
+    assert_eq!(stem_real_lower, "game");
+    assert_eq!(stem_real_upper, "GAME");
+    assert_eq!(stem_double_lower, "game.exe");
+    assert_eq!(stem_double_upper, "GAME.EXE");
+    assert_eq!(stem_triple, "game.exe.exe");
+
+    // Verify `explorer.exe.exe` (`exe_stem == "explorer.exe"`) does NOT spoof `explorer.exe` (`"explorer"`):
+    assert!(is_non_game_process_stem(&normalize_process_exe_stem(
+        r"C:\Windows\explorer.exe"
+    )));
+    assert!(!is_non_game_process_stem(&normalize_process_exe_stem(
+        r"C:\Temp\explorer.exe.exe"
+    )));
+
+    // ------------------------------------------------------------------------
+    // 1. `game_exes = ["game.exe"]`: accepts `game.exe` & `GAME.EXE`, strictly REJECTS `game.exe.exe`
+    //    both directly AND after `FlashClipConfig::validate_and_normalize()` / TOML round-trip,
+    //    AND after `ClearPinnedGame` / unpinning in `ActiveGame` and `GameOnly`!
+    // ------------------------------------------------------------------------
+    let raw_allow_single = vec!["game.exe".to_string()];
+    assert!(is_exe_eligible_for_policy(&stem_real_lower, None, &raw_allow_single));
+    assert!(is_exe_eligible_for_policy(&stem_real_upper, None, &raw_allow_single));
+    assert!(
+        !is_exe_eligible_for_policy(&stem_double_lower, None, &raw_allow_single),
+        "game.exe.exe MUST NOT match allowlist ['game.exe']!"
+    );
+    assert!(!is_exe_eligible_for_policy(
+        &stem_double_upper,
+        None,
+        &raw_allow_single
+    ));
+
+    let mut cfg_single = FlashClipConfig {
+        game_exes: vec!["game.exe".to_string()],
+        ..Default::default()
+    };
+    cfg_single.validate_and_normalize().unwrap();
+    cfg_single.validate_and_normalize().unwrap(); // Idempotence check across repeated validations!
+    let serialized_single = toml::to_string_pretty(&cfg_single).unwrap();
+    let (cfg_single_reloaded, _) =
+        FlashClipConfig::parse_and_migrate_str(&serialized_single).unwrap();
+
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_lower,
+        None,
+        &cfg_single_reloaded.game_exes
+    ));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_upper,
+        None,
+        &cfg_single_reloaded.game_exes
+    ));
+    assert!(
+        !is_exe_eligible_for_policy(&stem_double_lower, None, &cfg_single_reloaded.game_exes),
+        "Validated config ['game.exe'] MUST reject process game.exe.exe!"
+    );
+
+    // Full Pin -> Unpin (`ClearPinnedGame`) lifecycle in `ActiveGame` + `GameOnly`:
+    let win_double_exe = EligibleGameWindow {
+        hwnd_raw: 0x7100,
+        pid: 10100,
+        create_time_100ns: 133_710_000_111,
+        exe_stem: stem_double_lower.clone(), // "game.exe" (from `game.exe.exe`)
+        game_name: "game.exe".to_string(),
+        hmonitor_raw: 301,
+    };
+    let win_real_exe = EligibleGameWindow {
+        hwnd_raw: 0x7200,
+        pid: 10200,
+        create_time_100ns: 133_720_000_222,
+        exe_stem: stem_real_lower.clone(), // "game" (from `game.exe`)
+        game_name: "game".to_string(),
+        hmonitor_raw: 301,
+    };
+
+    let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
+    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "Desktop");
+    let mut tracker = ActiveGameTracker::new();
+    let mut active_id: Option<GameIdentity> = None;
+    let mut frozen_unfocused: Option<String> = None;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut last_error = None;
+    let t0 = Instant::now();
+
+    // User pins `game.exe.exe` (`set_pinned_normalized_stem` as used by `pin_last_seen_or_foreground`):
+    tracker.set_pinned_normalized_stem(Some(win_double_exe.exe_stem.clone()));
+    assert_eq!(tracker.pinned_exe_stem(), Some("game.exe"));
+    // While `game.exe.exe` is pinned, `game.exe` (`exe_stem == "game"`) does NOT match the pin!
+    assert!(!is_exe_eligible_for_policy(
+        &win_real_exe.exe_stem,
+        tracker.pinned_exe_stem(),
+        &cfg_single_reloaded.game_exes
+    ));
+
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &cfg_single_reloaded.game_exes,
+        t0,
+        ForegroundFocusSample::EligibleGame(win_double_exe.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let d_pin_acc = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &cfg_single_reloaded.game_exes,
+        t0 + Duration::from_millis(800),
+        ForegroundFocusSample::EligibleGame(win_double_exe.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_pin_acc.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&win_double_exe));
+
+    // Now unpin (`ClearPinnedGame` / `apply_clear_pinned_game`):
+    let mut current_phase = RuntimePhase::Ready;
+    assert!(apply_clear_pinned_game(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut tracker,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut current_phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+        &rb,
+    ));
+    assert!(tracker.pinned_exe_stem().is_none());
+    assert!(tracker.accepted_game().is_none());
+
+    // Keep `game.exe.exe` in foreground across 10 consecutive 250ms polls after unpinning:
+    // MUST be strictly rejected in both `ActiveGame` AND `Primary` + `GameOnly`!
+    for step in 0..10u64 {
+        let now = t0 + Duration::from_millis(2_000 + step * 250);
+        let dec_ag = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &cfg_single_reloaded.game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(win_double_exe.clone()),
+            None,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec_ag.rebuild_epoch,
+            "After unpinning, game.exe.exe MUST NOT match game_exes=['game.exe'] in ActiveGame!"
+        );
+        assert!(tracker.accepted_game().is_none());
+
+        let dec_pri = reconcile_foreground_game_poll(
+            MonitorMode::Primary,
+            AudioMode::GameOnly,
+            &cfg_single_reloaded.game_exes,
+            now,
+            ForegroundFocusSample::EligibleGame(win_double_exe.clone()),
+            Some(301),
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec_pri.rebuild_epoch,
+            "After unpinning, game.exe.exe MUST NOT retarget GameOnly audio when game_exes=['game.exe']!"
+        );
+        assert!(active_id.is_none());
+
+        let resolved_audio = resolve_epoch_game_audio_target_for_policy(
+            tracker.pinned_exe_stem(),
+            &cfg_single_reloaded.game_exes,
+            &mut active_id,
+            Some(&win_double_exe.identity()),
+            tracker.last_seen_eligible(),
+            |_pid, _ct| true,
+        );
+        assert!(
+            resolved_audio.game_target.is_none(),
+            "GameOnly audio target MUST reject game.exe.exe when only game.exe is in game_exes!"
+        );
+    }
+
+    // Meanwhile real `game.exe` IS cleanly accepted after unpinning:
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &cfg_single_reloaded.game_exes,
+        t0 + Duration::from_secs(10),
+        ForegroundFocusSample::EligibleGame(win_real_exe.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let d_real_acc = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &cfg_single_reloaded.game_exes,
+        t0 + Duration::from_millis(10_800),
+        ForegroundFocusSample::EligibleGame(win_real_exe.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_real_acc.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&win_real_exe));
+
+    // ------------------------------------------------------------------------
+    // 2. `game_exes = ["game.exe.exe"]`: accepts `game.exe.exe` & `GAME.EXE.EXE`,
+    //    strictly REJECTS `game.exe` and `game.exe.exe.exe` (including across repeated validations & TOML round-trip)!
+    // ------------------------------------------------------------------------
+    let mut cfg_double = FlashClipConfig {
+        game_exes: vec!["game.exe.exe".to_string()],
+        ..Default::default()
+    };
+    cfg_double.validate_and_normalize().unwrap();
+    cfg_double.validate_and_normalize().unwrap(); // Must NOT collapse `game.exe.exe` -> `game.exe`!
+    assert_eq!(cfg_double.game_exes, vec!["game.exe.exe".to_string()]);
+
+    let serialized_double = toml::to_string_pretty(&cfg_double).unwrap();
+    let (cfg_double_reloaded, _) =
+        FlashClipConfig::parse_and_migrate_str(&serialized_double).unwrap();
+    assert_eq!(
+        cfg_double_reloaded.game_exes,
+        vec!["game.exe.exe".to_string()]
+    );
+
+    assert!(is_exe_eligible_for_policy(
+        &stem_double_lower,
+        None,
+        &cfg_double_reloaded.game_exes
+    ));
+    assert!(is_exe_eligible_for_policy(
+        &stem_double_upper,
+        None,
+        &cfg_double_reloaded.game_exes
+    ));
+    assert!(
+        !is_exe_eligible_for_policy(&stem_real_lower, None, &cfg_double_reloaded.game_exes),
+        "game_exes=['game.exe.exe'] MUST reject single-extension game.exe!"
+    );
+    assert!(
+        !is_exe_eligible_for_policy(&stem_triple, None, &cfg_double_reloaded.game_exes),
+        "game_exes=['game.exe.exe'] MUST reject triple-extension game.exe.exe.exe!"
+    );
+
+    // ------------------------------------------------------------------------
+    // 3. Bare `"game"` entry in `game_exes`: matches `"game.exe"` / `"GAME.EXE"` and rejects `"game.exe.exe"`
+    // ------------------------------------------------------------------------
+    let raw_bare = vec!["game".to_string()];
+    assert!(is_exe_eligible_for_policy(&stem_real_lower, None, &raw_bare));
+    assert!(is_exe_eligible_for_policy(&stem_real_upper, None, &raw_bare));
+    assert!(
+        !is_exe_eligible_for_policy(&stem_double_lower, None, &raw_bare),
+        "Bare 'game' in game_exes MUST reject 'game.exe.exe'!"
+    );
+
+    let mut cfg_bare = FlashClipConfig {
+        game_exes: vec!["game".to_string()],
+        ..Default::default()
+    };
+    cfg_bare.validate_and_normalize().unwrap();
+    assert_eq!(cfg_bare.game_exes, vec!["game.exe".to_string()]);
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_lower,
+        None,
+        &cfg_bare.game_exes
+    ));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_upper,
+        None,
+        &cfg_bare.game_exes
+    ));
+    assert!(!is_exe_eligible_for_policy(
+        &stem_double_lower,
+        None,
+        &cfg_bare.game_exes
+    ));
 }

@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsIconic, IsW
 use windows_core::BOOL;
 
 use crate::config::{
-    MonitorMode, OutputPreset, inspect_foreground_window, is_non_game_process_stem,
-    strip_exe_suffix,
+    MonitorMode, OutputPreset, config_game_exe_entry_stem, inspect_foreground_window,
+    is_non_game_process_stem, normalize_process_exe_stem,
 };
 
 /// MONITORINFOF_PRIMARY == 1 in Win32 wingdi/winuser.
@@ -171,28 +171,28 @@ pub fn display_topology_matches(a: &[DisplayCandidate], b: &[DisplayCandidate]) 
 
 /// Canonical game-eligibility predicate shared across `ActiveGame` monitor selection,
 /// foreground attribution, and `AudioMode::GameOnly` process targeting:
-/// - When `pinned_exe_stem` is `Some(pin)`: ONLY `exe_stem == pin` (case-insensitive) is eligible.
-/// - When `pinned_exe_stem` is `None` and `configured_game_exes` is non-empty: ONLY stems in `configured_game_exes` are eligible.
-/// - When both are unset/empty: any verified non-shell/non-chat/non-launcher top-level window is eligible.
+/// - `exe_stem` and `pinned_exe_stem` are ALREADY single-pass normalized stems (at most one `.exe` stripped at ingestion)
+///   and are compared verbatim (ASCII case-insensitively) WITHOUT stripping `.exe` a second time!
+/// - Each entry in `configured_game_exes` undergoes at most ONE `.exe` strip via `config_game_exe_entry_stem`,
+///   so `["game.exe"]` / `["GAME.EXE"]` / `["game"]` match `game.exe` (`exe_stem == "game"`) and strictly reject
+///   `game.exe.exe` (`exe_stem == "game.exe"`), while `["game.exe.exe"]` matches `game.exe.exe` and rejects `game.exe`.
 pub fn is_exe_eligible_for_policy(
     exe_stem: &str,
     pinned_exe_stem: Option<&str>,
     configured_game_exes: &[String],
 ) -> bool {
-    let clean_stem = strip_exe_suffix(exe_stem.trim()).trim();
+    let clean_stem = exe_stem.trim();
     if clean_stem.is_empty() {
         return false;
     }
-    if let Some(pin) = pinned_exe_stem
-        .map(|p| strip_exe_suffix(p.trim()).trim())
-        .filter(|p| !p.is_empty())
-    {
+    if let Some(pin) = pinned_exe_stem.map(str::trim).filter(|p| !p.is_empty()) {
         return clean_stem.eq_ignore_ascii_case(pin);
     }
     if !configured_game_exes.is_empty() {
-        return configured_game_exes
-            .iter()
-            .any(|g| strip_exe_suffix(g.trim()).trim().eq_ignore_ascii_case(clean_stem));
+        return configured_game_exes.iter().any(|g| {
+            let allowed_stem = config_game_exe_entry_stem(g);
+            !allowed_stem.is_empty() && clean_stem.eq_ignore_ascii_case(allowed_stem)
+        });
     }
     true
 }
@@ -665,11 +665,20 @@ impl ActiveGameTracker {
         Self::default()
     }
 
+    /// Pins a raw executable filename or bare stem (stripping at most ONE trailing `.exe` at ingestion).
     pub fn set_pinned_exe_stem(&mut self, stem: Option<String>) {
         let normalized = stem
-            .map(|s| strip_exe_suffix(s.trim()).trim().to_ascii_lowercase())
+            .map(|s| normalize_process_exe_stem(&s).to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        self.pinned_exe_stem = normalized;
+        self.set_pinned_normalized_stem(normalized);
+    }
+
+    /// Pins an already-ingested `exe_stem` verbatim without stripping `.exe` a second time
+    /// (so pinning a live `game.exe.exe` process keeps `pinned_exe_stem == Some("game.exe")`).
+    pub fn set_pinned_normalized_stem(&mut self, normalized_stem: Option<String>) {
+        self.pinned_exe_stem = normalized_stem
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
 
         match &self.pinned_exe_stem {
             None => {
@@ -682,14 +691,14 @@ impl ActiveGameTracker {
                 if self
                     .accepted_game
                     .as_ref()
-                    .is_some_and(|g| !g.exe_stem.eq_ignore_ascii_case(pin))
+                    .is_some_and(|g| !g.exe_stem.trim().eq_ignore_ascii_case(pin))
                 {
                     self.accepted_game = None;
                 }
                 if self
                     .pending_candidate
                     .as_ref()
-                    .is_some_and(|(g, _)| !g.exe_stem.eq_ignore_ascii_case(pin))
+                    .is_some_and(|(g, _)| !g.exe_stem.trim().eq_ignore_ascii_case(pin))
                 {
                     self.pending_candidate = None;
                 }
@@ -724,7 +733,7 @@ impl ActiveGameTracker {
             .filter(|g| g.is_verified())
             .map(|g| (g.exe_stem.clone(), g.game_name.clone()))
         {
-            self.set_pinned_exe_stem(Some(stem));
+            self.set_pinned_normalized_stem(Some(stem));
             return Some(name);
         }
         None
