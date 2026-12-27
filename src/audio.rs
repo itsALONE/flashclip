@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1262,16 +1262,6 @@ pub struct AudioPacketMsg {
     pub packet: EncodedPacket,
 }
 
-/// Bounded O(1) summary of oldest undrained `EncoderFailed` epochs folded when more than
-/// `MAX_BUFFERED_ENCODER_FAILURES` (64) distinct failed epochs accumulate before a supervisor drain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncoderFailureOverflow {
-    pub count: u32,
-    pub min_epoch: u64,
-    pub max_epoch: u64,
-    pub reason: String,
-}
-
 /// Low-frequency audio control/state transitions delivered over a dedicated lossless `AudioControlMailbox`
 /// completely decoupled from AAC packet backpressure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1302,9 +1292,6 @@ pub enum AudioControlEvent {
         epoch: u64,
         error: String,
     },
-    /// Emitted on drain when >64 distinct `EncoderFailed` epochs accumulated prior to drain, preserving
-    /// O(1) mailbox memory with zero lost failure count.
-    EncoderFailedOverflow(EncoderFailureOverflow),
 }
 
 impl AudioControlEvent {
@@ -1315,48 +1302,38 @@ impl AudioControlEvent {
             | Self::PrivacyRouteChanged { epoch, .. }
             | Self::RouteInvalidated { epoch, .. }
             | Self::EncoderFailed { epoch, .. } => *epoch,
-            Self::EncoderFailedOverflow(ov) => ov.max_epoch,
         }
     }
 }
 
-const MAX_BUFFERED_ENCODER_FAILURES: usize = 64;
-const MAX_BUFFERED_PRIVACY_EVENTS: usize = 16;
+const MAX_RETAINED_FAILURE_REASONS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPrivacyRouteChange {
+    epoch: u64,
+    privacy_event_seq: u64,
+    reason: String,
+}
 
 #[derive(Default)]
 struct AudioControlMailboxState {
     /// Latest epoch for coalesceable routine health/route events (`EpochFormat`, `MicStatusChanged`, `RouteInvalidated`).
-    /// Completely isolated from `privacy_events`, `encoder_failures`, and `encoder_failure_overflow`.
+    /// Completely isolated from `pending_privacy_change` and `failed_epochs`.
     routine_epoch: u64,
     epoch_format: Option<AudioControlEvent>,
     mic_status: Option<AudioControlEvent>,
     route_invalidated: Option<AudioControlEvent>,
-    /// Isolated queue of `PrivacyRouteChanged` transitions, never evicted by routine or failure bursts.
-    privacy_events: VecDeque<AudioControlEvent>,
-    /// Isolated per-epoch deduplicated `EncoderFailed` map (up to `MAX_BUFFERED_ENCODER_FAILURES` = 64 distinct epochs).
-    encoder_failures: BTreeMap<u64, String>,
-    /// Bounded O(1) overflow summary folding any evicted oldest `EncoderFailed` entries beyond 64 distinct epochs.
-    encoder_failure_overflow: Option<EncoderFailureOverflow>,
+    /// Single strictly lossless O(1) slot holding the highest-sequence pending `PrivacyRouteChanged` event.
+    /// Never calls `pop_front()` and never loses a privacy boundary regardless of burst size.
+    pending_privacy_change: Option<PendingPrivacyRouteChange>,
+    /// Exact set of undrained failed epoch IDs (one `u64` per failed epoch, zero cap-64 eviction, zero range approximation).
+    failed_epochs: BTreeSet<u64>,
+    /// Bounded diagnostic error messages for recent failed epochs, paired with `latest_failure_reason` fallback.
+    failure_reasons: BTreeMap<u64, String>,
+    latest_failure_reason: Option<String>,
 }
 
 impl AudioControlMailboxState {
-    fn fold_into_overflow(&mut self, incoming: EncoderFailureOverflow) {
-        if incoming.count == 0 || incoming.max_epoch == 0 || incoming.min_epoch > incoming.max_epoch
-        {
-            return;
-        }
-        match self.encoder_failure_overflow.as_mut() {
-            Some(ov) => {
-                ov.count = ov.count.saturating_add(incoming.count);
-                ov.min_epoch = ov.min_epoch.min(incoming.min_epoch);
-                ov.max_epoch = ov.max_epoch.max(incoming.max_epoch);
-            }
-            None => {
-                self.encoder_failure_overflow = Some(incoming);
-            }
-        }
-    }
-
     fn advance_routine_epoch_if_newer(&mut self, ev_epoch: u64) {
         if ev_epoch > self.routine_epoch {
             self.routine_epoch = ev_epoch;
@@ -1367,11 +1344,11 @@ impl AudioControlMailboxState {
     }
 }
 
-/// Non-blocking, lossless per-epoch control mailbox decoupling audio state transitions (`EpochFormat`,
-/// `MicStatusChanged`, `PrivacyRouteChanged`, `RouteInvalidated`, `EncoderFailed`, `EncoderFailedOverflow`)
-/// from the bounded AAC packet queue.
-/// Isolates `EncoderFailed` and `PrivacyRouteChanged` from noisy/coalesceable routine events so non-failure
-/// bursts can NEVER evict failures, and folds >64 distinct undrained failed epochs into `EncoderFailureOverflow`.
+/// Non-blocking, lossless control mailbox decoupling audio state transitions (`EpochFormat`,
+/// `MicStatusChanged`, `PrivacyRouteChanged`, `RouteInvalidated`, `EncoderFailed`) from the bounded AAC packet queue.
+/// - Retains the highest pending `privacy_event_seq` in a single lossless O(1) slot (`pending_privacy_change`).
+/// - Tracks exact undrained failed epoch IDs in `failed_epochs: BTreeSet<u64>` isolated from routine events,
+///   with explicit supervisor-driven pruning of provably retired epochs via `prune_stale_failures_below`.
 pub struct AudioControlMailbox {
     state: ParkingMutex<AudioControlMailboxState>,
     wake_event: Option<Arc<OwnedHandle>>,
@@ -1404,8 +1381,10 @@ impl AudioControlMailbox {
                 AudioControlEvent::RouteInvalidated { epoch, .. } => {
                     st.advance_routine_epoch_if_newer(epoch);
                     if epoch == st.routine_epoch && st.route_invalidated.is_none() {
-                        let masked_by_privacy =
-                            st.privacy_events.iter().any(|p| p.epoch() == epoch);
+                        let masked_by_privacy = st
+                            .pending_privacy_change
+                            .as_ref()
+                            .is_some_and(|p| p.epoch == epoch);
                         if !masked_by_privacy {
                             st.route_invalidated = Some(ev);
                         }
@@ -1413,8 +1392,8 @@ impl AudioControlMailbox {
                 }
                 AudioControlEvent::PrivacyRouteChanged {
                     epoch,
-                    privacy_event_seq: new_seq,
-                    ..
+                    privacy_event_seq,
+                    reason,
                 } => {
                     st.advance_routine_epoch_if_newer(epoch);
                     if epoch == st.routine_epoch {
@@ -1422,49 +1401,29 @@ impl AudioControlMailbox {
                         // can never mask the privacy epoch rotation!
                         st.route_invalidated = None;
                     }
-                    let already_queued = st.privacy_events.iter().any(|e| {
-                        matches!(
-                            e,
-                            AudioControlEvent::PrivacyRouteChanged {
-                                privacy_event_seq: existing_seq,
-                                ..
-                            } if *existing_seq == new_seq
-                        )
-                    });
-                    if !already_queued {
-                        while st.privacy_events.len() >= MAX_BUFFERED_PRIVACY_EVENTS {
-                            st.privacy_events.pop_front();
-                        }
-                        st.privacy_events.push_back(ev);
+                    let should_update = st
+                        .pending_privacy_change
+                        .as_ref()
+                        .is_none_or(|existing| privacy_event_seq > existing.privacy_event_seq);
+                    if should_update {
+                        st.pending_privacy_change = Some(PendingPrivacyRouteChange {
+                            epoch,
+                            privacy_event_seq,
+                            reason,
+                        });
                     }
                 }
                 AudioControlEvent::EncoderFailed { epoch, error } => {
                     if epoch != 0 {
                         st.advance_routine_epoch_if_newer(epoch);
-                        if let std::collections::btree_map::Entry::Vacant(e) =
-                            st.encoder_failures.entry(epoch)
-                        {
-                            e.insert(error);
-                            while st.encoder_failures.len() > MAX_BUFFERED_ENCODER_FAILURES {
-                                if let Some((oldest_epoch, oldest_reason)) =
-                                    st.encoder_failures.pop_first()
-                                {
-                                    st.fold_into_overflow(EncoderFailureOverflow {
-                                        count: 1,
-                                        min_epoch: oldest_epoch,
-                                        max_epoch: oldest_epoch,
-                                        reason: oldest_reason,
-                                    });
-                                } else {
-                                    break;
-                                }
+                        if st.failed_epochs.insert(epoch) {
+                            st.latest_failure_reason = Some(error.clone());
+                            st.failure_reasons.insert(epoch, error);
+                            while st.failure_reasons.len() > MAX_RETAINED_FAILURE_REASONS {
+                                st.failure_reasons.pop_first();
                             }
                         }
                     }
-                }
-                AudioControlEvent::EncoderFailedOverflow(ov) => {
-                    st.advance_routine_epoch_if_newer(ov.max_epoch);
-                    st.fold_into_overflow(ov);
                 }
             }
         }
@@ -1476,21 +1435,45 @@ impl AudioControlMailbox {
         }
     }
 
+    /// Discards only provably retired/ineligible undrained failed epochs strictly `< min_relevant_epoch`
+    /// (`min_relevant_epoch = min(current_epoch, oldest_unconfirmed_retiring_min_epoch)`),
+    /// NEVER discarding any current or unconfirmed retiring epoch.
+    pub fn prune_stale_failures_below(&self, min_relevant_epoch: u64) {
+        if min_relevant_epoch <= 1 {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.failed_epochs = st.failed_epochs.split_off(&min_relevant_epoch);
+        st.failure_reasons = st.failure_reasons.split_off(&min_relevant_epoch);
+        if st.failed_epochs.is_empty() {
+            st.latest_failure_reason = None;
+        }
+    }
+
     pub fn drain(&self) -> Vec<AudioControlEvent> {
         let mut st = self.state.lock();
-        let cap = st.privacy_events.len()
-            + usize::from(st.encoder_failure_overflow.is_some())
-            + st.encoder_failures.len()
-            + 3;
+        let cap = usize::from(st.pending_privacy_change.is_some()) + st.failed_epochs.len() + 3;
         let mut out = Vec::with_capacity(cap);
 
-        out.extend(st.privacy_events.drain(..));
-        if let Some(ov) = st.encoder_failure_overflow.take() {
-            out.push(AudioControlEvent::EncoderFailedOverflow(ov));
+        if let Some(priv_change) = st.pending_privacy_change.take() {
+            out.push(AudioControlEvent::PrivacyRouteChanged {
+                epoch: priv_change.epoch,
+                privacy_event_seq: priv_change.privacy_event_seq,
+                reason: priv_change.reason,
+            });
         }
-        for (epoch, error) in std::mem::take(&mut st.encoder_failures) {
+
+        let failed_epochs = std::mem::take(&mut st.failed_epochs);
+        let mut reasons = std::mem::take(&mut st.failure_reasons);
+        let fallback_reason = st.latest_failure_reason.take();
+        for epoch in failed_epochs {
+            let error = reasons
+                .remove(&epoch)
+                .or_else(|| fallback_reason.clone())
+                .unwrap_or_else(|| "AAC encoder failed".to_string());
             out.push(AudioControlEvent::EncoderFailed { epoch, error });
         }
+
         if let Some(fmt_ev) = st.epoch_format.take() {
             out.push(fmt_ev);
         }
@@ -1966,6 +1949,12 @@ impl AudioCaptureController {
         self.control_mailbox.drain()
     }
 
+    /// Discards provably retired/ineligible undrained failed epochs `< min_relevant_epoch` from `AudioControlMailbox`.
+    pub fn prune_stale_failures_below(&self, min_relevant_epoch: u64) {
+        self.control_mailbox
+            .prune_stale_failures_below(min_relevant_epoch);
+    }
+
     pub fn control_mailbox(&self) -> &Arc<AudioControlMailbox> {
         &self.control_mailbox
     }
@@ -2032,9 +2021,7 @@ fn emit_control_event(
     }
     let allow_retiring_epoch_delivery = matches!(
         ev,
-        AudioControlEvent::EncoderFailed { .. }
-            | AudioControlEvent::EncoderFailedOverflow(_)
-            | AudioControlEvent::PrivacyRouteChanged { .. }
+        AudioControlEvent::EncoderFailed { .. } | AudioControlEvent::PrivacyRouteChanged { .. }
     );
     if !allow_retiring_epoch_delivery && cmd_mailbox.active_epoch() != ev_epoch {
         return;

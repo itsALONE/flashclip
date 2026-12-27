@@ -21,7 +21,7 @@ use windows_core::HSTRING;
 
 use flashclip::audio::{
     AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioControlMailbox,
-    AudioPacketMsg, AudioWorkerCmd, EncoderFailureOverflow, MicSessionSpec, StopFenceWaitResult,
+    AudioPacketMsg, AudioWorkerCmd, MicSessionSpec, StopFenceWaitResult,
     apply_focus_grace_pause_transition, next_privacy_event_seq, should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
@@ -5106,13 +5106,13 @@ fn regression_p2_r7_01_burst_of_100_plus_non_failure_control_events_never_evicts
     ));
 }
 
-/// Round-6 Sign-Off Test #2 (P1): Publishing 70+ distinct undrained `EncoderFailed` epochs (exceeding
-/// cap 64) NEVER silently drops the oldest failures: `AudioControlMailbox` folds evicted oldest epochs
-/// into `AudioControlEvent::EncoderFailedOverflow`, counts eligible overflow failures bounded by
-/// `(eligible_span_len - already_counted_in_span)` (never counting stale or duplicate epochs), and
-/// deterministically escalates `recovery_attempt` to `RuntimePhase::Faulted`.
+/// Round-6/7 Sign-Off Test: Publishing 75+ distinct undrained `EncoderFailed` epochs (exceeding old
+/// cap 64) with sparse gaps containing unfailed eligible epochs preserves EVERY exact failed epoch ID
+/// in `failed_epochs: BTreeSet<u64>` (zero loss, zero `saturating_add` range approximation, zero false
+/// counts on unfailed gap epochs), honors `prune_stale_failures_below`, and deterministically escalates
+/// `recovery_attempt` to `RuntimePhase::Faulted`.
 #[test]
-fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_overflow_and_escalate_to_faulted()
+fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_preserve_exact_epochs_and_escalate_to_faulted()
 {
     let privacy_gate = PrivacyClipboardGate::new();
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
@@ -5120,21 +5120,19 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
     let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
 
     // =========================================================================
-    // Part A: Exact eligible intersection + stale exclusion + duplicate protection!
-    // Suppose ONLY epochs `3..=6` (4 epochs) are unconfirmed retiring epochs, while `1..=2` and `7..=72`
-    // are stale (`current_epoch = 200`), AND epoch `3` was ALREADY counted on an earlier tick (`attempt = 1`).
-    // Publishing 72 distinct undrained `EncoderFailed` epochs (`1..=72`, plus duplicates) folds `1..=8`
-    // into `EncoderFailedOverflow { count: 8, min_epoch: 1, max_epoch: 8 }`.
-    // Intersecting `1..=8` with eligible `3..=6` has span length `4`, minus `1` already-counted (`epoch 3`)
-    // => MUST admit EXACTLY `3` new failures (`attempt: 1 -> 4`), ignoring stale `1..=2` and `7..=72`!
+    // Part A: 75 distinct undrained failed epochs with sparse gaps containing unfailed eligible epochs!
+    // Eligible retiring epochs: `10..=20` (where ONLY `10`, `14`, `18`, `20` actually fail, while
+    // `11, 12, 13, 15, 16, 17, 19` are UNFAILED eligible epochs, and `10` was ALREADY counted!).
+    // Plus 71 stale failed epochs (`1..=5` and `101..=166`, total = 4 + 5 + 66 = 75 distinct failed epochs!).
+    // Expected newly counted failures = exact `3` (`14`, `18`, `20`) -> `attempt_a: 1 -> 4`!
     // =========================================================================
     let mailbox_a = AudioControlMailbox::new(None);
     let mut tracker_a = RetiringAudioEpochTracker::new();
-    for ep in 3..=6u64 {
+    for ep in 10..=20u64 {
         tracker_a.record_retiring_epoch_with_fence(ep, 300 + ep);
     }
     let mut epoch_a = 200u64;
-    tracker_a.mark_failure_counted(3, epoch_a);
+    tracker_a.mark_failure_counted(10, epoch_a);
 
     let mut active_privacy_a = privacy_gate.current_revision();
     let mut health_a = None;
@@ -5143,48 +5141,57 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
     let mut attempt_a = 1u32;
     let mut retry_a = None;
     let mut phase_a = RuntimePhase::Recovering {
-        error: "prior epoch 3".to_string(),
+        error: "prior epoch 10".to_string(),
         attempt: 1,
     };
     let mut last_err_a = None;
 
-    for ep in 1..=72u64 {
+    let failed_list_a: Vec<u64> = (1..=5u64)
+        .chain([10, 14, 18, 20])
+        .chain(101..=166u64)
+        .collect();
+    assert_eq!(failed_list_a.len(), 75);
+
+    for &ep in &failed_list_a {
         mailbox_a.publish(AudioControlEvent::EncoderFailed {
             epoch: ep,
-            error: format!("Undrained failure #{ep}"),
+            error: format!("Exact undrained failure #{ep}"),
         });
-        // Same-epoch duplicate must be deduplicated in-place without inflating overflow count:
+        // Duplicate same-epoch publish must be deduplicated in BTreeSet:
         mailbox_a.publish(AudioControlEvent::EncoderFailed {
             epoch: ep,
             error: format!("Duplicate failure #{ep}"),
         });
     }
 
+    // Verify `prune_stale_failures_below(min_relevant_epoch)` discards ONLY provably retired epochs `< 10` (`1..=5`),
+    // preserving all 70 epochs `>= 10` (including `10, 14, 18, 20` and `101..=166`):
+    assert_eq!(tracker_a.min_relevant_epoch(epoch_a), 10);
+    mailbox_a.prune_stale_failures_below(tracker_a.min_relevant_epoch(epoch_a));
+
     let drained_a = mailbox_a.drain();
-    let overflow_ev = drained_a
+    let drained_failed_epochs_a: Vec<u64> = drained_a
         .iter()
-        .find_map(|ev| match ev {
-            AudioControlEvent::EncoderFailedOverflow(ov) => Some(ov.clone()),
+        .filter_map(|ev| match ev {
+            AudioControlEvent::EncoderFailed { epoch, .. } => Some(*epoch),
             _ => None,
         })
-        .expect("Expected EncoderFailedOverflow when 72 > 64 distinct epochs failed!");
+        .collect();
     assert_eq!(
-        overflow_ev,
-        EncoderFailureOverflow {
-            count: 8,
-            min_epoch: 1,
-            max_epoch: 8,
-            reason: "Undrained failure #1".to_string(),
-        }
+        drained_failed_epochs_a.len(),
+        70,
+        "Expected 70 exact failed epochs >= 10 preserved without cap-64 loss!"
     );
-    let explicit_count_a = drained_a
-        .iter()
-        .filter(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
-        .count();
-    assert_eq!(explicit_count_a, 64, "Mailbox must stay strictly O(1) capped at 64 entries");
+    assert!(!drained_failed_epochs_a.iter().any(|&ep| ep < 10));
+    assert!(
+        ![11u64, 12, 13, 15, 16, 17, 19]
+            .iter()
+            .any(|unfailed| drained_failed_epochs_a.contains(unfailed)),
+        "Unfailed gap epochs must NEVER appear in drained failures!"
+    );
 
     let out_a = process_drained_audio_control_batch_with_tracker(
-        drained_a,
+        drained_a.clone(),
         &mut tracker_a,
         &mut epoch_a,
         &mut active_privacy_a,
@@ -5204,18 +5211,12 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
     assert!(out_a.encoder_failed_handled);
     assert_eq!(
         attempt_a, 4,
-        "Expected exact +3 overflow failures (span 3..=6 len 4 minus already-counted epoch 3), got {attempt_a}"
+        "Expected exact +3 eligible failed epochs (14, 18, 20) with zero unfailed gap epochs counted, got {attempt_a}"
     );
 
-    // Re-delivering the same overflow OR an explicit failure inside saturated `3..=6` MUST NOT over-count:
+    // Re-delivering the exact same batch is a strict no-op (zero double-counting):
     let dup_out_a = process_drained_audio_control_batch_with_tracker(
-        vec![
-            AudioControlEvent::EncoderFailedOverflow(overflow_ev),
-            AudioControlEvent::EncoderFailed {
-                epoch: 5,
-                error: "Late duplicate inside saturated span 3..=6".to_string(),
-            },
-        ],
+        drained_a,
         &mut tracker_a,
         &mut epoch_a,
         &mut active_privacy_a,
@@ -5233,18 +5234,17 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
         None,
     );
     assert!(!dup_out_a.encoder_failed_handled);
-    assert_eq!(attempt_a, 4, "Saturated span 3..=6 must never over-count!");
+    assert_eq!(attempt_a, 4);
 
     // =========================================================================
-    // Part B: Deterministic escalation to `RuntimePhase::Faulted` solely from overflowed oldest epochs!
-    // Track ONLY retiring epochs `1..=8` as eligible while `9..=72` are stale (`current_epoch = 300`).
-    // Without `EncoderFailedOverflow`, all 8 eligible failures `1..=8` would have been evicted by `9..=72`
-    // and `recovery_attempt` would stay `0`. With `EncoderFailedOverflow`, `recovery_attempt` deterministically
-    // escalates `0 -> 8` and transitions to `RuntimePhase::Faulted`!
+    // Part B: 75 distinct undrained failed epochs where ONLY the oldest 8 sparse eligible epochs
+    // (`2, 4, 6, 8, 10, 12, 14, 16`) are eligible (interleaved with unfailed eligible `1, 3, 5, 7, 9, 11, 13, 15`)
+    // and 67 newer failed epochs (`100..=166`) are stale (`current_epoch = 300`):
+    // Must preserve all 8 oldest exact failures past 64 and deterministically escalate `0 -> 8` (`Faulted`)!
     // =========================================================================
     let mailbox_b = AudioControlMailbox::new(None);
     let mut tracker_b = RetiringAudioEpochTracker::new();
-    for ep in 1..=8u64 {
+    for ep in 1..=16u64 {
         tracker_b.record_retiring_epoch_with_fence(ep, 400 + ep);
     }
     let mut epoch_b = 300u64;
@@ -5257,15 +5257,31 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
     let mut phase_b = RuntimePhase::Ready;
     let mut last_err_b = None;
 
-    for ep in 1..=72u64 {
+    let sparse_eligible_failed = [2u64, 4, 6, 8, 10, 12, 14, 16];
+    for &ep in &sparse_eligible_failed {
         mailbox_b.publish(AudioControlEvent::EncoderFailed {
             epoch: ep,
-            error: format!("Overflow escalation failure #{ep}"),
+            error: format!("Sparse oldest failure #{ep}"),
+        });
+    }
+    for ep in 100..=166u64 {
+        mailbox_b.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Newer stale failure #{ep}"),
         });
     }
 
+    let drained_b = mailbox_b.drain();
+    assert_eq!(
+        drained_b
+            .iter()
+            .filter(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
+            .count(),
+        75
+    );
+
     let out_b = process_drained_audio_control_batch_with_tracker(
-        mailbox_b.drain(),
+        drained_b,
         &mut tracker_b,
         &mut epoch_b,
         &mut active_privacy_b,
@@ -5287,7 +5303,354 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_ove
     assert_eq!(attempt_b, 8);
     assert!(retry_b.is_none());
     assert!(
-        matches!(phase_b, RuntimePhase::Faulted(ref msg) if msg.contains("epochs 1..=8") && msg.contains("Overflow escalation failure #1")),
-        "Expected deterministic escalation to RuntimePhase::Faulted from overflowed epochs 1..=8, got {phase_b:?}"
+        matches!(phase_b, RuntimePhase::Faulted(_)),
+        "Expected deterministic escalation to RuntimePhase::Faulted across >64 undrained failures, got {phase_b:?}"
+    );
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 7 Regressions (b978bb2..870af60 Fixes 1 ..= 2)
+// ============================================================================
+
+/// Round-7 Sign-Off Fix #1 (P0): Publishing 25+ consecutive `PrivacyRouteChanged` events (`seq = 1..=25`,
+/// exceeding the old cap 16) before `drain()` — plus an out-of-order lower `seq` after `25` — loses ZERO
+/// privacy boundaries in the O(1) `pending_privacy_change` slot: `drain()` delivers `seq = 25`, the
+/// supervisor bumps `privacy_revision` and flushes the ring buffer, duplicate `<= 25` is a no-op,
+/// and a new `seq = 26` triggers a fresh privacy flush.
+#[test]
+fn regression_p2_r8_01_over_25_consecutive_privacy_route_changed_events_retain_highest_seq_with_zero_loss()
+{
+    let mailbox = AudioControlMailbox::new(None);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 25u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let initial_privacy_rev = active_privacy_rev;
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    // Seed buffered GOP in `rb` under `initial_privacy_rev`:
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(
+            epoch,
+            active_privacy_rev,
+            Some(sample_video_cfg()),
+            Some(sample_audio_cfg()),
+            "Apex",
+        );
+        assert!(g.push_video_packet_epoch(
+            epoch,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 1, 2, 3][..]),
+                pts_hns: 0,
+                duration_hns: HNS_PER_SEC,
+                is_keyframe: true,
+            }
+        ));
+    }
+    assert_eq!(rb.lock().gop_count(), 1);
+
+    // 1. Publish 25 consecutive `PrivacyRouteChanged` events (`seq = 1..=25`) BEFORE draining,
+    // followed by an out-of-order lower `seq = 12` and duplicate `seq = 25`:
+    for seq in 1..=25u64 {
+        mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+            epoch: seq,
+            privacy_event_seq: seq,
+            reason: format!("Default mic switch #{seq}"),
+        });
+    }
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 12,
+        privacy_event_seq: 12,
+        reason: "Stale out-of-order lower seq 12 must NEVER overwrite seq 25".to_string(),
+    });
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 25,
+        privacy_event_seq: 25,
+        reason: "Duplicate seq 25 must not overwrite".to_string(),
+    });
+
+    let drained = mailbox.drain();
+    assert_eq!(
+        drained,
+        vec![AudioControlEvent::PrivacyRouteChanged {
+            epoch: 25,
+            privacy_event_seq: 25,
+            reason: "Default mic switch #25".to_string(),
+        }],
+        "Lossless O(1) pending_privacy_change slot must retain exact highest seq=25!"
+    );
+
+    // 2. Supervisor processes `seq = 25` -> MUST bump `privacy_revision`, rotate `epoch`, and flush `rb`:
+    let out_25 = process_drained_audio_control_batch_with_tracker(
+        drained,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out_25.force_rebuild && out_25.stop_reset_privacy);
+    assert_eq!(tracker.last_handled_privacy_event_seq(), 25);
+    assert_eq!(epoch, 26);
+    assert!(active_privacy_rev > initial_privacy_rev);
+    assert!(!privacy_gate.admits_clipboard_copy(initial_privacy_rev));
+    assert_eq!(rb.lock().gop_count(), 0);
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+    // 3. Re-publishing/draining duplicate `seq <= 25` (`seq = 20` and `seq = 25`) MUST be a clean no-op:
+    let rev_after_25 = active_privacy_rev;
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(epoch, rev_after_25, Some(sample_video_cfg()), None, "Apex");
+        assert!(g.push_video_packet_epoch(
+            epoch,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 4, 5, 6][..]),
+                pts_hns: 0,
+                duration_hns: HNS_PER_SEC,
+                is_keyframe: true,
+            }
+        ));
+    }
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 20,
+        privacy_event_seq: 20,
+        reason: "Older seq 20".to_string(),
+    });
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 25,
+        privacy_event_seq: 25,
+        reason: "Duplicate seq 25".to_string(),
+    });
+    let out_dup = process_drained_audio_control_batch_with_tracker(
+        mailbox.drain(),
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!out_dup.force_rebuild && !out_dup.retire_pipeline);
+    assert_eq!(epoch, 26);
+    assert_eq!(active_privacy_rev, rev_after_25);
+    assert_eq!(rb.lock().gop_count(), 1);
+    assert!(ui_rx.try_recv().is_err());
+
+    // 4. Publishing a new `seq = 26` MUST trigger a fresh privacy flush and `privacy_revision` bump:
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 26,
+        privacy_event_seq: 26,
+        reason: "Fresh default mic switch #26".to_string(),
+    });
+    let out_26 = process_drained_audio_control_batch_with_tracker(
+        mailbox.drain(),
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out_26.force_rebuild && out_26.stop_reset_privacy);
+    assert_eq!(tracker.last_handled_privacy_event_seq(), 26);
+    assert_eq!(epoch, 27);
+    assert!(active_privacy_rev > rev_after_25);
+    assert!(!privacy_gate.admits_clipboard_copy(rev_after_25));
+    assert_eq!(rb.lock().gop_count(), 0);
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+}
+
+/// Round-7 Sign-Off Fix #2 (P1 — Exact Anti-False-Count Test): Sparse failed epochs straddling an
+/// unfailed eligible epoch inside a merged `RetiringEpochSpan` NEVER falsely increment `recovery_attempt`
+/// for the unfailed epoch (even when >64 distinct undrained failures occur!).
+#[test]
+fn regression_p2_r8_02_sparse_failed_epochs_across_merged_retiring_spans_never_falsely_count_unfailed_epochs()
+{
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
+
+    // =========================================================================
+    // Case A: Merged `RetiringEpochSpan` covering `[40..=60]` (including unfailed eligible epoch `50`),
+    // while sparse epochs `10` and `1000` (plus 70 other ineligible epochs `2000..=2069` so >64 undrained
+    // failures accumulate!) fail — NEITHER matching `40..=60` nor `current_epoch (70)`:
+    // `recovery_attempt` MUST stay `0` (ZERO false counts on unfailed epoch `50`!).
+    // =========================================================================
+    let mailbox_a = AudioControlMailbox::new(None);
+    let mut tracker_a = RetiringAudioEpochTracker::new();
+    for ep in 40..=60u64 {
+        tracker_a.record_retiring_epoch_with_fence(ep, 500 + ep);
+    }
+    // Confirm span coalescing actually created a merged `RetiringEpochSpan` covering epoch `50`:
+    assert_eq!(tracker_a.pending_retiring_count(), 16);
+    assert!(
+        tracker_a
+            .retiring_spans()
+            .iter()
+            .any(|s| s.min_epoch < s.max_epoch),
+        "Expected coalesced RetiringEpochSpan when 21 spans were registered into cap 16"
+    );
+    assert!(tracker_a.is_tracking_retiring_epoch(50));
+
+    mailbox_a.publish(AudioControlEvent::EncoderFailed {
+        epoch: 10,
+        error: "Sparse failure below eligible span".to_string(),
+    });
+    mailbox_a.publish(AudioControlEvent::EncoderFailed {
+        epoch: 1000,
+        error: "Sparse failure above eligible span".to_string(),
+    });
+    for ep in 2000..=2069u64 {
+        mailbox_a.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Ineligible failure #{ep}"),
+        });
+    }
+
+    let mut epoch_a = 70u64;
+    let mut priv_a = privacy_gate.current_revision();
+    let mut health_a = None;
+    let mut route_a = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_a = EffectiveMicStatus::Off;
+    let mut attempt_a = 0u32;
+    let mut retry_a = None;
+    let mut phase_a = RuntimePhase::Ready;
+    let mut err_a = None;
+
+    let out_a = process_drained_audio_control_batch_with_tracker(
+        mailbox_a.drain(),
+        &mut tracker_a,
+        &mut epoch_a,
+        &mut priv_a,
+        &privacy_gate,
+        &mut health_a,
+        &mut route_a,
+        &mut mic_a,
+        &mut attempt_a,
+        &mut retry_a,
+        &mut phase_a,
+        &mut err_a,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!out_a.encoder_failed_handled);
+    assert_eq!(
+        attempt_a, 0,
+        "Sparse failures (10, 1000, 2000..=2069) falsely incremented recovery_attempt for unfailed epoch 50!"
+    );
+    assert_eq!(phase_a, RuntimePhase::Ready);
+
+    // =========================================================================
+    // Case B: Merged `RetiringEpochSpan` covering `[10..=60]` (including `10` AND unfailed `50`),
+    // where `10` was ALREADY counted (`attempt_b == 1`), `50` is eligible and UNFAILED, and sparse
+    // `10` (re-delivered) + `1000` + `2000..=2069` (ineligible/outside) are drained together:
+    // `recovery_attempt` MUST remain `1` (ZERO false counts on unfailed epoch `50`!).
+    // =========================================================================
+    let mailbox_b = AudioControlMailbox::new(None);
+    let mut tracker_b = RetiringAudioEpochTracker::new();
+    for ep in (10..=50).step_by(2) {
+        tracker_b.record_retiring_epoch_with_fence(ep, 600 + ep);
+    }
+    assert!(
+        tracker_b.retiring_spans().front().unwrap().min_epoch == 10
+            && tracker_b.retiring_spans().front().unwrap().max_epoch > 10
+    );
+    assert!(tracker_b.is_tracking_retiring_epoch(50));
+
+    let mut epoch_b = 70u64;
+    tracker_b.mark_failure_counted(10, epoch_b);
+
+    mailbox_b.publish(AudioControlEvent::EncoderFailed {
+        epoch: 10,
+        error: "Already-counted epoch 10".to_string(),
+    });
+    mailbox_b.publish(AudioControlEvent::EncoderFailed {
+        epoch: 1000,
+        error: "Ineligible outside epoch 1000".to_string(),
+    });
+    for ep in 2000..=2069u64 {
+        mailbox_b.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Ineligible outside epoch #{ep}"),
+        });
+    }
+
+    let mut priv_b = privacy_gate.current_revision();
+    let mut health_b = None;
+    let mut route_b = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_b = EffectiveMicStatus::Off;
+    let mut attempt_b = 1u32;
+    let mut retry_b = None;
+    let mut phase_b = RuntimePhase::Recovering {
+        error: "epoch 10".to_string(),
+        attempt: 1,
+    };
+    let mut err_b = None;
+
+    let out_b = process_drained_audio_control_batch_with_tracker(
+        mailbox_b.drain(),
+        &mut tracker_b,
+        &mut epoch_b,
+        &mut priv_b,
+        &privacy_gate,
+        &mut health_b,
+        &mut route_b,
+        &mut mic_b,
+        &mut attempt_b,
+        &mut retry_b,
+        &mut phase_b,
+        &mut err_b,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!out_b.encoder_failed_handled);
+    assert_eq!(
+        attempt_b, 1,
+        "Already-counted epoch 10 + outside epoch 1000 falsely incremented recovery_attempt for unfailed epoch 50!"
     );
 }
