@@ -111,6 +111,10 @@ impl EpochTimeline {
         (0, 0)
     }
 
+    pub fn scheduled_slots(&self) -> u64 {
+        self.next_slot
+    }
+
     pub fn dropped_slots(&self) -> u64 {
         self.dropped_slots
     }
@@ -141,11 +145,7 @@ impl EpochTimeline {
     pub fn qpc_to_epoch_pts(&self, sample_qpc_hns: i64) -> Option<i64> {
         let origin = self.origin_qpc_hns?;
         let effective = sample_qpc_hns - origin - self.paused_accum_hns;
-        if effective < 0 {
-            None
-        } else {
-            Some(effective)
-        }
+        if effective < 0 { None } else { Some(effective) }
     }
 
     /// Evaluates whether the next video output slot is due at `now_qpc_hns` (anchored at `first_frame_qpc_hns`).
@@ -414,7 +414,8 @@ impl AudioSampleGrid {
             self.initialized = true;
             // If first valid audio arrives after video origin > 0, pad leading silence from 0 so audio starts aligned:
             if pkt_pts > 0 {
-                let lead_frames = (hns_to_frames(pkt_pts as u64) as usize).min(AUDIO_MAX_QUEUE_FRAMES * 5);
+                let lead_frames =
+                    (hns_to_frames(pkt_pts as u64) as usize).min(AUDIO_MAX_QUEUE_FRAMES * 5);
                 if lead_frames > 0 {
                     self.silence_frames_inserted += lead_frames as u64;
                     out_chunks.push(self.emit_chunk(vec![0i16; lead_frames * 2]));
@@ -424,8 +425,7 @@ impl AudioSampleGrid {
             let expected_pts = self.next_pts_hns();
             let drift_hns = pkt_pts - expected_pts;
 
-            if drift_hns > AUDIO_JITTER_TOLERANCE_HNS
-                || (discontinuity_flag && drift_hns > 20_000)
+            if drift_hns > AUDIO_JITTER_TOLERANCE_HNS || (discontinuity_flag && drift_hns > 20_000)
             {
                 // Uncovered forward gap > 30 ms (or flagged hardware discontinuity): fill exact uncovered sample positions once.
                 let gap_frames =

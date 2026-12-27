@@ -2,29 +2,27 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use crossbeam_channel::bounded;
 use flashclip::capture::CapturedNv12Frame;
+use flashclip::control_window::ControlWindow;
 use flashclip::encoder::{AudioAacEncoder, HardwareH264Encoder};
 use flashclip::muxer::mux_snapshot_streaming_to_mp4;
-use flashclip::ring_buffer::{
-    EncodedPacket, HNS_PER_SEC, ReplayRingBuffer,
-};
+use flashclip::ring_buffer::{EncodedPacket, HNS_PER_SEC, ReplayRingBuffer};
 use flashclip::runtime::{AppMfGuard, ComThreadGuard, SaveKind, active_mf_guard_count};
 use flashclip::save::{TrimExportJob, execute_trim_job};
 use flashclip::transcoder::{DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file};
 use flashclip::trim::{
-     MIN_TRIM_DURATION_HNS, SLIDER_MAX_PERMILLE, TrimClipInfo, TrimRangeStatus, TrimWindow,
+    MIN_TRIM_DURATION_HNS, SLIDER_MAX_PERMILLE, TrimClipInfo, TrimRangeStatus, TrimWindow,
     apply_tail_preset, discover_recent_local_clips, evaluate_trim_selection, format_hns_timecode,
     hns_to_slider_permille, parse_timecode_to_hns, probe_trim_source, slider_permille_to_hns_range,
 };
-use flashclip::control_window::ControlWindow;
-use crossbeam_channel::bounded;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Media::MediaFoundation::{
-     IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_PCM,
-    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MFAudioFormat_PCM, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Audio,
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows_core::HSTRING;
@@ -35,7 +33,10 @@ fn test_timecode_parsing_slider_clamping_and_trim_budget_evaluation() {
     assert_eq!(parse_timecode_to_hns("20").unwrap(), 20 * HNS_PER_SEC);
     assert_eq!(parse_timecode_to_hns("12.5").unwrap(), 125_000_000);
     assert_eq!(parse_timecode_to_hns("2:15.5").unwrap(), 1_355_000_000);
-    assert_eq!(parse_timecode_to_hns("01:02:03.0").unwrap(), 3723 * HNS_PER_SEC);
+    assert_eq!(
+        parse_timecode_to_hns("01:02:03.0").unwrap(),
+        3723 * HNS_PER_SEC
+    );
 
     assert!(parse_timecode_to_hns("").is_err());
     assert!(parse_timecode_to_hns("-5").is_err());
@@ -63,7 +64,10 @@ fn test_timecode_parsing_slider_clamping_and_trim_budget_evaluation() {
     let (s2, e2) = slider_permille_to_hns_range(dur_100s, 500, 500, false);
     assert_eq!(e2 - s2, MIN_TRIM_DURATION_HNS);
     assert_eq!(s2, 50 * HNS_PER_SEC);
-    assert_eq!(hns_to_slider_permille(dur_100s, 25 * HNS_PER_SEC), SLIDER_MAX_PERMILLE / 4);
+    assert_eq!(
+        hns_to_slider_permille(dur_100s, 25 * HNS_PER_SEC),
+        SLIDER_MAX_PERMILLE / 4
+    );
 
     // Evaluate trim budget on a 5-minute 1440p60 master clip:
     let clip_5m = TrimClipInfo {
@@ -147,9 +151,13 @@ fn decode_all_mp4_pcm_i16(path: &std::path::Path) -> Vec<i16> {
             .unwrap();
 
         let pcm_mt: IMFMediaType = MFCreateMediaType().unwrap();
-        pcm_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).unwrap();
+        pcm_mt
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .unwrap();
         pcm_mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).unwrap();
-        pcm_mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000).unwrap();
+        pcm_mt
+            .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)
+            .unwrap();
         pcm_mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).unwrap();
         pcm_mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).unwrap();
         reader
@@ -515,7 +523,10 @@ fn test_cut_5min_master_middle_and_tail_non_idr_zero_preroll_cancel_and_handle_r
                     .ends_with(".partial.mp4")
             })
             .collect();
-        assert!(partials.is_empty(), "Left partial orphan files: {partials:?}");
+        assert!(
+            partials.is_empty(),
+            "Left partial orphan files: {partials:?}"
+        );
 
         // 4. Missing input file fails cleanly:
         let missing_res = execute_trim_job(

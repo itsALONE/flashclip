@@ -6,24 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, MFAudioFormat_AAC,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-    MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoInterlace_Progressive,
-    MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    IMFAttributes, IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_USER_DATA,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFAudioFormat_AAC, MFCreateAttributes,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264,
+    MFVideoInterlace_Progressive,
 };
 use windows_core::HSTRING;
 
 use crate::encoder::{inspect_h264_annex_b, pack_u32_pair};
 use crate::ring_buffer::{AudioCodecConfig, EncodedPacket, ReplaySnapshot, VideoCodecConfig};
 
-fn create_h264_passthrough_type(cfg: &VideoCodecConfig, fallback_seq_hdr: &[u8]) -> Result<IMFMediaType> {
+fn create_h264_passthrough_type(
+    cfg: &VideoCodecConfig,
+    fallback_seq_hdr: &[u8],
+) -> Result<IMFMediaType> {
     unsafe {
         let mt: IMFMediaType = MFCreateMediaType()?;
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -35,17 +36,8 @@ fn create_h264_passthrough_type(cfg: &VideoCodecConfig, fallback_seq_hdr: &[u8])
             pack_u32_pair(cfg.fps_num.max(1), cfg.fps_den.max(1)),
         )?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-        mt.SetUINT32(
-            &MF_MT_INTERLACE_MODE,
-            MFVideoInterlace_Progressive.0 as u32,
-        )?;
-        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = mt.SetUINT32(
-            &MF_MT_VIDEO_NOMINAL_RANGE,
-            MFNominalRange_16_235.0 as u32,
-        );
+        mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        crate::color::tag_bt709(&mt)?;
 
         let hdr = if !cfg.sequence_header.is_empty() {
             cfg.sequence_header.as_slice()
@@ -312,8 +304,13 @@ pub fn mux_snapshot_streaming_to_mp4(
         attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
 
         let url = HSTRING::from(output_path.as_os_str());
-        let writer: IMFSinkWriter = MFCreateSinkWriterFromURL(&url, None, &attrs)
-            .with_context(|| format!("MFCreateSinkWriterFromURL failed for {}", output_path.display()))?;
+        let writer: IMFSinkWriter =
+            MFCreateSinkWriterFromURL(&url, None, &attrs).with_context(|| {
+                format!(
+                    "MFCreateSinkWriterFromURL failed for {}",
+                    output_path.display()
+                )
+            })?;
 
         let video_mt = create_h264_passthrough_type(&video_config, &fallback_seq_hdr)?;
         let video_stream_idx = writer

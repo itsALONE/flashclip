@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a capture, audio, replay, or export failure
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please omit private clips, names, paths, endpoint IDs and raw smoke logs.
+        Review any diagnostics before posting. Do not attach your configuration.
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened and how can we reproduce it?
+      description: Include the expected result, actual result and steps from launch.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: FlashClip version, Windows build, GPU and driver
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics
+      description: Use Copy Redacted Diagnostics in the tray, or --diagnostics if the tray cannot start.
+      render: text
+  - type: textarea
+    id: context
+    attributes:
+      label: Display and audio setup
+      description: Mention HDR, refresh rate, monitor changes, output preset, audio mode and conflicting hotkeys.

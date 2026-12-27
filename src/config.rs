@@ -265,9 +265,9 @@ impl FlashClipConfig {
                 report.backup_path = Some(bak);
             }
             if let Err(e) = cfg.save_to_atomic(path) {
-                report
-                    .notices
-                    .push(format!("Session-only migration (failed writing config): {e}"));
+                report.notices.push(format!(
+                    "Session-only migration (failed writing config): {e}"
+                ));
             }
         }
 
@@ -346,7 +346,8 @@ impl FlashClipConfig {
                 None | Some(90) => {
                     cfg.ram_mode = RamMode::Auto;
                     notices.push(
-                        "Migrated legacy stock 90 MiB RAM cap to dynamic Auto RAM mode.".to_string(),
+                        "Migrated legacy stock 90 MiB RAM cap to dynamic Auto RAM mode."
+                            .to_string(),
                     );
                 }
                 Some(custom_mib) => {
@@ -729,9 +730,8 @@ impl FlashClipConfig {
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             ) {
                 let _ = fs::remove_file(&tmp_path);
-                return Err(e).with_context(|| {
-                    format!("Atomic MoveFileExW failed for {}", path.display())
-                });
+                return Err(e)
+                    .with_context(|| format!("Atomic MoveFileExW failed for {}", path.display()));
             }
         }
 
@@ -967,11 +967,7 @@ pub fn sanitize_game_name(raw: &str) -> String {
     let ends_with_exe = bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe");
 
     let file_part = if looks_like_drive_path || looks_like_unc_path || ends_with_exe {
-        trimmed
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(trimmed)
-            .trim()
+        trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim()
     } else {
         trimmed
     };
@@ -1117,7 +1113,9 @@ mod tests {
     #[test]
     fn test_sanitize_game_name_unicode_and_reserved_basenames() {
         assert_eq!(
-            sanitize_game_name(r"C:\Program Files (x86)\Steam\steamapps\common\Elden Ring\Game\eldenring.exe"),
+            sanitize_game_name(
+                r"C:\Program Files (x86)\Steam\steamapps\common\Elden Ring\Game\eldenring.exe"
+            ),
             "eldenring"
         );
         // Short multi-byte UTF-8 strings (1-3 bytes/chars) must never panic on `.exe` suffix check:
@@ -1131,7 +1129,10 @@ mod tests {
         // Reserved DOS names with extensions must NOT leave `CON.` as the stem before `.`:
         assert_eq!(sanitize_game_name("CON.exe"), "Game_CON");
         assert_eq!(sanitize_game_name("CON.txt"), "Game_CON.txt");
-        assert_eq!(sanitize_game_name("LPT1.remastered"), "Game_LPT1.remastered");
+        assert_eq!(
+            sanitize_game_name("LPT1.remastered"),
+            "Game_LPT1.remastered"
+        );
         assert_eq!(sanitize_game_name("nul"), "Game_nul");
         assert_eq!(sanitize_game_name(r"C:\Windows\explorer.exe"), "Desktop");
     }

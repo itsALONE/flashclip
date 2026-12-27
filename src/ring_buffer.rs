@@ -299,7 +299,8 @@ impl ReplaySnapshot {
         let mut n = 0usize;
         for b in &self.video_blocks {
             for lp in &b.packets {
-                if lp.pkt.pts_hns >= self.base_pts_hns && lp.pkt.pts_hns < self.selection_end_pts_hns
+                if lp.pkt.pts_hns >= self.base_pts_hns
+                    && lp.pkt.pts_hns < self.selection_end_pts_hns
                 {
                     n += 1;
                 }
@@ -318,7 +319,8 @@ impl ReplaySnapshot {
         let mut out = Vec::with_capacity(self.video_packet_count());
         for b in &self.video_blocks {
             for lp in &b.packets {
-                if lp.pkt.pts_hns >= self.base_pts_hns && lp.pkt.pts_hns < self.selection_end_pts_hns
+                if lp.pkt.pts_hns >= self.base_pts_hns
+                    && lp.pkt.pts_hns < self.selection_end_pts_hns
                 {
                     out.push(self.normalize_video_pkt(&lp.pkt));
                 }

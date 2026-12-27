@@ -21,9 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HSTRING, w};
 
-use flashclip::{
-    CaptureEngine, admits_outcome_auto_clipboard_copy, drain_trim_ui_events,
-};
 use flashclip::audio::enumerate_mic_endpoints;
 use flashclip::budget::MIB;
 use flashclip::clipboard::{
@@ -49,6 +46,7 @@ use flashclip::timeline::qpc_now_hns;
 use flashclip::transcoder::{DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file};
 use flashclip::tray::{FlashClipTray, TrayCommand, install_menu_event_handler};
 use flashclip::trim::{TrimUiEvent, TrimWindow, probe_trim_source};
+use flashclip::{CaptureEngine, admits_outcome_auto_clipboard_copy, drain_trim_ui_events};
 
 fn attach_parent_console_if_cli() {
     unsafe {
@@ -219,6 +217,9 @@ fn parse_smoke_args(args: &[String]) -> Result<SmokeOptions> {
         i += 1;
     }
 
+    if !(1..=1800).contains(&opts.capture_secs) {
+        bail!("Smoke duration must be 1..1800 seconds");
+    }
     Ok(opts)
 }
 
@@ -264,16 +265,17 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     let _com = ComThreadGuard::init(COINIT_MULTITHREADED)?;
     let _mf = AppMfGuard::acquire()?;
 
-    println!("=== FlashClip v0.2 (Phase 1+2) Pure-Rust Live Acceptance Test ===");
+    println!("=== FlashClip Phase 3 Live Acceptance Test ===");
     print_connected_displays();
     if opts.mic_enabled {
         print_connected_mics();
     }
 
     let isolated_root = std::env::temp_dir()
-        .join("FlashClip_Phase2_Smoke")
-        .join(format!("run_{}", std::process::id()));
-    fs::create_dir_all(&isolated_root)?;
+        .join("FlashClip_Phase3_Smoke")
+        .join(format!("run_{}_{}", std::process::id(), qpc_now_hns()));
+    fs::create_dir_all(isolated_root.parent().context("Missing smoke directory")?)?;
+    fs::create_dir(&isolated_root)?;
 
     let mut cfg = FlashClipConfig {
         monitor_mode: opts.monitor_mode,
@@ -329,12 +331,14 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         let required_buffered = if opts.fixed_ram_mib.is_some() {
             (opts.capture_secs as f64).min((st.estimated_secs.saturating_sub(1).max(2)) as f64)
         } else {
-            (opts.capture_secs as f64) - 0.15
+            opts.capture_secs as f64
         };
 
         if matches!(st.phase, RuntimePhase::Ready) && buffered >= required_buffered {
             // If testing low-cap eviction, keep feeding until wall-clock `capture_secs` has actually elapsed!
-            if opts.fixed_ram_mib.is_none() || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(10) {
+            if opts.fixed_ram_mib.is_none()
+                || deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(10)
+            {
                 reached = true;
                 break;
             }
@@ -345,7 +349,12 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     let st = engine.status();
     println!(
         "Resolved Source   : {} ({}x{} -> {}x{} @ {} FPS)",
-        st.source_label, st.source_width, st.source_height, st.output_width, st.output_height, st.target_fps
+        st.source_label,
+        st.source_width,
+        st.source_height,
+        st.output_width,
+        st.output_height,
+        st.target_fps
     );
     println!(
         "Hardware Encoder  : {} (hardware={})",
@@ -366,6 +375,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         st.shortfall_notice
     );
 
+    print!("{}", flashclip::diagnostics::report(Some(&st)));
     if !reached {
         bail!(
             "Failed reaching target buffered duration ({:.2}s buffered vs {}s requested; phase={:?})",
@@ -401,14 +411,20 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         );
     }
 
+    if fs::read_dir(&isolated_root)?.next().is_some() {
+        bail!("Unexpected disk output before save");
+    }
     let clip_seq_before = capture_clipboard_sequence();
 
+    let mut master_tags_ok = true;
     // 1. Test Alt+F10 Full Replay first (while capture continues running!), then release snapshot:
     if opts.verify_both {
+        let lock_start = Instant::now();
         let mut full_snap = engine
             .snapshot()
             .context("Full Replay snapshot returned None")?;
-        full_snap.game_name = "Phase1Smoke".to_string();
+        println!("Full snapshot us={}", lock_start.elapsed().as_micros());
+        full_snap.game_name = "Smoke".to_string();
 
         let full_out = execute_save_job(
             SaveJob {
@@ -428,6 +444,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
             .as_ref()
             .context("Missing Full Replay master_path")?;
         let master_probe = probe_mp4_file(master_path)?;
+        master_tags_ok = master_probe.bt709_limited;
         println!(
             "Alt+F10 Full MP4  : {} ({} bytes = {:.2} MB, {}x{}, {:.2}s, frames_probed={}, audio_pkts={}, monotonic={}) in {} ms",
             master_path.display(),
@@ -442,6 +459,13 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
             full_out.elapsed_ms
         );
 
+        println!("Full BT.709 limited: {}", master_probe.bt709_limited);
+        if opts.fixed_ram_mib.is_none()
+            && !(opts.capture_secs as f64..=opts.capture_secs as f64 + 2.)
+                .contains(&master_probe.duration_secs)
+        {
+            bail!("Full duration outside requested window");
+        }
         if master_probe.width != exp_out_w || master_probe.height != exp_out_h {
             bail!(
                 "Full Replay MP4 dimensions {}x{} != expected {}x{}",
@@ -451,7 +475,9 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
                 exp_out_h
             );
         }
-        if cfg.audio_mode.has_audio() && (!master_probe.has_audio || master_probe.decoded_audio_packets == 0) {
+        if cfg.audio_mode.has_audio()
+            && (!master_probe.has_audio || master_probe.decoded_audio_packets == 0)
+        {
             bail!("Full Replay MP4 missing expected decodable audio track");
         }
         if !opts.test_clipboard && capture_clipboard_sequence() != clip_seq_before {
@@ -464,7 +490,10 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
             let dur_hns = trim_info.duration_hns;
             // Trim a sub-range from a non-zero offset `[1.25s, min(dur - 0.5s, 4.25s))` (non-IDR start!):
             let in_hns = (12_500_000_i64).min(dur_hns / 4);
-            let out_hns = (dur_hns - 3_000_000).max(in_hns + 10_000_000).min(dur_hns);
+            let out_hns = (dur_hns - 3_000_000)
+                .max(in_hns + 10_000_000)
+                .min(dur_hns)
+                .min(in_hns + 20 * HNS_PER_SEC);
             let trim_out = execute_trim_job(
                 TrimExportJob {
                     source_path: master_path.clone(),
@@ -515,7 +544,11 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
                     .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
                     .context("CF_HDROP empty after trim copy")?;
                 if exp_c != got_c {
-                    bail!("Trim CF_HDROP mismatch: expected {}, got {}", exp_c.display(), got_c.display());
+                    bail!(
+                        "Trim CF_HDROP mismatch: expected {}, got {}",
+                        exp_c.display(),
+                        got_c.display()
+                    );
                 }
             }
         }
@@ -527,10 +560,12 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     // 2. Test F8 Quick Discord `< 9.5 MB` tail save:
     let expected_quick_secs =
         (cfg.effective_quick_seconds() as f64).min(engine.status().buffered_secs);
+    let lock_start = Instant::now();
     let mut quick_snap = engine
         .snapshot_tail(cfg.effective_quick_seconds())
         .context("Quick Discord snapshot_tail returned None")?;
-    quick_snap.game_name = "Phase1Smoke".to_string();
+    println!("Quick snapshot us={}", lock_start.elapsed().as_micros());
+    quick_snap.game_name = "Smoke".to_string();
 
     let quick_out = execute_save_job(
         SaveJob {
@@ -564,6 +599,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         quick_out.elapsed_ms
     );
 
+    println!("Quick BT.709 limited: {}", share_probe.bt709_limited);
     if !is_valid_discord_file_size(share_probe.file_bytes) {
         bail!(
             "Quick Discord MP4 violated strict <9,500,000 byte limit: {} >= {}",
@@ -571,13 +607,14 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
             DISCORD_MAX_BYTES
         );
     }
-    if cfg.audio_mode.has_audio() && (!share_probe.has_audio || share_probe.decoded_audio_packets == 0) {
+    if cfg.audio_mode.has_audio()
+        && (!share_probe.has_audio || share_probe.decoded_audio_packets == 0)
+    {
         bail!("Quick Discord MP4 missing expected decodable audio track");
     }
     if opts.capture_secs >= (cfg.effective_quick_seconds() as u64) + 2 {
         let diff = (share_probe.duration_secs - (cfg.effective_quick_seconds() as f64)).abs();
-        // When stream-copied directly without preroll it's within 1 GOP (<= 1.2s); when decode-trimmed it's within ~0.15s:
-        if diff > 1.25 {
+        if diff > share_probe.fps_den as f64 / share_probe.fps_num.max(1) as f64 + 0.000001 {
             bail!(
                 "Quick Discord duration {:.2}s drifted from requested {}s (expected ~{:.2}s)",
                 share_probe.duration_secs,
@@ -587,6 +624,9 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         }
     }
 
+    if !master_tags_ok || !share_probe.bt709_limited {
+        bail!("Missing limited BT.709 media tags");
+    }
     if opts.test_clipboard {
         copy_file_to_clipboard_hdrop(share_path)?;
         let clip_files = read_clipboard_hdrop_files()?;
@@ -609,6 +649,145 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
 
     engine.stop_and_join();
     println!("ACCEPTANCE TEST PASSED!");
+    Ok(())
+}
+
+/// Exercise the real worker and active adapter without saving, reading user
+/// configuration, registering hotkeys, opening audio, or touching the clipboard.
+fn run_soak(args: &[String]) -> Result<()> {
+    use flashclip::diagnostics::{ProcessStats, report};
+    use flashclip::runtime::RuntimeStatusSnapshot;
+    let seconds = args
+        .get(1)
+        .context("Expected --soak <seconds> [cycles]")?
+        .parse::<u64>()?;
+    let cycles = args
+        .get(2)
+        .map(|v| v.parse::<u64>())
+        .transpose()?
+        .unwrap_or(0);
+    if args.len() > 3 || !(3..=86400).contains(&seconds) || cycles > 1000 {
+        bail!("Use 3..86400 steady seconds and 0..1000 preset changes");
+    }
+    let _com = ComThreadGuard::init(COINIT_MULTITHREADED)?;
+    let _mf = AppMfGuard::acquire()?;
+    let mut cfg = FlashClipConfig {
+        audio_mode: AudioMode::VideoOnly,
+        buffer_seconds: 30,
+        ..Default::default()
+    };
+    cfg.validate_and_normalize()?;
+    let mut engine = CaptureEngine::start(&cfg);
+    let wait = |paused: bool, previous: Option<u64>| -> Result<RuntimeStatusSnapshot> {
+        let start = Instant::now();
+        loop {
+            let s = engine.status();
+            if matches!(s.phase, RuntimePhase::Faulted(_))
+                || start.elapsed() > Duration::from_secs(15)
+            {
+                bail!("Transition failed\n{}", report(Some(&s)));
+            }
+            if if paused {
+                matches!(s.phase, RuntimePhase::Paused(_))
+            } else {
+                matches!(s.phase, RuntimePhase::Ready)
+                    && Some(s.epoch) != previous
+                    && s.frames.encoded > 0
+            } {
+                return Ok(s);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut ready = wait(false, None)?;
+    for i in 0..cycles {
+        let start = Instant::now();
+        cfg.output_preset = if i % 2 == 0 {
+            OutputPreset::Fit720p
+        } else {
+            OutputPreset::Native
+        };
+        engine.send_cmd(SupervisorCmd::ApplyConfig {
+            revision: i + 2,
+            config: Box::new(cfg.clone()),
+        });
+        ready = wait(false, Some(ready.epoch))?;
+        println!(
+            "swap={} ready_ms={} first_idr_ms={:?}",
+            i + 1,
+            start.elapsed().as_millis(),
+            ready.frames.first_idr_ms
+        );
+    }
+    let start = Instant::now();
+    let mut last = ready;
+    let mut last_progress = start;
+    let mut next_sample = 0;
+    let mut baseline = None;
+    let mut peak_private = 0;
+    let mut snapshot_max_us = 0;
+    loop {
+        let t = start.elapsed().as_secs();
+        let s = engine.status();
+        if s.epoch != last.epoch
+            || s.phase != RuntimePhase::Ready
+            || s.charged_bytes > s.cap_bytes
+            || s.pressure_drops > last.pressure_drops
+        {
+            bail!("Unstable steady capture\n{}", report(Some(&s)));
+        }
+        if s.frames.encoded > last.frames.encoded {
+            last_progress = Instant::now();
+        }
+        if last_progress.elapsed() > Duration::from_secs(3) {
+            bail!("Encoder stalled");
+        }
+        if t >= next_sample || t >= seconds {
+            let sample = ProcessStats::sample();
+            peak_private = peak_private.max(sample.private_bytes.unwrap_or_default());
+            let before = Instant::now();
+            let snapshot = engine.snapshot().context("Missing replay")?;
+            snapshot_max_us = snapshot_max_us.max(before.elapsed().as_micros());
+            if snapshot.epoch != s.epoch || snapshot.audio_config.is_some() {
+                bail!("Unexpected epoch or audio");
+            }
+            drop(snapshot);
+            println!("steady_s={t}\n{}", report(Some(&s)));
+            // Compare settled states only. Short smoke runs skip the trend gate.
+            if t >= 600 && seconds >= 660 {
+                let (base, gpu) = baseline.get_or_insert((sample, s.frames.gpu_bytes));
+                if t >= seconds {
+                    flashclip::diagnostics::check_growth(*base, sample, *gpu, s.frames.gpu_bytes)?;
+                }
+            }
+            next_sample = t + 30;
+        }
+        last = s;
+        if t >= seconds {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    // Startup can miss a few scheduler slots while WGC and the MFT warm up. Apply the
+    // one-percent gate after that bounded warm-up allowance, then hold it for steady capture.
+    let dropped_gate = last.frames.submitted / 100 + 5;
+    if last.frames.fresh == 0 || last.frames.encoded == 0 || last.dropped_video_ticks > dropped_gate
+    {
+        bail!("No fresh output or excessive dropped slots");
+    }
+    engine.set_paused(true);
+    let paused = wait(true, None)?;
+    if paused.charged_bytes != 0 || engine.snapshot().is_some() {
+        bail!("Replay retained after manual pause");
+    }
+    println!(
+        "{}\npeak_sampled_private={peak_private} snapshot_max_us={snapshot_max_us}",
+        report(Some(&paused))
+    );
+    engine.set_paused(false);
+    wait(false, Some(last.epoch))?;
+    engine.stop_and_join();
+    println!("SOAK PASSED");
     Ok(())
 }
 
@@ -744,8 +923,9 @@ fn run_desktop_tray_app() -> Result<()> {
                             .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
                             .is_ok()
                         {
-                            persisted_disk_cfg =
-                                cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                            persisted_disk_cfg = cfg
+                                .sanitized_for_toml_persistence(Some(&persisted_disk_cfg))
+                                .0;
                         }
                         let msg_txt = if cfg.mic_muted {
                             "Microphone muted"
@@ -823,7 +1003,11 @@ fn run_desktop_tray_app() -> Result<()> {
                     let mut merged = merge_dirty_settings_onto_live(&cfg, &draft, &dirty);
                     if let Err(e) = merged.validate_and_normalize() {
                         if let Some(ref sw) = settings_win {
-                            sw.notify_apply_outcome(None, &format!("Validation failed: {e}"), false);
+                            sw.notify_apply_outcome(
+                                None,
+                                &format!("Validation failed: {e}"),
+                                false,
+                            );
                         }
                         continue;
                     }
@@ -877,8 +1061,9 @@ fn run_desktop_tray_app() -> Result<()> {
                     {
                         Err(e) => format!("Applied for session only (config write failed: {e})"),
                         Ok(persist_notice) => {
-                            persisted_disk_cfg =
-                                cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                            persisted_disk_cfg = cfg
+                                .sanitized_for_toml_persistence(Some(&persisted_disk_cfg))
+                                .0;
                             if let Some(pn) = persist_notice {
                                 extra_warnings.push(pn);
                             }
@@ -896,8 +1081,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     if close_on_success {
                         settings_win = None;
                     }
-                    transient_notice =
-                        Some((status_note, Instant::now() + Duration::from_secs(6)));
+                    transient_notice = Some((status_note, Instant::now() + Duration::from_secs(6)));
                 }
             }
         }
@@ -919,10 +1103,8 @@ fn run_desktop_tray_app() -> Result<()> {
                     if kind == SaveKind::TrimDiscord
                         && let Some(ref tw) = trim_win
                     {
-                        let _ = tw.notify_job_finished(
-                            job_id,
-                            "Another save/trim is already running.",
-                        );
+                        let _ =
+                            tw.notify_job_finished(job_id, "Another save/trim is already running.");
                     }
                     transient_notice = Some((
                         "Saving already in progress".to_string(),
@@ -937,8 +1119,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     if let Some(ref tw) = trim_win {
                         let _ = tw.notify_job_finished(job_id, &reason);
                     }
-                    transient_notice =
-                        Some((reason, Instant::now() + Duration::from_secs(5)));
+                    transient_notice = Some((reason, Instant::now() + Duration::from_secs(5)));
                 }
                 UiEvent::SaveCompleted(Ok(outcome)) => {
                     if cancelled_jobs.is_cancelled(outcome.job_id) {
@@ -953,8 +1134,7 @@ fn run_desktop_tray_app() -> Result<()> {
                         {
                             let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
                         }
-                        transient_notice =
-                            Some((msg_txt, Instant::now() + Duration::from_secs(6)));
+                        transient_notice = Some((msg_txt, Instant::now() + Duration::from_secs(6)));
                         continue;
                     }
 
@@ -995,9 +1175,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                 let msg_txt = format!(
                                     "Saved {label_kind} · Auto-copy suppressed after privacy change"
                                 );
-                                if is_trim
-                                    && let Some(ref tw) = trim_win
-                                {
+                                if is_trim && let Some(ref tw) = trim_win {
                                     let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
                                 }
                                 transient_notice =
@@ -1024,14 +1202,12 @@ fn run_desktop_tray_app() -> Result<()> {
                                         if outcome.play_chime {
                                             play_confirmation_chime();
                                         }
-                                        let mb = (outcome.share_bytes.unwrap_or(0) as f64)
-                                            / 1_000_000.0;
+                                        let mb =
+                                            (outcome.share_bytes.unwrap_or(0) as f64) / 1_000_000.0;
                                         let msg_txt = format!(
                                             "Copied {label_kind} ({mb:.2} MB, Ctrl+V ready)"
                                         );
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
+                                        if is_trim && let Some(ref tw) = trim_win {
                                             let _ =
                                                 tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
@@ -1044,9 +1220,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                         let msg_txt = format!(
                                             "Saved {label_kind} · Auto-copy suppressed after privacy change"
                                         );
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
+                                        if is_trim && let Some(ref tw) = trim_win {
                                             let _ =
                                                 tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
@@ -1065,9 +1239,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                         let msg_txt = format!(
                                             "Saved {label_kind} · Clipboard changed (use Copy Last Clip)"
                                         );
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
+                                        if is_trim && let Some(ref tw) = trim_win {
                                             let _ =
                                                 tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
@@ -1084,9 +1256,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                             tray.set_last_clip_available(Some(path));
                                         }
                                         let msg_txt = format!("Saved · Copy failed ({e})");
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
+                                        if is_trim && let Some(ref tw) = trim_win {
                                             let _ =
                                                 tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
@@ -1166,6 +1336,16 @@ fn run_desktop_tray_app() -> Result<()> {
                             }
                         }
                     }
+                }
+                TrayCommand::CopyDiagnostics => {
+                    let msg = match flashclip::clipboard::copy_diagnostics(
+                        control_win.hwnd(),
+                        &engine.status(),
+                    ) {
+                        Ok(()) => "Redacted diagnostics copied",
+                        Err(_) => "Diagnostics copy failed or clipboard changed",
+                    };
+                    transient_notice = Some((msg.into(), Instant::now() + Duration::from_secs(5)));
                 }
                 TrayCommand::CopyLastDiscordClip => {
                     if let Some(ref last_path) = last_discord_clip {
@@ -1298,8 +1478,7 @@ fn run_desktop_tray_app() -> Result<()> {
                         if let Some(ref sw) = settings_win {
                             sw.sync_external_live_config(&cfg);
                         }
-                        match cfg
-                            .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
+                        match cfg.save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
                         {
                             Ok(_) => {
                                 persisted_disk_cfg = cfg
@@ -1348,8 +1527,8 @@ fn run_desktop_tray_app() -> Result<()> {
                 TrayCommand::OpenConfigFile => {
                     // Never rewrite config.toml on Open! Create only if user deleted it.
                     if !cfg_path.exists() {
-                        let _ = cfg
-                            .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg));
+                        let _ =
+                            cfg.save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg));
                     }
                     open_in_explorer_or_default(&cfg_path);
                 }
@@ -1423,8 +1602,9 @@ fn run_desktop_tray_app() -> Result<()> {
                 }
                 match cfg.save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg)) {
                     Ok(Some(persist_notice)) => {
-                        persisted_disk_cfg =
-                            cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                        persisted_disk_cfg = cfg
+                            .sanitized_for_toml_persistence(Some(&persisted_disk_cfg))
+                            .0;
                         transient_notice = Some((
                             format!("Applied ({persist_notice})"),
                             Instant::now() + Duration::from_secs(8),
@@ -1476,6 +1656,17 @@ fn main() {
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
+            if first == "--diagnostics" {
+                print!("{}", flashclip::diagnostics::report(None));
+                return;
+            }
+            if first == "--soak" {
+                if let Err(e) = run_soak(&args) {
+                    eprintln!("SOAK FAILED: {e:#}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             if first == "--smoke-test" {
                 let opts = match parse_smoke_args(&args) {
                     Ok(o) => o,
@@ -1504,6 +1695,8 @@ fn main() {
                     "FlashClip {} — Pure-Rust Windows 11 Instant Replay & <9.5MB Discord Auto-Clip\n\
                      Usage:\n  \
                      flashclip.exe                              Launch background system tray Instant Replay\n  \
+                     flashclip.exe --diagnostics                Redacted display/process probe, no capture\n  \
+                     flashclip.exe --soak <seconds> [cycles]    Live RAM-only video soak with optional preset swaps\n  \
                      flashclip.exe --list-displays              List enumerated monitors, refresh rates & device paths\n  \
                      flashclip.exe --list-mics                  List enumerated active microphone endpoints\n  \
                      flashclip.exe --smoke-test [s] [options]   Run isolated live GPU/audio acceptance test\n    \

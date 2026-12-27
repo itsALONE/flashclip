@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFSourceReader, MFCreateSourceReaderFromURL, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_PD_DURATION, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE,
+    IMFSourceReader, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_PD_DURATION,
+    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READER_MEDIASOURCE, MFCreateSourceReaderFromURL,
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -29,15 +29,14 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-    CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_DPICHANGED, WM_HSCROLL, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CREATESTRUCTW, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
+    WM_HSCROLL, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -164,8 +163,10 @@ pub fn probe_trim_source(path: &Path) -> Result<TrimClipInfo> {
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
             .context("MP4 has no valid video track")?;
         let (width, height) = unpack_u32_pair(v_mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
-        let (fps_num, fps_den) =
-            unpack_u32_pair(v_mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or((60u64 << 32) | 1));
+        let (fps_num, fps_den) = unpack_u32_pair(
+            v_mt.GetUINT64(&MF_MT_FRAME_RATE)
+                .unwrap_or((60u64 << 32) | 1),
+        );
         if width < 64 || height < 64 {
             bail!("Invalid video dimensions {}x{}", width, height);
         }
@@ -245,7 +246,11 @@ pub fn discover_recent_local_clips(output_root: &Path, max_clips: usize) -> Vec<
 
     // Sort strictly newest-first by modification time (tie-breaking masters ahead of shares):
     found.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-    found.into_iter().take(max_clips).map(|(p, _, _)| p).collect()
+    found
+        .into_iter()
+        .take(max_clips)
+        .map(|(p, _, _)| p)
+        .collect()
 }
 
 /// Formats a 100-ns timestamp into `M:SS.t` (e.g. `"0:20.0"`, `"4:45.3"`).
@@ -693,8 +698,12 @@ impl TrimWindowUserData {
             ];
             for c in normal_ctrls {
                 if !c.0.is_null() {
-                    let _ =
-                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fnorm.0 as usize)), Some(LPARAM(1)));
+                    let _ = SendMessageW(
+                        c,
+                        WM_SETFONT,
+                        Some(WPARAM(fnorm.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
             }
             for c in [
@@ -704,8 +713,12 @@ impl TrimWindowUserData {
                 ctrls.btn_trim_copy,
             ] {
                 if !c.0.is_null() {
-                    let _ =
-                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fbold.0 as usize)), Some(LPARAM(1)));
+                    let _ = SendMessageW(
+                        c,
+                        WM_SETFONT,
+                        Some(WPARAM(fbold.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
             }
             if !old_norm.is_invalid() && !old_norm.0.is_null() {
@@ -722,15 +735,7 @@ impl TrimWindowUserData {
 
             let mv = |ctrl: HWND, x: i32, y: i32, cw: i32, ch: i32| {
                 if !ctrl.0.is_null() {
-                    let _ = SetWindowPos(
-                        ctrl,
-                        None,
-                        x,
-                        y,
-                        cw,
-                        ch,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    let _ = SetWindowPos(ctrl, None, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             };
 
@@ -962,10 +967,7 @@ impl TrimWindowUserData {
                         .and_then(|d| d.file_name())
                         .and_then(|n| n.to_str())
                         .unwrap_or("Clips");
-                    let fname = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("clip.mp4");
+                    let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("clip.mp4");
                     let label = HSTRING::from(format!("{game} / {fname}"));
                     let _ = SendMessageW(
                         ctrls.cmb_clips,
@@ -1184,10 +1186,7 @@ impl TrimWindowUserData {
                 let Ok(st) = self.state.try_borrow() else {
                     return;
                 };
-                (
-                    st.current_clip.as_ref().map(|c| c.duration_hns),
-                    st.ctrls,
-                )
+                (st.current_clip.as_ref().map(|c| c.duration_hns), st.ctrls)
             };
             let Some(dur) = dur_opt else {
                 return;
@@ -1195,11 +1194,13 @@ impl TrimWindowUserData {
 
             let in_txt = read_hwnd_text(ctrls.edt_in);
             let out_txt = read_hwnd_text(ctrls.edt_out);
-            match (parse_timecode_to_hns(&in_txt), parse_timecode_to_hns(&out_txt)) {
+            match (
+                parse_timecode_to_hns(&in_txt),
+                parse_timecode_to_hns(&out_txt),
+            ) {
                 (Ok(in_hns), Ok(out_hns)) => {
                     {
-                        let _sup =
-                            SuppressNotificationsGuard::enter(&self.suppress_notifications);
+                        let _sup = SuppressNotificationsGuard::enter(&self.suppress_notifications);
                         let p_in = hns_to_slider_permille(dur, in_hns);
                         let p_out = hns_to_slider_permille(dur, out_hns);
                         let _ = SendMessageW(
@@ -1224,7 +1225,10 @@ impl TrimWindowUserData {
                             reason: err_str.clone(),
                         };
                     }
-                    set_hwnd_text(ctrls.lbl_plan_summary, &format!("Timecode error: {err_str}"));
+                    set_hwnd_text(
+                        ctrls.lbl_plan_summary,
+                        &format!("Timecode error: {err_str}"),
+                    );
                     let _ = EnableWindow(ctrls.btn_trim_copy, false);
                     let _ = EnableWindow(ctrls.btn_fit_max, false);
                 }
@@ -1241,10 +1245,7 @@ impl TrimWindowUserData {
                 let Ok(st) = self.state.try_borrow() else {
                     return;
                 };
-                (
-                    st.current_clip.as_ref().map(|c| c.duration_hns),
-                    st.ctrls,
-                )
+                (st.current_clip.as_ref().map(|c| c.duration_hns), st.ctrls)
             };
             let Some(dur) = dur_opt else {
                 return;
@@ -1309,9 +1310,9 @@ unsafe extern "system" fn trim_wnd_proc(
                 if let (Some(jid), Some(tracker)) = (cancelled_job_id, &ud.cancelled_tracker) {
                     tracker.record_cancelled(jid);
                 }
-                let _ = ud.event_tx.try_send(TrimUiEvent::WindowClosed {
-                    cancelled_job_id,
-                });
+                let _ = ud
+                    .event_tx
+                    .try_send(TrimUiEvent::WindowClosed { cancelled_job_id });
                 ud.wake.wake();
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -1358,11 +1359,9 @@ unsafe extern "system" fn trim_wnd_proc(
                     return LRESULT(0);
                 }
                 let ctrl_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-                let is_slider = ud
-                    .state
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|st| ctrl_hwnd == st.ctrls.sld_in || ctrl_hwnd == st.ctrls.sld_out);
+                let is_slider = ud.state.try_borrow().ok().is_some_and(|st| {
+                    ctrl_hwnd == st.ctrls.sld_in || ctrl_hwnd == st.ctrls.sld_out
+                });
                 if is_slider {
                     ud.on_slider_scrolled(ctrl_hwnd);
                     return LRESULT(0);
@@ -1383,7 +1382,8 @@ unsafe extern "system" fn trim_wnd_proc(
                         .map(|st| st.ctrls.cmb_clips)
                         .unwrap_or_default();
                     if !cmb.0.is_null() {
-                        let sel = SendMessageW(cmb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+                        let sel =
+                            SendMessageW(cmb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
                         if sel >= 0 {
                             ud.load_selected_clip(sel as usize);
                         }
@@ -1487,7 +1487,8 @@ unsafe extern "system" fn trim_wnd_proc(
                     IDC_BTN_CANCEL_JOB => {
                         let cancel_opt = ud.state.try_borrow().ok().and_then(|st| {
                             if st.export_busy {
-                                st.active_trim_job_id.map(|jid| (jid, st.ctrls.lbl_status_msg))
+                                st.active_trim_job_id
+                                    .map(|jid| (jid, st.ctrls.lbl_status_msg))
                             } else {
                                 None
                             }
@@ -1535,7 +1536,16 @@ impl TrimWindow {
         wake: UiWakeHandle,
         visible: bool,
     ) -> Result<Self> {
-        Self::open_internal(output_root, preferred_clip, event_tx, wake, None, visible, None).0
+        Self::open_internal(
+            output_root,
+            preferred_clip,
+            event_tx,
+            wake,
+            None,
+            visible,
+            None,
+        )
+        .0
     }
 
     pub fn open_with_cancel_tracker(
@@ -1685,12 +1695,18 @@ impl TrimWindow {
                     };
 
                 let mut ctrls = TrimControls::default();
-                ctrls.grp_source =
-                    mk(w!("BUTTON"), w!("Saved Local Clip"), WINDOW_STYLE(BS_GROUPBOX as u32), 0)?;
+                ctrls.grp_source = mk(
+                    w!("BUTTON"),
+                    w!("Saved Local Clip"),
+                    WINDOW_STYLE(BS_GROUPBOX as u32),
+                    0,
+                )?;
                 ctrls.cmb_clips = mk(
                     w!("COMBOBOX"),
                     w!(""),
-                    WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+                    WS_TABSTOP
+                        | WS_VSCROLL
+                        | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
                     IDC_CLIP_COMBO,
                 )?;
                 ctrls.btn_refresh = mk(

@@ -35,15 +35,14 @@ pub fn probe_system_memory() -> Result<SystemMemorySnapshot> {
             cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
             ..Default::default()
         };
-        let remaining_commit_bytes = if K32GetPerformanceInfo(&mut perf, perf.cb).as_bool()
-            && perf.PageSize > 0
-        {
-            let rem_pages = perf.CommitLimit.saturating_sub(perf.CommitTotal) as u128;
-            let bytes = rem_pages.saturating_mul(perf.PageSize as u128);
-            bytes.min(u64::MAX as u128) as u64
-        } else {
-            mem.ullAvailPageFile
-        };
+        let remaining_commit_bytes =
+            if K32GetPerformanceInfo(&mut perf, perf.cb).as_bool() && perf.PageSize > 0 {
+                let rem_pages = perf.CommitLimit.saturating_sub(perf.CommitTotal) as u128;
+                let bytes = rem_pages.saturating_mul(perf.PageSize as u128);
+                bytes.min(u64::MAX as u128) as u64
+            } else {
+                mem.ullAvailPageFile
+            };
 
         Ok(SystemMemorySnapshot {
             total_phys_bytes: mem.ullTotalPhys,
@@ -227,12 +226,8 @@ pub fn plan_replay_budget(
         (requested_seconds, None, None)
     } else {
         let est = estimate_achievable_seconds(ceiling_bytes, fps, video_bps, enabled_audio_bps);
-        let fit_vbps = suggest_fit_video_bitrate_bps(
-            ceiling_bytes,
-            requested_seconds,
-            fps,
-            enabled_audio_bps,
-        );
+        let fit_vbps =
+            suggest_fit_video_bitrate_bps(ceiling_bytes, requested_seconds, fps, enabled_audio_bps);
         let notice = format!(
             "{} requested · ~{} estimated at {} MiB",
             format_mm_ss(requested_seconds),

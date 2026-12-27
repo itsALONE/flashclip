@@ -411,7 +411,9 @@ impl HotkeyBindings {
         let mut failure_msg: Option<String> = None;
 
         if let Some(hk) = new_q {
-            match unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32) } {
+            match unsafe {
+                RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32)
+            } {
                 Ok(()) => q_ok = true,
                 Err(e) => {
                     failure_msg = Some(format!(
@@ -425,7 +427,9 @@ impl HotkeyBindings {
         if failure_msg.is_none()
             && let Some(hk) = new_f
         {
-            match unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32) } {
+            match unsafe {
+                RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32)
+            } {
                 Ok(()) => f_ok = true,
                 Err(e) => {
                     failure_msg = Some(format!(
@@ -461,12 +465,7 @@ impl HotkeyBindings {
             && let Some(hk) = new_m
         {
             match unsafe {
-                RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_ID_MIC_MUTE,
-                    hk.modifiers,
-                    hk.vk.0 as u32,
-                )
+                RegisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE, hk.modifiers, hk.vk.0 as u32)
             } {
                 Ok(()) => m_ok = true,
                 Err(e) => {
@@ -610,12 +609,7 @@ impl HotkeyBindings {
             match parse_hotkey(&cfg.mic_mute_hotkey) {
                 Ok(hk) => {
                     if unsafe {
-                        RegisterHotKey(
-                            Some(hwnd),
-                            HOTKEY_ID_MIC_MUTE,
-                            hk.modifiers,
-                            hk.vk.0 as u32,
-                        )
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE, hk.modifiers, hk.vk.0 as u32)
                     }
                     .is_ok()
                     {

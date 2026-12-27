@@ -119,7 +119,12 @@ fn test_stalled_writer_pin_unique_charges_pressure_drop_and_release_recovery() {
 #[test]
 fn test_active_game_focus_freeze_and_epoch_isolation() {
     let mut rb = ReplayRingBuffer::new(60, 128 * MIB);
-    rb.start_new_epoch(10, Some(v_cfg(&[0, 0, 0, 1, 0x67, 0xAA])), Some(a_cfg()), "eldenring");
+    rb.start_new_epoch(
+        10,
+        Some(v_cfg(&[0, 0, 0, 1, 0x67, 0xAA])),
+        Some(a_cfg()),
+        "eldenring",
+    );
 
     // Record 10 seconds of gameplay (0..10s):
     for sec in 0..10 {

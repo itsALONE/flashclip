@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::color::HdrProfile;
 use anyhow::{Result, bail};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -9,14 +10,54 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo,
     GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_SDR_WHITE_LEVEL,
+};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::{
+    Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1,
+    IDXGIOutput6,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsIconic, IsWindowVisible};
-use windows_core::BOOL;
+use windows_core::{BOOL, Interface};
+
+/// Advanced Color also covers wide-gamut SDR. Match the current DXGI color
+/// space by HMONITOR, never by adapter or display enumeration order.
+fn output_modes() -> HashMap<isize, (bool, f32)> {
+    let mut modes = HashMap::new();
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return modes;
+        };
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else {
+                    break;
+                };
+                if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
+                    modes.insert(
+                        desc.Monitor.0 as isize,
+                        (
+                            desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                            desc.MaxLuminance,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    modes
+}
 
 use crate::config::{
     MonitorMode, OutputPreset, config_game_exe_entry_stem, inspect_foreground_window,
@@ -63,6 +104,7 @@ pub struct DisplayCandidate {
     pub target_id: u32,
     pub hdr_capable: bool,
     pub hdr_active: bool,
+    pub hdr_profile: Option<HdrProfile>,
 }
 
 impl DisplayCandidate {
@@ -82,7 +124,10 @@ impl DisplayCandidate {
     /// primary flag, exact rational refresh rate, adapter LUID, target ID, and HDR state).
     pub fn same_topology_fingerprint(&self, other: &Self) -> bool {
         self.hmonitor_raw == other.hmonitor_raw
-            && self.gdi_name.trim().eq_ignore_ascii_case(other.gdi_name.trim())
+            && self
+                .gdi_name
+                .trim()
+                .eq_ignore_ascii_case(other.gdi_name.trim())
             && self
                 .device_path
                 .trim()
@@ -101,29 +146,27 @@ impl DisplayCandidate {
             && self.target_id == other.target_id
             && self.hdr_capable == other.hdr_capable
             && self.hdr_active == other.hdr_active
+            && self.hdr_profile == other.hdr_profile
     }
 
     pub fn display_label(&self) -> String {
         let model = if self.friendly_name.trim().is_empty() {
-            self.gdi_name
-                .trim_start_matches(r"\\.\")
-                .trim()
-                .to_string()
+            self.gdi_name.trim_start_matches(r"\\.\").trim().to_string()
         } else {
             self.friendly_name.trim().to_string()
         };
         let hz = self.refresh_hz_rounded();
         let hdr_tag = if self.hdr_active { " · HDR" } else { "" };
         let pri_tag = if self.is_primary { " · Primary" } else { "" };
-        format!("{model} · {}×{} · {hz} Hz{hdr_tag}{pri_tag}", self.width, self.height)
+        format!(
+            "{model} · {}×{} · {hz} Hz{hdr_tag}{pri_tag}",
+            self.width, self.height
+        )
     }
 
     pub fn short_label(&self) -> String {
         let model = if self.friendly_name.trim().is_empty() {
-            self.gdi_name
-                .trim_start_matches(r"\\.\")
-                .trim()
-                .to_string()
+            self.gdi_name.trim_start_matches(r"\\.\").trim().to_string()
         } else {
             self.friendly_name.trim().to_string()
         };
@@ -260,6 +303,7 @@ struct PathTargetMetadata {
     target_id: u32,
     hdr_capable: bool,
     hdr_active: bool,
+    white_level: u32,
 }
 
 fn query_active_display_config_map() -> HashMap<String, PathTargetMetadata> {
@@ -361,6 +405,20 @@ fn query_active_display_config_map() -> HashMap<String, PathTargetMetadata> {
                     (false, false)
                 };
 
+            let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let white_level = if DisplayConfigGetDeviceInfo(&mut white.header) == 0 {
+                white.SDRWhiteLevel
+            } else {
+                0
+            };
             map.insert(
                 gdi_key,
                 PathTargetMetadata {
@@ -370,6 +428,7 @@ fn query_active_display_config_map() -> HashMap<String, PathTargetMetadata> {
                     refresh_den: path.targetInfo.refreshRate.Denominator,
                     adapter_luid: path.sourceInfo.adapterId,
                     target_id: path.targetInfo.id,
+                    white_level,
                     hdr_capable,
                     hdr_active,
                 },
@@ -390,6 +449,7 @@ pub fn enumerate_displays() -> Vec<DisplayCandidate> {
     }
 
     let cfg_map = query_active_display_config_map();
+    let modes = output_modes();
     let mut seen_gdi = Vec::<String>::new();
     let mut out = Vec::with_capacity(raw_monitors.len());
 
@@ -410,6 +470,10 @@ pub fn enumerate_displays() -> Vec<DisplayCandidate> {
         let height = (raw.rect.bottom - raw.rect.top) as u32;
         let meta = cfg_map.get(&raw.gdi_name).cloned().unwrap_or_default();
 
+        let (hdr_active, peak) = modes
+            .get(&raw.hmonitor_raw)
+            .copied()
+            .unwrap_or((meta.hdr_active, 0.));
         out.push(DisplayCandidate {
             hmonitor_raw: raw.hmonitor_raw,
             gdi_name: raw.gdi_name,
@@ -431,8 +495,13 @@ pub fn enumerate_displays() -> Vec<DisplayCandidate> {
             is_primary: raw.is_primary,
             adapter_luid: meta.adapter_luid,
             target_id: meta.target_id,
-            hdr_capable: meta.hdr_capable,
-            hdr_active: meta.hdr_active,
+            hdr_capable: meta.hdr_capable || hdr_active,
+            hdr_active,
+            hdr_profile: if hdr_active {
+                HdrProfile::new(peak, meta.white_level)
+            } else {
+                None
+            },
         });
     }
 

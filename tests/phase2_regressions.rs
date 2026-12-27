@@ -8,14 +8,15 @@ use crossbeam_channel::bounded;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, CB_SETCURSEL, IDCANCEL, IsWindow, SendMessageW, SetWindowTextW, WM_CLOSE,
+    CB_SETCURSEL, CBN_SELCHANGE, IDCANCEL, IsWindow, SendMessageW, SetWindowTextW, WM_CLOSE,
     WM_COMMAND, WM_DPICHANGED,
 };
 use windows_core::HSTRING;
@@ -32,12 +33,9 @@ use flashclip::clipboard::{
     normalize_win32_hdrop_path, read_clipboard_hdrop_files,
 };
 use flashclip::config::{
-    AudioMode, FlashClipConfig, HOTKEY_ID_MIC_MUTE, MonitorMode,
-    is_persistent_monitor_device_path,
+    AudioMode, FlashClipConfig, HOTKEY_ID_MIC_MUTE, MonitorMode, is_persistent_monitor_device_path,
 };
-use flashclip::control_window::{
-    ControlWindow, HotkeyBindings, WM_APP_TEST_REENTRANT_DESTROY,
-};
+use flashclip::control_window::{ControlWindow, HotkeyBindings, WM_APP_TEST_REENTRANT_DESTROY};
 use flashclip::display::{ActiveGameTracker, DisplayCandidate, EligibleGameWindow, GameIdentity};
 use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
@@ -71,15 +69,14 @@ use flashclip::{
     advance_epoch, apply_privacy_boundary_epoch_reset,
     drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
-    handle_supervisor_apply_config_audio_and_recovery,
-    handle_supervisor_clear_pinned_game_command, handle_supervisor_pause_command,
-    handle_supervisor_pin_current_game_command, handle_supervisor_refresh_displays_command,
-    handle_supervisor_resume_command, is_eligible_game_vetoing_idle,
-    prepare_pipeline_rebuild_epoch, prepare_pipeline_rebuild_epoch_with_pipeline,
-    process_drained_audio_control_batch, process_drained_audio_control_batch_with_tracker,
-    reconcile_foreground_game_poll, reset_phase_for_retry,
-    resolve_epoch_game_audio_target_for_policy, retire_departing_audio_epoch_for_rebuild,
-    schedule_pipeline_recovery,
+    handle_supervisor_apply_config_audio_and_recovery, handle_supervisor_clear_pinned_game_command,
+    handle_supervisor_pause_command, handle_supervisor_pin_current_game_command,
+    handle_supervisor_refresh_displays_command, handle_supervisor_resume_command,
+    is_eligible_game_vetoing_idle, prepare_pipeline_rebuild_epoch,
+    prepare_pipeline_rebuild_epoch_with_pipeline, process_drained_audio_control_batch,
+    process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
+    reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy,
+    retire_departing_audio_epoch_for_rebuild, schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -161,14 +158,8 @@ fn test_startup_registry_spaces_moved_portable_exe_and_foreign_value_protection(
 
     let cmd_v2 = format_startup_run_command(exe_v2_moved).unwrap();
     assert_eq!(
-        sync_startup_registration_in_subkey(
-            &subkey,
-            "FlashClip",
-            true,
-            exe_v2_moved,
-            "flashclip"
-        )
-        .unwrap(),
+        sync_startup_registration_in_subkey(&subkey, "FlashClip", true, exe_v2_moved, "flashclip")
+            .unwrap(),
         StartupSyncOutcome::EnabledVerified {
             command: cmd_v2.clone(),
             updated_moved_exe: true,
@@ -180,28 +171,17 @@ fn test_startup_registry_spaces_moved_portable_exe_and_foreign_value_protection(
     );
 
     assert_eq!(
-        sync_startup_registration_in_subkey(
-            &subkey,
-            "FlashClip",
-            false,
-            exe_v2_moved,
-            "flashclip"
-        )
-        .unwrap(),
+        sync_startup_registration_in_subkey(&subkey, "FlashClip", false, exe_v2_moved, "flashclip")
+            .unwrap(),
         StartupSyncOutcome::RemovedOwnedValue
     );
     assert_eq!(read_hkcu_sz_value(&subkey, "FlashClip").unwrap(), None);
 
     let foreign_exe = Path::new(r"C:\OtherVendor\other_tool.exe");
     let foreign_cmd = format_startup_run_command(foreign_exe).unwrap();
-    let _ = sync_startup_registration_in_subkey(
-        &subkey,
-        "FlashClip",
-        true,
-        foreign_exe,
-        "other_tool",
-    )
-    .unwrap();
+    let _ =
+        sync_startup_registration_in_subkey(&subkey, "FlashClip", true, foreign_exe, "other_tool")
+            .unwrap();
 
     assert_eq!(
         sync_startup_registration_in_subkey(&subkey, "FlashClip", false, exe_v1, "flashclip")
@@ -779,7 +759,10 @@ fn regression_p2_03_mic_mute_bumps_privacy_revision_flushes_buffer_and_suppresse
         }
     }
 
-    assert!(saw_privacy_reset, "SetMicMuted(true) must emit PrivacyBoundaryReset");
+    assert!(
+        saw_privacy_reset,
+        "SetMicMuted(true) must emit PrivacyBoundaryReset"
+    );
     assert!(
         saw_save_rejected_empty,
         "Pre-mute buffered audio/video must be flushed synchronously before subsequent Save!"
@@ -789,7 +772,13 @@ fn regression_p2_03_mic_mute_bumps_privacy_revision_flushes_buffer_and_suppresse
         !engine.privacy_gate().admits_clipboard_copy(pre_mute_rev),
         "Stale pre-mute save outcome must NEVER pass PrivacyClipboardGate!"
     );
-    assert!(engine.ring_buffer().lock().latest_audio_end_pts_hns().is_none());
+    assert!(
+        engine
+            .ring_buffer()
+            .lock()
+            .latest_audio_end_pts_hns()
+            .is_none()
+    );
     assert_eq!(engine.ring_buffer().lock().total_bytes(), 0);
     assert_eq!(engine.ring_buffer().lock().gop_count(), 0);
 
@@ -863,8 +852,11 @@ fn regression_p2_04_external_mic_mute_while_settings_open_not_reverted_by_unrela
     live_after_tray_disable.mic_enabled = false;
     live_after_tray_disable.mic_muted = false;
 
-    let merged_race =
-        merge_dirty_settings_onto_live(&live_after_tray_disable, &stale_ui_draft, &dirty_only_quick);
+    let merged_race = merge_dirty_settings_onto_live(
+        &live_after_tray_disable,
+        &stale_ui_draft,
+        &dirty_only_quick,
+    );
     assert_eq!(merged_race.quick_seconds, 30);
     assert!(
         !merged_race.mic_enabled,
@@ -960,9 +952,7 @@ fn regression_p2_05_lossless_mic_controls_stale_gen_rejection_and_default_mic_sw
     while Instant::now() < ev_deadline && !saw_privacy_route_ev {
         for ev in audio_ctrl.drain_control_events() {
             if let AudioControlEvent::PrivacyRouteChanged {
-                epoch: 1,
-                reason,
-                ..
+                epoch: 1, reason, ..
             } = ev
             {
                 assert!(reason.contains("Headset Mic"));
@@ -1032,7 +1022,10 @@ fn regression_p2_05_lossless_mic_controls_stale_gen_rejection_and_default_mic_sw
     assert_eq!(rb.lock().gop_count(), 0);
     assert!(rb.lock().latest_audio_end_pts_hns().is_none());
     assert_eq!(rb.lock().total_bytes(), 0);
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     audio_ctrl.shutdown_and_join();
 }
@@ -1169,7 +1162,10 @@ fn regression_p2_07_submit_trim_rejected_while_locked_or_suspended_and_lock_supp
             }
         }
     }
-    assert!(saw_lock_reject, "SubmitTrim was not rejected during SessionLocked");
+    assert!(
+        saw_lock_reject,
+        "SubmitTrim was not rejected during SessionLocked"
+    );
 
     // 3. Unlock, enter `SystemSuspended`, and verify `SubmitTrim` is also rejected while suspended:
     engine.send_cmd(SupervisorCmd::Resume(PauseReason::SessionLocked));
@@ -1234,13 +1230,7 @@ fn regression_p2_08_non_reg_sz_registry_values_treated_as_foreign_and_never_modi
             None,
         );
         assert_eq!(st, ERROR_SUCCESS);
-        let st_set = RegSetValueExW(
-            hkey,
-            &val_w,
-            None,
-            REG_DWORD,
-            Some(&dword_bytes),
-        );
+        let st_set = RegSetValueExW(hkey, &val_w, None, REG_DWORD, Some(&dword_bytes));
         let _ = RegCloseKey(hkey);
         assert_eq!(st_set, ERROR_SUCCESS);
     }
@@ -1558,6 +1548,7 @@ fn regression_p2_11_specific_monitor_persists_hardware_path_and_never_writes_gdi
         target_id: 0,
         hdr_capable: false,
         hdr_active: false,
+        hdr_profile: None,
     };
 
     let (cw_tx, _cw_rx) = bounded(16);
@@ -1718,7 +1709,11 @@ fn regression_p2_12_manual_pause_clears_private_history_bumps_privacy_and_reject
     );
     {
         let rb = engine.ring_buffer().lock();
-        assert_eq!(rb.gop_count(), 0, "Manual Pause failed to clear buffered GOPs");
+        assert_eq!(
+            rb.gop_count(),
+            0,
+            "Manual Pause failed to clear buffered GOPs"
+        );
         assert!(
             rb.latest_audio_end_pts_hns().is_none() && rb.total_bytes() == 0,
             "Manual Pause failed to clear buffered audio packets"
@@ -1785,7 +1780,7 @@ fn regression_p2_12_manual_pause_clears_private_history_bumps_privacy_and_reject
 /// keeps the `Rc<UserData>` alive until the outer handler exits with zero UAF, zero leak, and zero double-free.
 #[test]
 fn regression_p2_signoff_01_reentrant_destroy_window_inside_wndproc_preserves_rc_userdata_without_uaf()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. ControlWindow re-entrant `DestroyWindow` inside `control_wnd_proc`:
@@ -2045,7 +2040,10 @@ fn regression_p2_signoff_03_simultaneous_output_and_mic_change_delivers_privacy_
     assert_eq!(sup_epoch, 2);
     assert!(sup_priv > old_priv);
     assert!(!gate.admits_clipboard_copy(old_priv));
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     audio_ctrl.shutdown_and_join();
 }
@@ -2292,13 +2290,18 @@ fn regression_p2_signoff_06_late_cancel_and_publish_failure_remove_temp_file_wit
         Some(&cancel_flag),
         1000,
     );
-    assert!(res_a.is_err(), "Late cancellation right before publish must abort publish");
+    assert!(
+        res_a.is_err(),
+        "Late cancellation right before publish must abort publish"
+    );
     assert!(
         !partial_a.exists(),
         "TempFileGuard failed to delete .partial.mp4 on late cancellation!"
     );
     assert!(
-        !work_dir.join("clip_20261227_130000_001_trim_discord.mp4").exists(),
+        !work_dir
+            .join("clip_20261227_130000_001_trim_discord.mp4")
+            .exists(),
         "Cancelled export must not publish final .mp4"
     );
 
@@ -2315,7 +2318,10 @@ fn regression_p2_signoff_06_late_cancel_and_publish_failure_remove_temp_file_wit
         Some(&not_cancelled),
         10,
     );
-    assert!(res_b1.is_err(), "Publish into nonexistent directory must fail");
+    assert!(
+        res_b1.is_err(),
+        "Publish into nonexistent directory must fail"
+    );
     assert!(
         !partial_b1.exists(),
         "Orphaned .partial.mp4 left on disk after MoveFileExW publish failure!"
@@ -2498,7 +2504,7 @@ fn regression_p2_signoff_07_leaving_game_in_game_only_never_resurrects_identity_
 /// and saving `config.toml` writes ZERO `gdi://` strings to disk under every mode transition.
 #[test]
 fn regression_p2_signoff_08_switching_specific_gdi_to_primary_or_active_game_writes_zero_gdi_strings()
-{
+ {
     let tmp_dir = std::env::temp_dir().join(format!("fc_signoff_fix8_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
@@ -2561,7 +2567,7 @@ fn regression_p2_signoff_08_switching_specific_gdi_to_primary_or_active_game_wri
 /// all the way to `RuntimePhase::Faulted` (regardless of arrival order).
 #[test]
 fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_both_flush_and_escalate_to_faulted()
-{
+ {
     let mailbox = AudioControlMailbox::new(None);
 
     // 1. Verify `AudioControlMailbox::publish` preserves BOTH events in either publish order:
@@ -2702,8 +2708,14 @@ fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_bo
         );
         assert_eq!(rb.lock().gop_count(), 0, "Ring buffer must be flushed");
         assert_eq!(rb.lock().total_bytes(), 0);
-        assert!(pkt_rx.is_empty(), "Queued pre-change audio packets must be drained");
-        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+        assert!(
+            pkt_rx.is_empty(),
+            "Queued pre-change audio packets must be drained"
+        );
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiEvent::PrivacyBoundaryReset)
+        ));
 
         // B) EncoderFailed escalation MUST ALSO have executed (never swallowed as stale-epoch!):
         assert_eq!(
@@ -2736,7 +2748,7 @@ fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_bo
 /// `AudioControlEvent::PrivacyRouteChanged` and bumps `privacy_revision` (never masked by `RouteInvalidated`).
 #[test]
 fn regression_p2_final_02_mic_change_arriving_right_before_render_rebuild_emits_privacy_route_changed()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -2846,7 +2858,10 @@ fn regression_p2_final_02_mic_change_arriving_right_before_render_rebuild_emits_
     assert_eq!(sup_epoch, 2);
     assert!(sup_priv > old_priv);
     assert!(!gate.admits_clipboard_copy(old_priv));
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     audio_ctrl.shutdown_and_join();
 }
@@ -2909,25 +2924,17 @@ fn regression_p2_final_03_between_retry_cancellation_and_temp_cleanup_error_hand
 
     // 2a. `ErrorKind::NotFound` -> `AlreadyAbsent` immediately (1 call, no retries):
     let mut calls_nf = 0u32;
-    let out_nf = remove_temp_file_with_retry_using(
-        &dummy_path,
-        3,
-        Duration::ZERO,
-        |_p| {
-            calls_nf += 1;
-            Err(io::Error::new(io::ErrorKind::NotFound, "already gone"))
-        },
-    );
+    let out_nf = remove_temp_file_with_retry_using(&dummy_path, 3, Duration::ZERO, |_p| {
+        calls_nf += 1;
+        Err(io::Error::new(io::ErrorKind::NotFound, "already gone"))
+    });
     assert_eq!(out_nf, TempCleanupOutcome::AlreadyAbsent);
     assert_eq!(calls_nf, 1);
 
     // 2b. Transient sharing lock failing twice (`PermissionDenied`), succeeding on 3rd retry:
     let mut calls_transient = 0u32;
-    let out_transient = remove_temp_file_with_retry_using(
-        &dummy_path,
-        3,
-        Duration::from_millis(1),
-        |_p| {
+    let out_transient =
+        remove_temp_file_with_retry_using(&dummy_path, 3, Duration::from_millis(1), |_p| {
             calls_transient += 1;
             if calls_transient < 3 {
                 Err(io::Error::new(
@@ -2937,8 +2944,7 @@ fn regression_p2_final_03_between_retry_cancellation_and_temp_cleanup_error_hand
             } else {
                 Ok(())
             }
-        },
-    );
+        });
     assert_eq!(
         out_transient,
         TempCleanupOutcome::RemovedAfterRetry { attempts: 3 }
@@ -2956,7 +2962,9 @@ fn regression_p2_final_03_between_retry_cancellation_and_temp_cleanup_error_hand
                 "Persistent non-NotFound cleanup failure must report diagnostic error details"
             );
         }
-        other => panic!("Expected TempCleanupOutcome::Failed for non-NotFound error, got {other:?}"),
+        other => {
+            panic!("Expected TempCleanupOutcome::Failed for non-NotFound error, got {other:?}")
+        }
     }
 
     let _ = fs::remove_dir_all(&work_dir);
@@ -2967,7 +2975,7 @@ fn regression_p2_final_03_between_retry_cancellation_and_temp_cleanup_error_hand
 /// cleanly without 250ms thrashing, and unblocks desktop Idle Auto-Pause (no stale Gamepad Veto).
 #[test]
 fn regression_p2_final_04_switching_to_non_game_exes_app_clears_identity_stops_game_only_and_unblocks_idle()
-{
+ {
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
     let mut tracker = ActiveGameTracker::new();
     let mut frozen_unfocused: Option<String> = None;
@@ -3139,7 +3147,7 @@ fn regression_p2_final_04_switching_to_non_game_exes_app_clears_identity_stops_g
 /// with ZERO double-counting.
 #[test]
 fn regression_p2_r4_01_post_privacy_drain_retiring_epoch_encoder_failed_escalates_to_faulted_without_double_count()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -3254,7 +3262,10 @@ fn regression_p2_r4_01_post_privacy_drain_retiring_epoch_encoder_failed_escalate
         assert!(active_privacy_rev > pre_rev);
         assert!(!privacy_gate.admits_clipboard_copy(pre_rev));
         assert_eq!(rb.lock().gop_count(), 0);
-        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiEvent::PrivacyBoundaryReset)
+        ));
 
         // Late outgoing `EncoderFailed` for `prev_epoch` MUST ALSO be honored:
         assert_eq!(
@@ -3366,7 +3377,7 @@ fn regression_p2_r4_01_post_privacy_drain_retiring_epoch_encoder_failed_escalate
 /// and still emits `PrivacyRouteChanged` (while staying silent with zero false positives if no mic was previously active).
 #[test]
 fn regression_p2_r4_02_mic_change_seq_between_pre_rebuild_check_and_render_rebuild_emits_privacy_route_changed()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -3663,7 +3674,10 @@ fn regression_p2_r4_02_mic_change_seq_between_pre_rebuild_check_and_render_rebui
     assert_eq!(sup_epoch, 22);
     assert!(sup_priv > pre_priv);
     assert!(!gate.admits_clipboard_copy(pre_priv));
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     audio_ctrl.shutdown_and_join();
 }
@@ -3673,7 +3687,7 @@ fn regression_p2_r4_02_mic_change_seq_between_pre_rebuild_check_and_render_rebui
 /// `idle_minutes` auto-pause engages reliably (while transient tray clicks still preserve `accepted_game` & veto).
 #[test]
 fn regression_p2_r4_03_active_game_without_pipeline_leaving_to_desktop_clears_accepted_game_and_unblocks_idle()
-{
+ {
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
     let mut tracker = ActiveGameTracker::new();
     let mut frozen_unfocused: Option<String> = None;
@@ -3871,7 +3885,7 @@ fn regression_p2_r4_03_active_game_without_pipeline_leaving_to_desktop_clears_ac
 /// confirmation + one post-confirmation mailbox drain.
 #[test]
 fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_confirmed_and_escalates_late_encoder_failed()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -3973,7 +3987,10 @@ fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_conf
         );
         assert_eq!(epoch, prev_epoch + 1);
         assert!(active_privacy_rev > pre_rev);
-        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+        assert!(matches!(
+            ui_rx.try_recv(),
+            Ok(UiEvent::PrivacyBoundaryReset)
+        ));
         assert!(!tick1_out.encoder_failed_handled);
         assert_eq!(
             recovery_attempt,
@@ -4071,7 +4088,10 @@ fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_conf
             None,
         );
         assert!(!dup_out.encoder_failed_handled);
-        assert_eq!(recovery_attempt, step, "Duplicate retiring EncoderFailed double-counted!");
+        assert_eq!(
+            recovery_attempt, step,
+            "Duplicate retiring EncoderFailed double-counted!"
+        );
 
         if step < 8 {
             assert!(retry_after.is_some());
@@ -4131,7 +4151,7 @@ fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_conf
 /// the ring buffer, and suppresses stale auto-clipboard copy (while ignoring duplicate `privacy_event_seq`s).
 #[test]
 fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invalidated_rebuild_still_flushes_privacy()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -4320,7 +4340,10 @@ fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invali
         "Ring buffer must be flushed even when PrivacyRouteChanged carried prev_epoch=1"
     );
     assert_eq!(rb.lock().total_bytes(), 0);
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     // Confirm a stale `SaveOutcome` stamped with `pre_switch_privacy_rev` is suppressed from auto-clipboard copy:
     let stale_outcome = SaveOutcome {
@@ -4395,7 +4418,10 @@ fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invali
         None,
     );
     assert!(!dup_priv_out.force_rebuild && !dup_priv_out.retire_pipeline);
-    assert_eq!(epoch, ep_after_flush, "Duplicate privacy_event_seq must not rotate epoch");
+    assert_eq!(
+        epoch, ep_after_flush,
+        "Duplicate privacy_event_seq must not rotate epoch"
+    );
     assert_eq!(
         active_privacy_rev, rev_after_flush,
         "Duplicate privacy_event_seq must not double-bump privacy_revision"
@@ -4420,7 +4446,7 @@ fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invali
 /// with zero double-counting, and clears ONLY after fence confirmation + post-confirmation drain.
 #[test]
 fn regression_p2_r6_01_over_16_unconfirmed_retiring_epochs_coalesce_spans_without_evicting_oldest_and_escalate_to_faulted()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Register 20 retiring epochs (`1..=20`) whose stop fences (`101..=120`) are all still unconfirmed:
@@ -4552,7 +4578,10 @@ fn regression_p2_r6_01_over_16_unconfirmed_retiring_epochs_coalesce_spans_withou
         None,
     );
     assert!(!dup_ep1.encoder_failed_handled);
-    assert_eq!(recovery_attempt, 1, "Epoch #1 double-counted after >32 epochs!");
+    assert_eq!(
+        recovery_attempt, 1,
+        "Epoch #1 double-counted after >32 epochs!"
+    );
 
     // Drive 7 more distinct coalesced retiring epochs (`2..=8`) to confirm escalation all the way to `Faulted`:
     for ep in 2..=8u64 {
@@ -4599,7 +4628,7 @@ fn regression_p2_r6_01_over_16_unconfirmed_retiring_epochs_coalesce_spans_withou
 /// reaching sticky `RuntimePhase::Faulted` on schedule without delay or double-counting.
 #[test]
 fn regression_p2_r6_02_single_batch_counts_all_distinct_eligible_encoder_failed_epochs_and_reaches_faulted_on_schedule()
-{
+ {
     let mailbox = AudioControlMailbox::new(None);
     let privacy_gate = PrivacyClipboardGate::new();
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
@@ -4729,7 +4758,10 @@ fn regression_p2_r6_02_single_batch_counts_all_distinct_eligible_encoder_failed_
         None,
     );
     assert!(post_fault_out.encoder_failed_handled);
-    assert_eq!(recovery_attempt, 8, "Faulted state must remain capped and sticky");
+    assert_eq!(
+        recovery_attempt, 8,
+        "Faulted state must remain capped and sticky"
+    );
     assert!(retry_after.is_none());
     assert!(matches!(current_phase, RuntimePhase::Faulted(_)));
 }
@@ -4761,8 +4793,8 @@ impl ClipboardSnapshotRestoreGuard {
                 while fmt != 0 {
                     // Snapshot movable HGLOBAL clipboard formats (`CF_TEXT`, `CF_OEMTEXT`, `CF_DIB`,
                     // `CF_UNICODETEXT`, `CF_HDROP`, `CF_LOCALE`, `CF_DIBV5`, and registered formats `>= 0xC000`):
-                    let is_hglobal_fmt = matches!(fmt, 1 | 7 | 8 | 13 | 15 | 16 | 17)
-                        || fmt >= 0xC000;
+                    let is_hglobal_fmt =
+                        matches!(fmt, 1 | 7 | 8 | 13 | 15 | 16 | 17) || fmt >= 0xC000;
                     if is_hglobal_fmt
                         && let Ok(h) = GetClipboardData(fmt)
                         && !h.0.is_null()
@@ -4772,8 +4804,7 @@ impl ClipboardSnapshotRestoreGuard {
                         if sz > 0 && sz <= 16 * 1024 * 1024 {
                             let ptr = GlobalLock(hglob);
                             if !ptr.is_null() {
-                                let slice =
-                                    std::slice::from_raw_parts(ptr as *const u8, sz);
+                                let slice = std::slice::from_raw_parts(ptr as *const u8, sz);
                                 saved_formats.push((fmt, slice.to_vec()));
                                 let _ = GlobalUnlock(hglob);
                             }
@@ -4821,11 +4852,7 @@ impl Drop for ClipboardSnapshotRestoreGuard {
                 if let Ok(hglob) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) {
                     let ptr = GlobalLock(hglob);
                     if !ptr.is_null() {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            ptr as *mut u8,
-                            bytes.len(),
-                        );
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
                         let _ = GlobalUnlock(hglob);
                         if SetClipboardData(*fmt, Some(HANDLE(hglob.0))).is_err() {
                             let _ = GlobalFree(Some(hglob));
@@ -4848,7 +4875,7 @@ impl Drop for ClipboardSnapshotRestoreGuard {
 ///       holding the OS clipboard lock, returning `SuppressedByPrivacy`, and leaking zero `HGLOBAL`s or locks).
 #[test]
 fn regression_p2_r6_03_clipboard_guarded_eliminates_privacy_revision_toctou_at_all_three_race_points()
-{
+ {
     use std::sync::atomic::Ordering;
     use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
 
@@ -4922,7 +4949,11 @@ fn regression_p2_r6_03_clipboard_guarded_eliminates_privacy_revision_toctou_at_a
             entered_after_open = true;
             bump_gate_b.bump();
         },
-        || panic!("SetClipboardData should NOT run when Race Point (b) aborts after OpenClipboard!"),
+        || {
+            panic!(
+                "SetClipboardData should NOT run when Race Point (b) aborts after OpenClipboard!"
+            )
+        },
     )
     .unwrap();
     assert!(entered_after_open);
@@ -5123,7 +5154,7 @@ fn regression_p2_r7_01_burst_of_100_plus_non_failure_control_events_never_evicts
 /// `recovery_attempt` to `RuntimePhase::Faulted`.
 #[test]
 fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_preserve_exact_epochs_and_escalate_to_faulted()
-{
+ {
     let privacy_gate = PrivacyClipboardGate::new();
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
     let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
@@ -5329,7 +5360,7 @@ fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_preserve
 /// and a new `seq = 26` triggers a fresh privacy flush.
 #[test]
 fn regression_p2_r8_01_over_25_consecutive_privacy_route_changed_events_retain_highest_seq_with_zero_loss()
-{
+ {
     let mailbox = AudioControlMailbox::new(None);
     let privacy_gate = PrivacyClipboardGate::new();
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
@@ -5426,7 +5457,10 @@ fn regression_p2_r8_01_over_25_consecutive_privacy_route_changed_events_retain_h
     assert!(active_privacy_rev > initial_privacy_rev);
     assert!(!privacy_gate.admits_clipboard_copy(initial_privacy_rev));
     assert_eq!(rb.lock().gop_count(), 0);
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 
     // 3. Re-publishing/draining duplicate `seq <= 25` (`seq = 20` and `seq = 25`) MUST be a clean no-op:
     let rev_after_25 = active_privacy_rev;
@@ -5507,7 +5541,10 @@ fn regression_p2_r8_01_over_25_consecutive_privacy_route_changed_events_retain_h
     assert!(active_privacy_rev > rev_after_25);
     assert!(!privacy_gate.admits_clipboard_copy(rev_after_25));
     assert_eq!(rb.lock().gop_count(), 0);
-    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+    assert!(matches!(
+        ui_rx.try_recv(),
+        Ok(UiEvent::PrivacyBoundaryReset)
+    ));
 }
 
 /// Round-7 Sign-Off Fix #2 (P1 — Exact Anti-False-Count Test): Sparse failed epochs straddling an
@@ -5515,7 +5552,7 @@ fn regression_p2_r8_01_over_25_consecutive_privacy_route_changed_events_retain_h
 /// for the unfailed epoch (even when >64 distinct undrained failures occur!).
 #[test]
 fn regression_p2_r8_02_sparse_failed_epochs_across_merged_retiring_spans_never_falsely_count_unfailed_epochs()
-{
+ {
     let privacy_gate = PrivacyClipboardGate::new();
     let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
     let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
@@ -5676,7 +5713,7 @@ fn regression_p2_r8_02_sparse_failed_epochs_across_merged_retiring_spans_never_f
 /// and strictly enforces the `UPGRADE_PLAN.md:97` privacy-clear invariant (`privacy_revision` bump + RAM history purge).
 #[test]
 fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_and_escalate_to_faulted_while_clearing_private_history()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -5799,7 +5836,11 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         {
             let g = rb.lock();
             assert_eq!(g.gop_count(), 0, "Manual Pause must clear buffered GOPs");
-            assert_eq!(g.total_bytes(), 0, "Manual Pause must clear buffered audio/video bytes");
+            assert_eq!(
+                g.total_bytes(),
+                0,
+                "Manual Pause must clear buffered audio/video bytes"
+            );
             assert!(g.snapshot().is_none());
         }
         let mut saw_privacy_reset_ev = false;
@@ -5808,7 +5849,10 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
                 saw_privacy_reset_ev = true;
             }
         }
-        assert!(saw_privacy_reset_ev, "Manual Pause must emit UiEvent::PrivacyBoundaryReset");
+        assert!(
+            saw_privacy_reset_ev,
+            "Manual Pause must emit UiEvent::PrivacyBoundaryReset"
+        );
 
         // Now `Resume(Manual)` -> MUST NOT lose `recovery_attempt`!
         let should_rebuild = handle_supervisor_resume_command(
@@ -6037,7 +6081,11 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
     );
     assert!(active_privacy_rev > rev_before_fault_pause);
     assert!(!privacy_gate.admits_clipboard_copy(rev_before_fault_pause));
-    assert_eq!(rb.lock().gop_count(), 0, "Private history must still be purged even when Pause escalates to Faulted");
+    assert_eq!(
+        rb.lock().gop_count(),
+        0,
+        "Private history must still be purged even when Pause escalates to Faulted"
+    );
 
     // Automatic `SessionUnlocked` wake must NOT clear `RuntimePhase::Faulted`:
     manual_paused = false;
@@ -6109,7 +6157,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
 /// escalating to `RuntimePhase::Faulted` (with exact bounded arithmetic and zero `saturating_add`).
 #[test]
 fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undrained_encoder_failed_and_escalate_to_faulted()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -6395,7 +6443,7 @@ fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undra
 /// with ZERO double-counting.
 #[test]
 fn regression_p2_r10_01_non_privacy_pipeline_rebuild_registers_departing_epoch_and_honors_late_encoder_failed_without_double_counting()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -6488,7 +6536,10 @@ fn regression_p2_r10_01_non_privacy_pipeline_rebuild_registers_departing_epoch_a
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(saw_route_inv, "Expected non-privacy RouteInvalidated force_rebuild");
+        assert!(
+            saw_route_inv,
+            "Expected non-privacy RouteInvalidated force_rebuild"
+        );
         assert_eq!(
             active_privacy_rev, initial_privacy_rev,
             "Non-privacy rebuild must NOT bump privacy_revision"
@@ -6685,7 +6736,7 @@ fn regression_p2_r10_01_non_privacy_pipeline_rebuild_registers_departing_epoch_a
 /// and faults/terminates the audio epoch.
 #[test]
 fn regression_p2_r10_02_focus_grace_pause_accumulation_overflow_returns_err_and_faults_audio_epoch_without_clamping_or_panic()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Direct unit checks on `apply_focus_grace_pause_transition`:
@@ -6815,7 +6866,7 @@ fn regression_p2_r10_02_focus_grace_pause_accumulation_overflow_returns_err_and_
 /// `RuntimePhase::Faulted("Capture epoch counter exhausted; restart FlashClip")` (`retry_after = None`).
 #[test]
 fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_transitions_to_sticky_faulted()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1. Direct checked boundary test on `advance_epoch`:
@@ -6894,10 +6945,7 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
         current_phase,
         RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
     );
-    assert_eq!(
-        last_error.as_deref(),
-        Some(EPOCH_EXHAUSTED_FAULT_MSG)
-    );
+    assert_eq!(last_error.as_deref(), Some(EPOCH_EXHAUSTED_FAULT_MSG));
 
     // Confirm `Faulted` at `u64::MAX` stays sticky across explicit `Resume(Manual)` and `ApplyConfig`:
     let mut manual_paused = true;
@@ -7079,7 +7127,7 @@ impl ActiveCapturePipeline for MockActivePipeline {
 ///   being pruned ONLY after fence confirmation + subsequent drain.
 #[test]
 fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_retiring_epochs_until_fence_confirmed_and_drained()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -7396,7 +7444,10 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         Duration::from_millis(20),
     );
     assert!(!dup299_out.encoder_failed_handled);
-    assert_eq!(recovery_attempt, 0, "Already-counted retiring epoch 299 was double-counted!");
+    assert_eq!(
+        recovery_attempt, 0,
+        "Already-counted retiring epoch 299 was double-counted!"
+    );
 
     // 4. Now release the late uncounted `EncoderFailed(300)` BEFORE `unconfirmed_fence` confirms
     //    (with `recovery_attempt = MAX_RECOVERY_ATTEMPTS - 1` so this late failure hits threshold 8):
@@ -7502,7 +7553,7 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
 /// and `retry_after == None`, and transitions immediately into sticky `RuntimePhase::Faulted` without panicking.
 #[test]
 fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pinned_game_stops_active_video_and_audio_capture()
-{
+ {
     let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
@@ -7532,7 +7583,13 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         let mut ready = false;
         while Instant::now() < deadline && !ready {
             for ev in ctrl.drain_control_events() {
-                if matches!(ev, AudioControlEvent::EpochFormat { epoch: u64::MAX, .. }) {
+                if matches!(
+                    ev,
+                    AudioControlEvent::EpochFormat {
+                        epoch: u64::MAX,
+                        ..
+                    }
+                ) {
                     ready = true;
                 }
             }

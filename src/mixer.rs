@@ -156,17 +156,14 @@ impl FractionalFloatStereoResampler {
                 .collect();
         }
 
-        let step =
-            ((self.src_rate as f64) / (self.dst_rate as f64)) * (1.0 + self.slew_ppm * 1e-6);
+        let step = ((self.src_rate as f64) / (self.dst_rate as f64)) * (1.0 + self.slew_ppm * 1e-6);
         let est_out = (((in_frames as f64) / step).ceil() as usize) + 4;
         let mut out = Vec::with_capacity(est_out * 2);
 
         let sample_at = |idx: isize| -> (f32, f32) {
             if idx < 0 {
-                self.prev_frame.unwrap_or((
-                    sanitize_sample_f32(input[0]),
-                    sanitize_sample_f32(input[1]),
-                ))
+                self.prev_frame
+                    .unwrap_or((sanitize_sample_f32(input[0]), sanitize_sample_f32(input[1])))
             } else {
                 let u = (idx as usize).min(in_frames - 1);
                 (
@@ -409,8 +406,7 @@ impl SourceTimelineTrack {
             let expected_pts = frames_to_hns(self.queue_end_frame());
             let drift_hns = pkt_pts - expected_pts;
 
-            if drift_hns > AUDIO_JITTER_TOLERANCE_HNS
-                || (discontinuity_flag && drift_hns > 20_000)
+            if drift_hns > AUDIO_JITTER_TOLERANCE_HNS || (discontinuity_flag && drift_hns > 20_000)
             {
                 let gap_frames = (hns_to_frames(drift_hns as u64) as usize)
                     .min(MAX_TRACK_BUFFER_FRAMES.saturating_sub(self.queued_frames()));
@@ -631,8 +627,8 @@ impl RealTimeAudioMixer {
 
         let mut out_chunks = Vec::new();
         while self.mix_cursor_frames < target_end_frame {
-            let chunk_frames = ((target_end_frame - self.mix_cursor_frames) as usize)
-                .min(AUDIO_MAX_QUEUE_FRAMES);
+            let chunk_frames =
+                ((target_end_frame - self.mix_cursor_frames) as usize).min(AUDIO_MAX_QUEUE_FRAMES);
             let mut pcm_i16 = Vec::with_capacity(chunk_frames * 2);
 
             let sys_g = if system_active { self.system_gain } else { 0.0 };

@@ -13,29 +13,26 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
     IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager,
-    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
-    IMFTrackedSample, IMFTransform, METransformHaveOutput, METransformNeedInput, MFAudioFormat_AAC,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown, IMFTrackedSample,
+    IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_USER_DATA, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFAudioFormat_AAC,
     MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateTrackedSample,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
-    MFSTARTUP_FULL, MFStartup, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup,
+    MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
-    eAVEncH264VProfile_Main,
+    MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
@@ -260,6 +257,7 @@ pub struct HardwareH264Encoder {
     in_stream_id: u32,
     out_stream_id: u32,
     need_input_credits: usize,
+    submitted: u64,
     width: u32,
     height: u32,
     fps: u32,
@@ -519,18 +517,9 @@ impl HardwareH264Encoder {
             out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
             out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
             out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-            out_mt.SetUINT32(
-                &MF_MT_INTERLACE_MODE,
-                MFVideoInterlace_Progressive.0 as u32,
-            )?;
+            out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
-            let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-            let _ = out_mt.SetUINT32(
-                &MF_MT_VIDEO_NOMINAL_RANGE,
-                MFNominalRange_16_235.0 as u32,
-            );
+            crate::color::tag_bt709(&out_mt)?;
 
             mft.SetOutputType(out_stream_id, &out_mt, 0)
                 .context("IMFTransform::SetOutputType(H264) failed")?;
@@ -544,10 +533,9 @@ impl HardwareH264Encoder {
                     let _ = avail_in.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height));
                     let _ = avail_in.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1));
                     let _ = avail_in.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1));
-                    let _ = avail_in.SetUINT32(
-                        &MF_MT_INTERLACE_MODE,
-                        MFVideoInterlace_Progressive.0 as u32,
-                    );
+                    let _ = avail_in
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
+                    crate::color::tag_bt709(&avail_in)?;
                     if mft.SetInputType(in_stream_id, &avail_in, 0).is_ok() {
                         input_set = true;
                         break;
@@ -562,10 +550,8 @@ impl HardwareH264Encoder {
                 in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
                 in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
                 in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-                in_mt.SetUINT32(
-                    &MF_MT_INTERLACE_MODE,
-                    MFVideoInterlace_Progressive.0 as u32,
-                )?;
+                in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                crate::color::tag_bt709(&in_mt)?;
                 mft.SetInputType(in_stream_id, &in_mt, 0)
                     .context("IMFTransform::SetInputType(NV12) failed")?;
             }
@@ -577,12 +563,10 @@ impl HardwareH264Encoder {
             }
 
             // Respect actual GetOutputStreamInfo flags rather than assuming async always provides samples!
-            let out_stream_info = mft
-                .GetOutputStreamInfo(out_stream_id)
-                .unwrap_or_default();
+            let out_stream_info = mft.GetOutputStreamInfo(out_stream_id).unwrap_or_default();
             let provides_output_samples = (out_stream_info.dwFlags
-                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32))
                 != 0;
             let output_sample_size = out_stream_info.cbSize.max(256 * 1024);
 
@@ -622,6 +606,7 @@ impl HardwareH264Encoder {
                 in_stream_id,
                 out_stream_id,
                 need_input_credits: 0,
+                submitted: 0,
                 width,
                 height,
                 fps,
@@ -674,7 +659,8 @@ impl HardwareH264Encoder {
 
     /// Requests an immediate IDR keyframe on the next input submission (used on epoch start, focus resume, or >1.5s IDR watchdog).
     pub fn request_keyframe(&self) {
-        self.forced_keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        self.forced_keyframe_requests
+            .fetch_add(1, Ordering::Relaxed);
         if let Some(ref api) = self.codec_api {
             set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
@@ -692,6 +678,10 @@ impl HardwareH264Encoder {
             self.poll_async_events(&mut ready)?;
         }
         Ok(ready)
+    }
+
+    pub fn submitted(&self) -> u64 {
+        self.submitted
     }
 
     pub fn has_input_credit(&mut self) -> bool {
@@ -730,6 +720,7 @@ impl HardwareH264Encoder {
                     .ProcessInput(self.in_stream_id, &sample, 0)
                     .context("Async H.264 MFT ProcessInput failed")?;
             }
+            self.submitted += 1;
             self.need_input_credits -= 1;
             self.poll_async_events(&mut packets)?;
         } else {
@@ -739,6 +730,7 @@ impl HardwareH264Encoder {
                     .ProcessInput(self.in_stream_id, &sample, 0)
                     .context("Sync H.264 MFT ProcessInput failed")?;
             }
+            self.submitted += 1;
             self.drain_sync_outputs(&mut packets)?;
         }
 
@@ -754,7 +746,9 @@ impl HardwareH264Encoder {
     pub fn drain(&mut self) -> Result<Vec<EncodedPacket>> {
         let mut packets = Vec::new();
         unsafe {
-            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream_id as usize);
+            let _ = self
+                .mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, self.in_stream_id as usize);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         }
         if self.is_async {
@@ -796,7 +790,9 @@ impl HardwareH264Encoder {
             match frame {
                 CapturedNv12Frame::GpuLeased { texture, lease } => {
                     if !self.uses_d3d_surfaces {
-                        bail!("Cannot feed GPU DXGI texture to MFT without bound IMFDXGIDeviceManager");
+                        bail!(
+                            "Cannot feed GPU DXGI texture to MFT without bound IMFDXGIDeviceManager"
+                        );
                     }
                     let buffer: IMFMediaBuffer =
                         MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)
@@ -979,10 +975,7 @@ impl HardwareH264Encoder {
             }
             self.last_output_pts_hns = Some(pts_hns);
 
-            let mf_clean = sample
-                .GetUINT32(&MFSampleExtension_CleanPoint)
-                .unwrap_or(0)
-                != 0;
+            let mf_clean = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             // Require real Annex-B IDR (or MF CleanPoint if stream has valid sequence header already):
             let is_keyframe = annex_b_idr || (mf_clean && !self.sequence_header.is_empty());
             if is_keyframe {
@@ -1115,8 +1108,8 @@ impl AudioAacEncoder {
 
             let out_info_flags = mft.GetOutputStreamInfo(out_stream_id).unwrap_or_default();
             let provides_output_samples = (out_info_flags.dwFlags
-                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
-                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32))
+                & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32))
                 != 0;
             let output_sample_size = out_info_flags.cbSize.max(8192);
 

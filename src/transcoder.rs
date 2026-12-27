@@ -7,20 +7,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader,
-    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFVideoFormat_H264,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_LOW_LATENCY, MF_MT_AAC_PAYLOAD_TYPE,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_D3D_MANAGER,
-    MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+    MF_LOW_LATENCY, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, eAVEncH264VProfile_Main,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
@@ -65,6 +62,7 @@ pub enum TranscodePlanDecision {
 
 #[derive(Debug, Clone)]
 pub struct Mp4ProbeInfo {
+    pub bt709_limited: bool,
     pub file_bytes: u64,
     pub duration_secs: f64,
     pub width: u32,
@@ -85,7 +83,9 @@ fn fit_within_box(src_w: u32, src_h: u32, box_long: u32, box_short: u32) -> (u32
     } else {
         (box_long as f64, box_short as f64)
     };
-    let scale = (1.0_f64).min(bw / (clean_w as f64)).min(bh / (clean_h as f64));
+    let scale = (1.0_f64)
+        .min(bw / (clean_w as f64))
+        .min(bh / (clean_h as f64));
     if scale >= 0.999_999 {
         return (clean_w, clean_h);
     }
@@ -130,8 +130,7 @@ pub fn plan_discord_transcode(
         96_000
     };
 
-    let total_avail_bps =
-        (DISCORD_TARGET_BUDGET_BITS * (HNS_PER_SEC as u128)) / clamped_cut_hns;
+    let total_avail_bps = (DISCORD_TARGET_BUDGET_BITS * (HNS_PER_SEC as u128)) / clamped_cut_hns;
     let Some(raw_video_bps_u128) = total_avail_bps.checked_sub(audio_bitrate_bps as u128) else {
         return Ok(TranscodePlanDecision::NeedsTrim {
             max_seconds: MAX_QUICK_GAMING_SECONDS,
@@ -139,20 +138,18 @@ pub fn plan_discord_transcode(
     };
 
     if raw_video_bps_u128 < (MIN_GAMING_VIDEO_BITRATE_BPS as u128) {
-        let min_total = (MIN_GAMING_VIDEO_BITRATE_BPS as u128)
-            + (if has_audio { 96_000 } else { 0 });
-        let max_secs = ((DISCORD_TARGET_BUDGET_BITS / min_total) as u32)
-            .clamp(5, MAX_QUICK_GAMING_SECONDS);
+        let min_total =
+            (MIN_GAMING_VIDEO_BITRATE_BPS as u128) + (if has_audio { 96_000 } else { 0 });
+        let max_secs =
+            ((DISCORD_TARGET_BUDGET_BITS / min_total) as u32).clamp(5, MAX_QUICK_GAMING_SECONDS);
         return Ok(TranscodePlanDecision::NeedsTrim {
             max_seconds: max_secs,
         });
     }
 
-    let video_bitrate_bps =
-        raw_video_bps_u128.min(MAX_DISCORD_VIDEO_BITRATE_BPS as u128) as u32;
+    let video_bitrate_bps = raw_video_bps_u128.min(MAX_DISCORD_VIDEO_BITRATE_BPS as u128) as u32;
 
-    let src_fps = ((src_fps_num as f64) / (src_fps_den.max(1) as f64))
-        .round() as u32;
+    let src_fps = ((src_fps_num as f64) / (src_fps_den.max(1) as f64)).round() as u32;
     let src_fps_clean = src_fps.clamp(15, 120);
 
     // Phase 1 tiers: 1080p60 at >= 3.0 Mb/s, 720p60 at >= 2.0 Mb/s, 720p30 otherwise (fitting within source size/FPS).
@@ -187,7 +184,9 @@ pub fn calculate_discord_transcode_plan(
     match plan_discord_transcode(src_width, src_height, src_fps, 1, cut_hns, true)? {
         TranscodePlanDecision::Ready(p) => Ok(p),
         TranscodePlanDecision::NeedsTrim { max_seconds } => {
-            bail!("Selection ({duration_secs:.1}s) exceeds Discord quality budget; trim to <= {max_seconds}s")
+            bail!(
+                "Selection ({duration_secs:.1}s) exceeds Discord quality budget; trim to <= {max_seconds}s"
+            )
         }
     }
 }
@@ -389,8 +388,8 @@ fn slice_pcm_sample_to_range(
         new_buf.SetCurrentLength(out_bytes as u32)?;
         contig.Unlock()?;
 
-        let adj_start_hns = sample_start_hns
-            + (((skip_frames as i64) * HNS_PER_SEC) / (sample_rate.max(1) as i64));
+        let adj_start_hns =
+            sample_start_hns + (((skip_frames as i64) * HNS_PER_SEC) / (sample_rate.max(1) as i64));
         let rebased_pts = (adj_start_hns - trim_start_hns).max(0);
         let new_dur_hns =
             (((out_frames as i64) * HNS_PER_SEC) / (sample_rate.max(1) as i64)).max(1);
@@ -415,10 +414,7 @@ fn execute_single_transcode_pass(
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<TranscodePlanDecision> {
     if !input_mp4.exists() {
-        bail!(
-            "Source MP4 clip does not exist: {}",
-            input_mp4.display()
-        );
+        bail!("Source MP4 clip does not exist: {}", input_mp4.display());
     }
     if output_mp4.exists() {
         bail!(
@@ -546,7 +542,9 @@ fn execute_single_transcode_pass(
                         None,
                         &loose_pcm,
                     )
-                    .context("Failed configuring SourceReader PCM audio decode for audio-bearing MP4")?;
+                    .context(
+                        "Failed configuring SourceReader PCM audio decode for audio-bearing MP4",
+                    )?;
             }
             Some(
                 reader
@@ -592,20 +590,12 @@ fn execute_single_transcode_pass(
         target_v_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(plan.width, plan.height))?;
         target_v_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(plan.fps, 1))?;
         target_v_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-        target_v_mt.SetUINT32(
-            &MF_MT_INTERLACE_MODE,
-            MFVideoInterlace_Progressive.0 as u32,
-        )?;
+        target_v_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
         target_v_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
-        let _ = target_v_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-        let _ = target_v_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-        let _ = target_v_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
-        let _ = target_v_mt.SetUINT32(
-            &MF_MT_VIDEO_NOMINAL_RANGE,
-            MFNominalRange_16_235.0 as u32,
-        );
+        crate::color::tag_bt709(&target_v_mt)?;
 
         let out_v_stream = writer.AddStream(&target_v_mt)?;
+        crate::color::tag_bt709(&actual_decoded_v_mt)?;
         writer.SetInputMediaType(out_v_stream, &actual_decoded_v_mt, None)?;
 
         let (out_a_stream, decoded_sr, decoded_ch) = if let Some(ref in_a_mt) = actual_decoded_a_mt
@@ -655,7 +645,8 @@ fn execute_single_transcode_pass(
                 }
             }
         }
-        let v_src_id = src_video_idx.ok_or_else(|| anyhow!("Failed locating video stream index"))?;
+        let v_src_id =
+            src_video_idx.ok_or_else(|| anyhow!("Failed locating video stream index"))?;
 
         writer.BeginWriting()?;
 
@@ -715,9 +706,8 @@ fn execute_single_transcode_pass(
                 let rebased_pts = (timestamp - trim_start_hns).max(0);
 
                 if needs_fps_decimation {
-                    let due_pts =
-                        ((next_rational_v_slot as u128 * HNS_PER_SEC as u128) / (plan.fps as u128))
-                            as i64;
+                    let due_pts = ((next_rational_v_slot as u128 * HNS_PER_SEC as u128)
+                        / (plan.fps as u128)) as i64;
                     if rebased_pts + half_src_frame_hns < due_pts {
                         continue;
                     }
@@ -804,8 +794,10 @@ pub fn probe_mp4_file(path: &Path) -> Result<Mp4ProbeInfo> {
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
             .context("MP4 has no valid video stream")?;
         let (width, height) = unpack_u32_pair(v_mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0));
-        let (fps_num, fps_den) =
-            unpack_u32_pair(v_mt.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pack_u32_pair(60, 1)));
+        let (fps_num, fps_den) = unpack_u32_pair(
+            v_mt.GetUINT64(&MF_MT_FRAME_RATE)
+                .unwrap_or(pack_u32_pair(60, 1)),
+        );
 
         let has_audio = reader
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
@@ -814,11 +806,7 @@ pub fn probe_mp4_file(path: &Path) -> Result<Mp4ProbeInfo> {
         let nv12_mt: IMFMediaType = MFCreateMediaType()?;
         nv12_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         nv12_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-        reader.SetCurrentMediaType(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-            None,
-            &nv12_mt,
-        )?;
+        reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &nv12_mt)?;
 
         let mut decoded_video_frames = 0usize;
         let mut prev_v_pts: Option<i64> = None;
@@ -865,11 +853,7 @@ pub fn probe_mp4_file(path: &Path) -> Result<Mp4ProbeInfo> {
             pcm_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
             pcm_mt.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
             if reader
-                .SetCurrentMediaType(
-                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
-                    None,
-                    &pcm_mt,
-                )
+                .SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, None, &pcm_mt)
                 .is_ok()
             {
                 for _ in 0..15 {
@@ -945,6 +929,7 @@ pub fn probe_mp4_file(path: &Path) -> Result<Mp4ProbeInfo> {
         }
 
         Ok(Mp4ProbeInfo {
+            bt709_limited: crate::color::has_bt709_tags(&v_mt),
             file_bytes,
             duration_secs,
             width,

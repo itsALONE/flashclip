@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use parking_lot::Mutex as ParkingMutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::Media::MediaFoundation::{MFSTARTUP_FULL, MFShutdown, MFStartup, MF_VERSION};
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::{RO_INIT_TYPE, RoInitialize, RoUninitialize};
 
@@ -66,7 +66,9 @@ impl ComThreadGuard {
     pub fn init(coinit: COINIT) -> Result<Self> {
         let hr = unsafe { CoInitializeEx(None, coinit) };
         if hr == S_OK || hr == S_FALSE {
-            Ok(Self { should_uninit: true })
+            Ok(Self {
+                should_uninit: true,
+            })
         } else if hr == RPC_E_CHANGED_MODE {
             // Thread already initialized in compatible/existing apartment; do not uninitialize caller's apartment.
             Ok(Self {
@@ -99,8 +101,12 @@ pub struct WinRtThreadGuard {
 impl WinRtThreadGuard {
     pub fn init(init_type: RO_INIT_TYPE) -> Result<Self> {
         match unsafe { RoInitialize(init_type) } {
-            Ok(()) => Ok(Self { should_uninit: true }),
-            Err(e) if e.code() == S_FALSE => Ok(Self { should_uninit: true }),
+            Ok(()) => Ok(Self {
+                should_uninit: true,
+            }),
+            Err(e) if e.code() == S_FALSE => Ok(Self {
+                should_uninit: true,
+            }),
             Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(Self {
                 should_uninit: false,
             }),
@@ -166,7 +172,9 @@ pub enum PauseReason {
     SessionLocked,
     SystemSuspended,
     /// Active Game focus left to desktop/tray; compressed gameplay history remains ready to save!
-    GameUnfocusedLastAvailable { game_name: String },
+    GameUnfocusedLastAvailable {
+        game_name: String,
+    },
     IdleTimeout,
 }
 
@@ -240,12 +248,21 @@ impl EffectiveMicStatus {
 pub enum EffectiveAudioRoute {
     #[default]
     Initializing,
-    ExcludingDiscord { pid: u32 },
-    MutedExclusionUnavailable { reason: String },
+    ExcludingDiscord {
+        pid: u32,
+    },
+    MutedExclusionUnavailable {
+        reason: String,
+    },
     IncludingAllExcludingSelf,
     DefaultEndpointLoopback,
-    GameOnly { pid: u32, game_name: String },
-    WaitingForPinnedGame { pinned_stem: String },
+    GameOnly {
+        pid: u32,
+        game_name: String,
+    },
+    WaitingForPinnedGame {
+        pinned_stem: String,
+    },
     WaitingForGameAudio,
     VideoOnly,
 }
@@ -444,12 +461,10 @@ impl PrivacyClipboardGate {
         let mut cur = self.revision.load(Ordering::SeqCst);
         loop {
             let next = cur.wrapping_add(1).max(1);
-            match self.revision.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
+            match self
+                .revision
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => return next,
                 Err(actual) => cur = actual,
             }
@@ -460,11 +475,7 @@ impl PrivacyClipboardGate {
     /// avoiding double-bumps when UI and supervisor coordinate on the same transition.
     pub fn advance_past(&self, prev_rev: u64) -> u64 {
         let cur = self.revision.load(Ordering::SeqCst);
-        if cur > prev_rev {
-            cur
-        } else {
-            self.bump()
-        }
+        if cur > prev_rev { cur } else { self.bump() }
     }
 
     /// Returns `true` when `new_mode` tightens or changes the audio privacy boundary relative to `old_mode`
@@ -643,6 +654,12 @@ pub struct RuntimeStatusSnapshot {
     pub encoder_name: String,
     pub is_hardware_encoder: bool,
     pub hdr_warning: bool,
+    pub frames: crate::diagnostics::FrameStats,
+    pub detached_bytes: usize,
+    pub cap_bytes: usize,
+    pub pressure_drops: u64,
+    pub monitor_mode: crate::config::MonitorMode,
+    pub audio_mode: AudioMode,
     pub active_game_name: String,
     pub pinned_game_stem: Option<String>,
     pub buffered_secs: f64,
@@ -675,6 +692,12 @@ impl Default for RuntimeStatusSnapshot {
             encoder_name: String::new(),
             is_hardware_encoder: false,
             hdr_warning: false,
+            frames: Default::default(),
+            detached_bytes: 0,
+            cap_bytes: 0,
+            pressure_drops: 0,
+            monitor_mode: Default::default(),
+            audio_mode: Default::default(),
             active_game_name: "Desktop".to_string(),
             pinned_game_stem: None,
             buffered_secs: 0.0,

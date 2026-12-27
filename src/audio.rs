@@ -30,8 +30,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoTaskMemAlloc, CoTaskMemFree, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -99,17 +98,10 @@ pub struct ProcessNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscordRootResolution {
-    SingleRoot {
-        pid: u32,
-        creation_time_100ns: u64,
-    },
+    SingleRoot { pid: u32, creation_time_100ns: u64 },
     NotRunning,
-    MultipleRoots {
-        pids: Vec<u32>,
-    },
-    Unverifiable {
-        reason: String,
-    },
+    MultipleRoots { pids: Vec<u32> },
+    Unverifiable { reason: String },
 }
 
 fn is_discord_exe_name(name: &str) -> bool {
@@ -150,7 +142,10 @@ pub fn resolve_single_discord_root(processes: &[ProcessNode]) -> DiscordRootReso
                 creation_time_100ns: ct,
             },
             _ => DiscordRootResolution::Unverifiable {
-                reason: format!("Cannot verify process creation time for Discord PID {}", root.pid),
+                reason: format!(
+                    "Cannot verify process creation time for Discord PID {}",
+                    root.pid
+                ),
             },
         },
         many => DiscordRootResolution::MultipleRoots {
@@ -435,7 +430,9 @@ fn activate_process_loopback_client(
         .context("ActivateAudioInterfaceAsync failed")?;
 
         let (lock, cvar) = &*shared;
-        let guard = lock.lock().map_err(|_| anyhow!("Activation mutex poisoned"))?;
+        let guard = lock
+            .lock()
+            .map_err(|_| anyhow!("Activation mutex poisoned"))?;
         let (guard, timeout) = cvar
             .wait_timeout_while(guard, Duration::from_millis(1500), |done_gen| {
                 *done_gen != Some(generation)
@@ -746,8 +743,9 @@ fn open_route(
                     pid,
                     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                 )
-                .and_then(|c| initialize_started_process_client(c, Some((pid, creation_time_100ns))))
-                {
+                .and_then(|c| {
+                    initialize_started_process_client(c, Some((pid, creation_time_100ns)))
+                }) {
                     Ok(stream) => (Some(stream), EffectiveAudioRoute::ExcludingDiscord { pid }),
                     Err(e) => {
                         log::warn!("Discord exclusion activation failed (muting render): {e:#}");
@@ -1071,9 +1069,14 @@ fn open_mic_stream(spec: &MicSessionSpec) -> (Option<ActiveWasapiStream>, Effect
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            if let Err(e) =
-                client2.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &desired_fmt, None)
-            {
+            if let Err(e) = client2.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                flags,
+                200_000,
+                0,
+                &desired_fmt,
+                None,
+            ) {
                 return (
                     None,
                     EffectiveMicStatus::Unavailable {
@@ -1671,15 +1674,15 @@ impl AudioCommandMailbox {
                         .store(1.0_f32.to_bits(), Ordering::Release);
                     let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     q.retain(|(_, existing)| {
-                        matches!(existing, AudioWorkerCmd::SimulateInjectMicNotification { .. })
+                        matches!(
+                            existing,
+                            AudioWorkerCmd::SimulateInjectMicNotification { .. }
+                        )
                     });
                     q.push_back((g, cmd));
                 }
                 AudioWorkerCmd::StartEpochWithMix {
-                    epoch,
-                    mode,
-                    mic,
-                    ..
+                    epoch, mode, mic, ..
                 } => {
                     self.active_epoch.store(*epoch, Ordering::Release);
                     self.stream_enabled
@@ -1693,7 +1696,10 @@ impl AudioCommandMailbox {
                         .store(mic.mic_gain.to_bits(), Ordering::Release);
                     let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     q.retain(|(_, existing)| {
-                        matches!(existing, AudioWorkerCmd::SimulateInjectMicNotification { .. })
+                        matches!(
+                            existing,
+                            AudioWorkerCmd::SimulateInjectMicNotification { .. }
+                        )
                     });
                     q.push_back((g, cmd));
                 }
@@ -1861,7 +1867,8 @@ impl AudioCommandMailbox {
             if hold {
                 st.allow_emit_failure_while_held = false;
             }
-            self.test_teardown_hold_active.store(hold, Ordering::Release);
+            self.test_teardown_hold_active
+                .store(hold, Ordering::Release);
         }
         self.test_teardown_cvar.notify_all();
     }
@@ -1879,10 +1886,7 @@ impl AudioCommandMailbox {
             return;
         }
         let mut st = self.test_teardown_hold.lock();
-        while st.hold_fence_completion
-            && !st.allow_emit_failure_while_held
-            && !self.is_stopped()
-        {
+        while st.hold_fence_completion && !st.allow_emit_failure_while_held && !self.is_stopped() {
             self.test_teardown_cvar.wait(&mut st);
         }
     }
@@ -1977,7 +1981,11 @@ impl AudioCaptureController {
 
     /// Stops the outgoing audio session on the worker thread and waits up to `timeout` for outgoing teardown
     /// to complete, returning explicit stop-fence confirmation state (`Confirmed` vs `TimedOut`).
-    pub fn stop_stream_and_wait(&self, reset_privacy: bool, timeout: Duration) -> StopFenceWaitResult {
+    pub fn stop_stream_and_wait(
+        &self,
+        reset_privacy: bool,
+        timeout: Duration,
+    ) -> StopFenceWaitResult {
         let target_seq = self.cmd_mailbox.request_stop_fence(reset_privacy);
         self.cmd_mailbox.wait_for_stop_fence(target_seq, timeout)
     }
@@ -2429,15 +2437,11 @@ fn start_new_audio_epoch_session(
                 return;
             }
         } else if !mic_privacy.force_mic_open_failure
-            && (mic_stream
-                .as_ref()
-                .is_some_and(|s| s.uses_default_endpoint)
+            && (mic_stream.as_ref().is_some_and(|s| s.uses_default_endpoint)
                 || mic_privacy.simulated_default_mic_id.is_some())
         {
-            mic_privacy.last_active_mic_endpoint_id = mic_privacy
-                .simulated_default_mic_id
-                .clone()
-                .or_else(|| {
+            mic_privacy.last_active_mic_endpoint_id =
+                mic_privacy.simulated_default_mic_id.clone().or_else(|| {
                     mic_stream
                         .as_ref()
                         .and_then(|s| s.opened_endpoint_id.clone())
@@ -2473,13 +2477,8 @@ fn start_new_audio_epoch_session(
         },
     );
 
-    let mixer = RealTimeAudioMixer::new(
-        sys_rate,
-        mic_rate,
-        mic.system_gain,
-        mic.mic_gain,
-        mic.muted,
-    );
+    let mixer =
+        RealTimeAudioMixer::new(sys_rate, mic_rate, mic.system_gain, mic.mic_gain, mic.muted);
 
     *session_opt = Some(EpochAudioSession {
         epoch,
@@ -2740,8 +2739,9 @@ fn run_audio_worker(
                         while let Some((stereo_f32, qpc_hns, discont)) =
                             sess.pre_origin_sys.pop_front()
                         {
-                            sess.pre_origin_sys_frames =
-                                sess.pre_origin_sys_frames.saturating_sub(stereo_f32.len() / 2);
+                            sess.pre_origin_sys_frames = sess
+                                .pre_origin_sys_frames
+                                .saturating_sub(stereo_f32.len() / 2);
                             let rel_pts = qpc_hns - origin_qpc_hns - sess.paused_accum_hns;
                             sess.mixer
                                 .push_system_stereo_f32(&stereo_f32, rel_pts, discont);
@@ -2749,8 +2749,9 @@ fn run_audio_worker(
                         while let Some((stereo_f32, qpc_hns, discont)) =
                             sess.pre_origin_mic.pop_front()
                         {
-                            sess.pre_origin_mic_frames =
-                                sess.pre_origin_mic_frames.saturating_sub(stereo_f32.len() / 2);
+                            sess.pre_origin_mic_frames = sess
+                                .pre_origin_mic_frames
+                                .saturating_sub(stereo_f32.len() / 2);
                             let rel_pts = qpc_hns - origin_qpc_hns - sess.paused_accum_hns;
                             sess.mixer
                                 .push_mic_stereo_f32(&stereo_f32, rel_pts, discont);
@@ -3536,13 +3537,8 @@ fn run_audio_worker(
                 );
             }
             let now_rel = qpc_now_hns() - origin - sess.paused_accum_hns;
-            let _ = drain_mixer_and_encode(
-                sess,
-                now_rel,
-                &packet_tx,
-                &control_mailbox,
-                &cmd_mailbox,
-            );
+            let _ =
+                drain_mixer_and_encode(sess, now_rel, &packet_tx, &control_mailbox, &cmd_mailbox);
         }
     }
 

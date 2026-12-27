@@ -180,18 +180,19 @@ fn test_phase2_mixer_all_four_route_combinations_clipping_limiter_mute_disconnec
     );
 
     // Helper generating `frames` of mono or stereo sine at `freq_hz` & `sample_rate`:
-    let gen_sine_f32 = |frames: usize, sample_rate: u32, freq_hz: f32, amp: f32, mono: bool| -> Vec<f32> {
-        let mut raw_i16 = Vec::with_capacity(frames * if mono { 1 } else { 2 });
-        for i in 0..frames {
-            let ph = (i as f32) * 2.0 * std::f32::consts::PI * freq_hz / (sample_rate as f32);
-            let s = (ph.sin() * amp * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-            raw_i16.push(s);
-            if !mono {
+    let gen_sine_f32 =
+        |frames: usize, sample_rate: u32, freq_hz: f32, amp: f32, mono: bool| -> Vec<f32> {
+            let mut raw_i16 = Vec::with_capacity(frames * if mono { 1 } else { 2 });
+            for i in 0..frames {
+                let ph = (i as f32) * 2.0 * std::f32::consts::PI * freq_hz / (sample_rate as f32);
+                let s = (ph.sin() * amp * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
                 raw_i16.push(s);
+                if !mono {
+                    raw_i16.push(s);
+                }
             }
-        }
-        pcm_i16_to_stereo_f32(&raw_i16, if mono { 1 } else { 2 })
-    };
+            pcm_i16_to_stereo_f32(&raw_i16, if mono { 1 } else { 2 })
+        };
 
     // Goertzel single-bin magnitude probe at `target_hz` on interleaved stereo `i16` (Left channel):
     let probe_freq_power = |stereo_i16: &[i16], target_hz: f64| -> f64 {
@@ -222,13 +223,31 @@ fn test_phase2_mixer_all_four_route_combinations_clipping_limiter_mute_disconnec
     mix_both.push_system_stereo_f32(&sys_440, 0, false);
     mix_both.push_mic_stereo_f32(&mic_1000_mono_44k, 0, false);
     let chunks_both = mix_both.drain_ready_chunks(1_000_000, true, true);
-    let pcm_both: Vec<i16> = chunks_both.into_iter().flat_map(|c| c.samples_i16).collect();
+    let pcm_both: Vec<i16> = chunks_both
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
     assert!(pcm_both.len() >= 4_700 * 2);
-    assert!(probe_freq_power(&pcm_both, 440.0) > 0.15, "Missing 440 Hz game tone in mixed output");
-    assert!(probe_freq_power(&pcm_both, 1000.0) > 0.15, "Missing 1000 Hz mono mic tone in mixed output");
+    assert!(
+        probe_freq_power(&pcm_both, 440.0) > 0.15,
+        "Missing 440 Hz game tone in mixed output"
+    );
+    assert!(
+        probe_freq_power(&pcm_both, 1000.0) > 0.15,
+        "Missing 1000 Hz mono mic tone in mixed output"
+    );
     // Verify mono mic mapped symmetrically to both L and R:
-    let l_rms: f64 = pcm_both.iter().step_by(2).map(|&s| (s as f64).powi(2)).sum();
-    let r_rms: f64 = pcm_both.iter().skip(1).step_by(2).map(|&s| (s as f64).powi(2)).sum();
+    let l_rms: f64 = pcm_both
+        .iter()
+        .step_by(2)
+        .map(|&s| (s as f64).powi(2))
+        .sum();
+    let r_rms: f64 = pcm_both
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|&s| (s as f64).powi(2))
+        .sum();
     assert!(((l_rms - r_rms).abs() / l_rms.max(1.0)) < 0.01);
 
     // 3. Combination B: System Active + Mic Off:

@@ -41,6 +41,7 @@ fn make_display(
         target_id: hmon as u32,
         hdr_capable: true,
         hdr_active: false,
+        hdr_profile: None,
     }
 }
 

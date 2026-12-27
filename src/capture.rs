@@ -2,13 +2,13 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use crate::color::{HdrProfile, ToneMapper, pool_format};
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
-use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::{
@@ -23,24 +23,25 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
-    DXGI_ERROR_DEVICE_RESET, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows_core::{ HRESULT, IInspectable, Interface };
+use windows_core::{HRESULT, IInspectable, Interface};
 
 use crate::config::OutputPreset;
 use crate::display::{DisplayCandidate, compute_output_dimensions};
@@ -100,7 +101,10 @@ impl SlotLeaseTable {
     }
 
     /// Adds a concurrent read lease onto an already-populated slot (used for zero-blit static-screen duplicate submissions).
-    pub fn try_clone_read_lease(self: &Arc<Self>, existing: &Nv12SlotLease) -> Option<Nv12SlotLease> {
+    pub fn try_clone_read_lease(
+        self: &Arc<Self>,
+        existing: &Nv12SlotLease,
+    ) -> Option<Nv12SlotLease> {
         if self.active_epoch() != existing.epoch {
             return None;
         }
@@ -245,8 +249,7 @@ fn find_dxgi_adapter_for_monitor(
     fallback_luid: LUID,
 ) -> Result<(IDXGIAdapter1, LUID, String)> {
     unsafe {
-        let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1 failed")?;
 
         let mut first_hw_adapter: Option<(IDXGIAdapter1, LUID, String)> = None;
         let mut luid_match: Option<(IDXGIAdapter1, LUID, String)> = None;
@@ -316,52 +319,51 @@ pub fn create_d3d11_device_for_display(
         let mut context_opt: Option<ID3D11DeviceContext> = None;
         let mut actual_fl = D3D_FEATURE_LEVEL::default();
 
-        let (adapter_luid, adapter_name) =
-            if let Ok((adapter1, luid, name)) =
-                find_dxgi_adapter_for_monitor(target_hmonitor, fallback_luid)
-            {
-                let base_adapter: IDXGIAdapter = adapter1.cast()?;
+        let (adapter_luid, adapter_name) = if let Ok((adapter1, luid, name)) =
+            find_dxgi_adapter_for_monitor(target_hmonitor, fallback_luid)
+        {
+            let base_adapter: IDXGIAdapter = adapter1.cast()?;
+            D3D11CreateDevice(
+                &base_adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE(ptr::null_mut()),
+                flags,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                Some(&mut actual_fl),
+                Some(&mut context_opt),
+            )
+            .or_else(|_| {
                 D3D11CreateDevice(
                     &base_adapter,
                     D3D_DRIVER_TYPE_UNKNOWN,
                     HMODULE(ptr::null_mut()),
-                    flags,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&feature_levels),
                     D3D11_SDK_VERSION,
                     Some(&mut device_opt),
                     Some(&mut actual_fl),
                     Some(&mut context_opt),
                 )
-                .or_else(|_| {
-                    D3D11CreateDevice(
-                        &base_adapter,
-                        D3D_DRIVER_TYPE_UNKNOWN,
-                        HMODULE(ptr::null_mut()),
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&feature_levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device_opt),
-                        Some(&mut actual_fl),
-                        Some(&mut context_opt),
-                    )
-                })
-                .with_context(|| format!("D3D11CreateDevice failed on adapter '{name}'"))?;
-                (luid, name)
-            } else {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE(ptr::null_mut()),
-                    flags,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    Some(&mut actual_fl),
-                    Some(&mut context_opt),
-                )
-                .context("Hardware D3D11CreateDevice failed")?;
-                (LUID::default(), "Default Hardware Adapter".to_string())
-            };
+            })
+            .with_context(|| format!("D3D11CreateDevice failed on adapter '{name}'"))?;
+            (luid, name)
+        } else {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE(ptr::null_mut()),
+                flags,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                Some(&mut actual_fl),
+                Some(&mut context_opt),
+            )
+            .context("Hardware D3D11CreateDevice failed")?;
+            (LUID::default(), "Default Hardware Adapter".to_string())
+        };
 
         let device = device_opt.context("D3D11CreateDevice returned null device")?;
         let context = context_opt.context("D3D11CreateDevice returned null context")?;
@@ -396,6 +398,7 @@ struct GpuNv12Converter {
     video_context: ID3D11VideoContext,
     _enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    mapper: Option<ToneMapper>,
     staging_bgra: ID3D11Texture2D,
     input_view: ID3D11VideoProcessorInputView,
     nv12_slots: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
@@ -407,13 +410,14 @@ impl GpuNv12Converter {
     fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
-        in_width: u32,
-        in_height: u32,
+        source: (u32, u32),
+        profile: Option<HdrProfile>,
         out_width: u32,
         out_height: u32,
         fps: u32,
     ) -> Result<Self> {
         unsafe {
+            let (in_width, in_height) = source;
             let video_device: ID3D11VideoDevice = device
                 .cast()
                 .context("D3D11 device does not expose ID3D11VideoDevice")?;
@@ -570,6 +574,10 @@ impl GpuNv12Converter {
                 video_context,
                 _enumerator: enumerator,
                 processor,
+                mapper: profile
+                    .map(|p| ToneMapper::new(device, &staging_bgra, p))
+                    .transpose()
+                    .context("HDR unsupported: Direct2D tone mapping unavailable")?,
                 staging_bgra,
                 input_view,
                 nv12_slots,
@@ -582,11 +590,17 @@ impl GpuNv12Converter {
     fn blit_into_leased_slot(
         &self,
         context: &ID3D11DeviceContext,
-        src_bgra: &ID3D11Texture2D,
+        source: &ID3D11Texture2D,
         slot_idx: usize,
     ) -> Result<ID3D11Texture2D> {
         unsafe {
-            context.CopySubresourceRegion(&self.staging_bgra, 0, 0, 0, 0, src_bgra, 0, None);
+            if let Some(mapper) = &self.mapper {
+                mapper
+                    .draw(context, source)
+                    .context("HDR unsupported: Direct2D tone mapping failed")?;
+            } else {
+                context.CopySubresourceRegion(&self.staging_bgra, 0, 0, 0, 0, source, 0, None);
+            }
 
             let (nv12_tex, out_view) = &self.nv12_slots[slot_idx];
 
@@ -639,9 +653,7 @@ fn extract_d3d11_texture(surface: &IDirect3DSurface) -> Result<ID3D11Texture2D> 
 }
 
 fn is_device_lost_hr(hr: HRESULT) -> bool {
-    hr == DXGI_ERROR_DEVICE_REMOVED
-        || hr == DXGI_ERROR_DEVICE_RESET
-        || hr == DXGI_ERROR_DEVICE_HUNG
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG
 }
 
 /// Real-time GPU screen capturer bound to an explicitly resolved `DisplayCandidate` with leased NV12 slots.
@@ -649,6 +661,7 @@ pub struct GpuScreenCapturer {
     epoch: u64,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    adapter: Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter3>,
     winrt_device: IDirect3DDevice,
     item: GraphicsCaptureItem,
     closed_token: Option<i64>,
@@ -664,6 +677,7 @@ pub struct GpuScreenCapturer {
     fps: u32,
     lease_table: Arc<SlotLeaseTable>,
     gpu_converter: GpuNv12Converter,
+    profile: Option<HdrProfile>,
     /// Read-leased handle to the most recently converted NV12 slot so static scenes reuse it with zero blit and zero overwrite risk.
     cached_static_slot: Option<(Nv12SlotLease, i64)>,
 }
@@ -703,20 +717,27 @@ impl GpuScreenCapturer {
             let (out_width, out_height) =
                 compute_output_dimensions(src_width, src_height, output_preset)?;
 
+            let profile = if display.hdr_active {
+                Some(display.hdr_profile.context(
+                    "HDR unsupported: cannot verify DXGI peak or SDR white. Disable HDR and retry.",
+                )?)
+            } else {
+                None
+            };
             let item_closed = Arc::new(AtomicBool::new(false));
             let closed_flag = Arc::clone(&item_closed);
             let closed_token = item
-                .Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
-                    move |_, _| {
+                .Closed(
+                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
                         closed_flag.store(true, Ordering::Release);
                         Ok(())
-                    },
-                ))
+                    }),
+                )
                 .ok();
 
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                pool_format(profile.is_some()),
                 2,
                 raw_size,
             )
@@ -732,8 +753,8 @@ impl GpuScreenCapturer {
             let gpu_converter = GpuNv12Converter::new(
                 &device,
                 &context,
-                src_width,
-                src_height,
+                (src_width, src_height),
+                profile,
                 out_width,
                 out_height,
                 fps,
@@ -750,6 +771,7 @@ impl GpuScreenCapturer {
                 epoch,
                 device,
                 context,
+                adapter: dxgi_device.GetAdapter().and_then(|a| a.cast()).ok(),
                 winrt_device,
                 item,
                 closed_token,
@@ -765,11 +787,17 @@ impl GpuScreenCapturer {
                 fps,
                 lease_table,
                 gpu_converter,
+                profile,
                 cached_static_slot: None,
             })
         }
     }
 
+    pub fn gpu_usage(&self) -> Option<[u64; 2]> {
+        self.adapter
+            .as_ref()
+            .and_then(crate::diagnostics::gpu_usage)
+    }
     pub fn source_dimensions(&self) -> (u32, u32) {
         (self.src_width, self.src_height)
     }
@@ -809,7 +837,8 @@ impl GpuScreenCapturer {
                         break;
                     }
                     if is_device_lost_hr(hr) {
-                        let reason: HRESULT = unsafe { self.device.GetDeviceRemovedReason() }.into();
+                        let reason: HRESULT =
+                            unsafe { self.device.GetDeviceRemovedReason() }.into();
                         return Ok(AcquireFrameOutcome::DeviceLost {
                             hr,
                             reason_hr: reason,
@@ -852,7 +881,7 @@ impl GpuScreenCapturer {
                 self.frame_pool
                     .Recreate(
                         &self.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        pool_format(self.profile.is_some()),
                         2,
                         content_size,
                     )
@@ -864,8 +893,8 @@ impl GpuScreenCapturer {
                 self.gpu_converter = GpuNv12Converter::new(
                     &self.device,
                     &self.context,
-                    new_src_w,
-                    new_src_h,
+                    (new_src_w, new_src_h),
+                    self.profile,
                     self.out_width,
                     self.out_height,
                     self.fps,
@@ -887,6 +916,14 @@ impl GpuScreenCapturer {
 
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src_tex.GetDesc(&mut src_desc) };
+            let expected = if self.profile.is_some() {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            };
+            if src_desc.Format != expected || src_desc.SampleDesc.Count != 1 {
+                bail!("Unsupported WGC surface for current display color mode");
+            }
             if src_desc.Width != self.gpu_converter.in_width
                 || src_desc.Height != self.gpu_converter.in_height
             {
@@ -894,8 +931,8 @@ impl GpuScreenCapturer {
                 self.gpu_converter = GpuNv12Converter::new(
                     &self.device,
                     &self.context,
-                    src_desc.Width,
-                    src_desc.Height,
+                    (src_desc.Width, src_desc.Height),
+                    self.profile,
                     self.out_width,
                     self.out_height,
                     self.fps,
@@ -914,9 +951,9 @@ impl GpuScreenCapturer {
             };
 
             let slot_idx = write_lease.slot_idx();
-            let blit_res = self
-                .gpu_converter
-                .blit_into_leased_slot(&self.context, &src_tex, slot_idx);
+            let blit_res =
+                self.gpu_converter
+                    .blit_into_leased_slot(&self.context, &src_tex, slot_idx);
             frame_guard.close_now();
 
             match blit_res {

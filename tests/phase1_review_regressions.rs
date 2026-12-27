@@ -144,9 +144,9 @@ fn regression_p0_1_full_channel_audio_shutdown_without_deadlock() {
         let _ = done_tx.send(t0.elapsed());
     });
 
-    let elapsed = done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("P0-1 DEADLOCK: AudioCaptureController::shutdown_and_join hung with full event_tx!");
+    let elapsed = done_rx.recv_timeout(Duration::from_secs(2)).expect(
+        "P0-1 DEADLOCK: AudioCaptureController::shutdown_and_join hung with full event_tx!",
+    );
     joiner.join().unwrap();
     assert!(
         elapsed < Duration::from_millis(1500),
@@ -202,7 +202,10 @@ fn regression_p0_2_active_game_to_primary_unfreezes_capture_immediately() {
         "GameUnfocusedLastAvailable pause must transition back to Starting"
     );
     // Ring buffer is unfrozen (requiring a clean IDR) and immediately accepts the new epoch's IDR!
-    assert!(rb.lock().push_video_packet_epoch(1, pkt(45_000, 1.0, 0.5, true)));
+    assert!(
+        rb.lock()
+            .push_video_packet_epoch(1, pkt(45_000, 1.0, 0.5, true))
+    );
 
     // Also verify ActiveGame -> Specific transition:
     rb.lock().freeze_at_current_boundary();
@@ -221,7 +224,10 @@ fn regression_p0_2_active_game_to_primary_unfreezes_capture_immediately() {
     );
     assert!(frozen_unfocused_game.is_none());
     assert_eq!(current_phase, RuntimePhase::Starting);
-    assert!(rb.lock().push_video_packet_epoch(1, pkt(45_000, 1.5, 0.5, true)));
+    assert!(
+        rb.lock()
+            .push_video_packet_epoch(1, pkt(45_000, 1.5, 0.5, true))
+    );
 }
 
 // ============================================================================
@@ -397,7 +403,10 @@ fn regression_p1_5_tray_click_desktop_tail_preserves_gameplay_attribution() {
     rb.push_video_packet_epoch(1, pkt(15_000, 18.5, 0.5, false));
 
     assert_eq!(rb.snapshot().unwrap().game_name, "cyberpunk2077");
-    assert_eq!(rb.snapshot_tail(None, 5).unwrap().game_name, "cyberpunk2077");
+    assert_eq!(
+        rb.snapshot_tail(None, 5).unwrap().game_name,
+        "cyberpunk2077"
+    );
 
     // Pure desktop session (no game GOPs at all) still attributes to "Desktop":
     let mut desktop_rb = ReplayRingBuffer::new(30, 16 * MIB);
@@ -682,7 +691,10 @@ fn regression_r2_1_stale_buffered_audio_cannot_be_stamped_with_newer_privacy_rev
     // Pre-change audio is completely purged (`snapshot() == None`), and newly buffered post-transition
     // segments carry `effective_privacy_revision == 2` cleanly!
     rb.start_new_epoch_with_privacy(2, 2, Some(v_cfg()), Some(a_cfg_48k()), "eldenring");
-    assert!(rb.snapshot().is_none(), "Flushed ring must not retain pre-change audio");
+    assert!(
+        rb.snapshot().is_none(),
+        "Flushed ring must not retain pre-change audio"
+    );
     assert!(rb.push_video_packet_epoch(2, pkt(35_000, 0.0, 1.0, true)));
     for i in 0..50 {
         assert!(rb.push_audio_packet_epoch(2, pkt(384, (i as f64) * 0.020, 0.020, true)));
@@ -804,7 +816,7 @@ fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_au
     };
     let game_b_restarted_same_pid = EligibleGameWindow {
         hwnd_raw: 0x2003,
-        pid: 5200, // Recycled PID!
+        pid: 5200,                          // Recycled PID!
         create_time_100ns: 133_000_999_999, // New process creation timestamp!
         exe_stem: "baldursgate3".to_string(),
         game_name: "baldursgate3".to_string(),
@@ -835,7 +847,10 @@ fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_au
     );
     assert_eq!(rb.lock().current_game_name(), "eldenring");
     assert_eq!(active_id, Some(game_a.identity()));
-    assert!(d1.rebuild_epoch, "GameOnly must start epoch targeting Game A");
+    assert!(
+        d1.rebuild_epoch,
+        "GameOnly must start epoch targeting Game A"
+    );
 
     // Transient tray click (`TransientShellOrSelf`): must NOT relabel or rebuild audio!
     let d_tray = reconcile_foreground_game_poll(
@@ -873,7 +888,12 @@ fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_au
     assert_eq!(rb.lock().current_game_name(), "cyberpunk2077");
     assert_eq!(active_id, Some(game_b_same_mon.identity()));
     assert_eq!(
-        active_id.as_ref().unwrap().try_to_audio_target().unwrap().pid,
+        active_id
+            .as_ref()
+            .unwrap()
+            .try_to_audio_target()
+            .unwrap()
+            .pid,
         5200
     );
     assert_eq!(
@@ -913,7 +933,9 @@ fn regression_r2_3_same_monitor_game_switch_updates_attribution_and_game_only_au
 
     // 2. ActiveGame Mode on SAME monitor (77): Game A -> Game B after 750ms stability
     let rb_ag = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
-    rb_ag.lock().start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+    rb_ag
+        .lock()
+        .start_new_epoch(1, Some(v_cfg()), None, "eldenring");
     let mut tracker_ag = ActiveGameTracker::new();
     let mut active_id_ag = Some(game_a.identity());
     let mut frozen_ag = None;
@@ -1025,8 +1047,14 @@ fn regression_r2_4_benign_config_reload_keeps_delta_frames_and_forced_idr_fires_
         "Benign Primary config reload MUST NOT set awaiting_clean_idr!"
     );
     // Intermediate delta P-frames immediately after reload MUST be accepted with ZERO frame drops:
-    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.033, 0.016, false)));
-    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.050, 0.016, false)));
+    assert!(
+        rb.lock()
+            .push_video_packet_epoch(1, pkt(12_000, 0.033, 0.016, false))
+    );
+    assert!(
+        rb.lock()
+            .push_video_packet_epoch(1, pkt(12_000, 0.050, 0.016, false))
+    );
 
     // Benign config reload in `MonitorMode::Specific` (`restart_needed = false`) also preserves delta stream:
     let unfroze_specific = reconcile_monitor_mode_transition(
@@ -1040,7 +1068,10 @@ fn regression_r2_4_benign_config_reload_keeps_delta_frames_and_forced_idr_fires_
     );
     assert!(!unfroze_specific);
     assert!(!rb.lock().is_awaiting_clean_idr());
-    assert!(rb.lock().push_video_packet_epoch(1, pkt(12_000, 0.066, 0.016, false)));
+    assert!(
+        rb.lock()
+            .push_video_packet_epoch(1, pkt(12_000, 0.066, 0.016, false))
+    );
 
     // Conversely, when genuinely unfreezing from `ActiveGame`, `reconcile_monitor_mode_transition` returns `true`
     // AND `HardwareH264Encoder::request_keyframe()` triggers `CODECAPI_AVEncVideoForceKeyFrame`:
@@ -1086,14 +1117,18 @@ fn regression_r2_4_benign_config_reload_keeps_delta_frames_and_forced_idr_fires_
     if !got_idr {
         got_idr = enc.drain().unwrap().iter().any(|p| p.is_keyframe);
     }
-    assert!(got_idr, "Forced keyframe request must produce an IDR keyframe");
+    assert!(
+        got_idr,
+        "Forced keyframe request must produce an IDR keyframe"
+    );
 }
 
 // ============================================================================
 // Review-2 Fix #5: WM_NCCREATE SetWindowLongPtrW failure frees userdata with zero leak / zero double-free
 // ============================================================================
 #[test]
-fn regression_r2_5_wm_nccreate_setwindowlongptr_failure_frees_userdata_with_zero_leak_or_double_free() {
+fn regression_r2_5_wm_nccreate_setwindowlongptr_failure_frees_userdata_with_zero_leak_or_double_free()
+ {
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
         fn drop(&mut self) {
@@ -1180,7 +1215,8 @@ fn regression_r3_1_pinned_game_exit_never_falls_back_to_other_foreground_app_in_
     };
 
     let rb = Mutex::new(ReplayRingBuffer::new(60, 32 * MIB));
-    rb.lock().start_new_epoch(1, Some(v_cfg()), None, "eldenring");
+    rb.lock()
+        .start_new_epoch(1, Some(v_cfg()), None, "eldenring");
 
     let mut tracker = ActiveGameTracker::new();
     tracker.record_eligible_foreground(pinned_elden.clone());
@@ -1592,9 +1628,7 @@ fn regression_r4_1_pinned_active_game_and_game_only_never_thrashes_on_other_game
             &rb,
         );
         assert!(
-            !dec.rebuild_epoch
-                && !dec.request_keyframe
-                && !dec.unfreeze_same_monitor_active_game,
+            !dec.rebuild_epoch && !dec.request_keyframe && !dec.unfreeze_same_monitor_active_game,
             "Poll #{step}: non-matching game_b in game_exes MUST NOT trigger rebuild thrashing while game_a is pinned! Got {dec:?}"
         );
         assert!(tracker.accepted_game().is_none());
@@ -1673,7 +1707,10 @@ fn regression_r4_1_pinned_active_game_and_game_only_never_thrashes_on_other_game
                 |pid, ct| (pid, ct) == (game_a.pid, game_a.create_time_100ns),
             );
             assert_eq!(
-                resolved.game_target.as_ref().map(|t| (t.pid, t.exe_stem.as_str())),
+                resolved
+                    .game_target
+                    .as_ref()
+                    .map(|t| (t.pid, t.exe_stem.as_str())),
                 Some((game_a.pid, "game_a"))
             );
         }
@@ -1714,7 +1751,10 @@ fn regression_r4_1_pinned_active_game_and_game_only_never_thrashes_on_other_game
                 |pid, ct| (pid, ct) == (game_b.pid, game_b.create_time_100ns),
             );
             assert_eq!(
-                resolved.game_target.as_ref().map(|t| (t.pid, t.exe_stem.as_str())),
+                resolved
+                    .game_target
+                    .as_ref()
+                    .map(|t| (t.pid, t.exe_stem.as_str())),
                 Some((game_b.pid, "game_b"))
             );
         }
@@ -1729,7 +1769,8 @@ fn regression_r4_1_pinned_active_game_and_game_only_never_thrashes_on_other_game
 // Review-4 Fix #2 (P1): Do NOT reset recovery_attempt before end-to-end audio/AAC health is confirmed
 // ============================================================================
 #[test]
-fn regression_r4_2_persistent_encoder_failed_escalates_to_faulted_and_healthy_or_muted_runs_reset_recovery() {
+fn regression_r4_2_persistent_encoder_failed_escalates_to_faulted_and_healthy_or_muted_runs_reset_recovery()
+ {
     let t0 = Instant::now();
     let mut recovery_attempt: u32 = 0;
     let mut retry_after: Option<Instant> = None;
@@ -1879,7 +1920,8 @@ fn regression_r4_2_persistent_encoder_failed_escalates_to_faulted_and_healthy_or
 // Review-5 Fix #1 (P1): Unpinning clears accepted_game & blocks non-game_exes apps
 // ============================================================================
 #[test]
-fn regression_r5_1_unpinning_clears_accepted_game_and_blocks_non_game_exes_while_allowing_listed_game() {
+fn regression_r5_1_unpinning_clears_accepted_game_and_blocks_non_game_exes_while_allowing_listed_game()
+ {
     let configured_game_exes = vec!["eldenring".to_string()];
     let unlisted_pinned = EligibleGameWindow {
         hwnd_raw: 0x6100,
@@ -2107,6 +2149,7 @@ fn make_test_display(
         target_id: hmon as u32,
         hdr_capable: true,
         hdr_active,
+        hdr_profile: None,
     }
 }
 
@@ -2262,7 +2305,8 @@ fn regression_r5_2_automatic_wm_displaychange_vs_manual_refresh_displays() {
 // Review-6 Fix (P1): Single-pass .exe normalization prevents `game.exe.exe` spoofing `game.exe`
 // ============================================================================
 #[test]
-fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_distinguishes_entries() {
+fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_distinguishes_entries()
+ {
     let stem_real_lower = normalize_process_exe_stem(r"C:\Games\game.exe");
     let stem_real_upper = normalize_process_exe_stem(r"C:\Games\GAME.EXE");
     let stem_double_lower = normalize_process_exe_stem(r"C:\Spoof\game.exe.exe");
@@ -2289,8 +2333,16 @@ fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_d
     //    AND after `ClearPinnedGame` / unpinning in `ActiveGame` and `GameOnly`!
     // ------------------------------------------------------------------------
     let raw_allow_single = vec!["game.exe".to_string()];
-    assert!(is_exe_eligible_for_policy(&stem_real_lower, None, &raw_allow_single));
-    assert!(is_exe_eligible_for_policy(&stem_real_upper, None, &raw_allow_single));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_lower,
+        None,
+        &raw_allow_single
+    ));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_upper,
+        None,
+        &raw_allow_single
+    ));
     assert!(
         !is_exe_eligible_for_policy(&stem_double_lower, None, &raw_allow_single),
         "game.exe.exe MUST NOT match allowlist ['game.exe']!"
@@ -2539,8 +2591,16 @@ fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_d
     // 3. Bare `"game"` entry in `game_exes`: matches `"game.exe"` / `"GAME.EXE"` and rejects `"game.exe.exe"`
     // ------------------------------------------------------------------------
     let raw_bare = vec!["game".to_string()];
-    assert!(is_exe_eligible_for_policy(&stem_real_lower, None, &raw_bare));
-    assert!(is_exe_eligible_for_policy(&stem_real_upper, None, &raw_bare));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_lower,
+        None,
+        &raw_bare
+    ));
+    assert!(is_exe_eligible_for_policy(
+        &stem_real_upper,
+        None,
+        &raw_bare
+    ));
     assert!(
         !is_exe_eligible_for_policy(&stem_double_lower, None, &raw_bare),
         "Bare 'game' in game_exes MUST reject 'game.exe.exe'!"
@@ -2567,4 +2627,16 @@ fn regression_r6_single_pass_exe_normalization_rejects_double_exe_spoofing_and_d
         None,
         &cfg_bare.game_exes
     ));
+}
+
+#[test]
+fn hdr_white_slider_changes_active_display_fingerprint() {
+    use flashclip::color::HdrProfile;
+    let mut panel = make_test_display(1, "GDI", "PANEL", (0, 0, 2560, 1440), 500, true, true);
+    panel.hdr_profile = HdrProfile::new(1000., 2000);
+    let mut changed = panel.clone();
+    changed.hdr_profile = HdrProfile::new(1000., 2500);
+    assert!(!panel.same_topology_fingerprint(&changed));
+    changed.hdr_profile = None;
+    assert!(!panel.same_topology_fingerprint(&changed));
 }

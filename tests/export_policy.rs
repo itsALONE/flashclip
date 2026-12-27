@@ -132,13 +132,17 @@ fn test_synthetic_av_eos_variants_and_preroll_trim_transcode() {
     // Feed 2.4s of 440 Hz stereo sine tone (240 chunks of 10 ms = 480 frames each -> audio ends 0.6s BEFORE video = audio-first EOS!):
     let mut tone_chunk = vec![0i16; 480 * 2];
     for i in 0..480 {
-        let v = (((i as f32) * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 8000.0) as i16;
+        let v =
+            (((i as f32) * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0).sin() * 8000.0) as i16;
         tone_chunk[i * 2] = v;
         tone_chunk[i * 2 + 1] = v;
     }
     for c in 0..240i64 {
         let start_pts = c * 100_000;
-        for ap in a_enc.encode_grid_pcm(&tone_chunk, start_pts, 100_000).unwrap() {
+        for ap in a_enc
+            .encode_grid_pcm(&tone_chunk, start_pts, 100_000)
+            .unwrap()
+        {
             rb.push_audio_packet(ap);
         }
     }
@@ -175,8 +179,15 @@ fn test_synthetic_av_eos_variants_and_preroll_trim_transcode() {
     let cancelled_out = dir.join("cancelled.partial.mp4");
     let cancel_now = AtomicBool::new(true);
     assert!(
-        transcode_for_discord_range(&master_mp4, &cancelled_out, None, 3.0, None, Some(&cancel_now))
-            .is_err()
+        transcode_for_discord_range(
+            &master_mp4,
+            &cancelled_out,
+            None,
+            3.0,
+            None,
+            Some(&cancel_now)
+        )
+        .is_err()
     );
     assert!(!cancelled_out.exists());
 

@@ -19,14 +19,14 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK,
-    IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY,
-    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GWLP_USERDATA, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -74,7 +74,8 @@ impl SettingsChangeImpact {
         match self {
             Self::NoChanges => "No pending changes from active configuration.".to_string(),
             Self::LiveWithoutRestart => {
-                "Live apply: keeps current replay history running (zero capture restart).".to_string()
+                "Live apply: keeps current replay history running (zero capture restart)."
+                    .to_string()
             }
             Self::RestartsCapture { reasons, .. } => {
                 format!(
@@ -696,7 +697,10 @@ fn format_mbps_text(video_bitrate_bps: u32) -> String {
     }
 }
 
-fn build_monitor_options(displays: &[DisplayCandidate], cfg: &FlashClipConfig) -> Vec<MonitorOption> {
+fn build_monitor_options(
+    displays: &[DisplayCandidate],
+    cfg: &FlashClipConfig,
+) -> Vec<MonitorOption> {
     let mut opts = vec![
         MonitorOption {
             mode: MonitorMode::Primary,
@@ -770,9 +774,10 @@ fn build_mic_options(mics: &[MicEndpointCandidate], cfg: &FlashClipConfig) -> Ve
     }
 
     if !cfg.mic_endpoint_id.trim().is_empty()
-        && !opts
-            .iter()
-            .any(|o| o.endpoint_id.eq_ignore_ascii_case(cfg.mic_endpoint_id.trim()))
+        && !opts.iter().any(|o| {
+            o.endpoint_id
+                .eq_ignore_ascii_case(cfg.mic_endpoint_id.trim())
+        })
     {
         opts.push(MicOption {
             endpoint_id: cfg.mic_endpoint_id.trim().to_string(),
@@ -851,8 +856,12 @@ impl SettingsWindowUserData {
             ];
             for c in normal_ctrls {
                 if !c.0.is_null() {
-                    let _ =
-                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fnorm.0 as usize)), Some(LPARAM(1)));
+                    let _ = SendMessageW(
+                        c,
+                        WM_SETFONT,
+                        Some(WPARAM(fnorm.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
             }
             for c in [
@@ -863,8 +872,12 @@ impl SettingsWindowUserData {
                 ctrls.btn_ok,
             ] {
                 if !c.0.is_null() {
-                    let _ =
-                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fbold.0 as usize)), Some(LPARAM(1)));
+                    let _ = SendMessageW(
+                        c,
+                        WM_SETFONT,
+                        Some(WPARAM(fbold.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
             }
             if !old_norm.is_invalid() && !old_norm.0.is_null() {
@@ -883,15 +896,7 @@ impl SettingsWindowUserData {
 
             let mv = |ctrl: HWND, x: i32, y: i32, cw: i32, ch: i32| {
                 if !ctrl.0.is_null() {
-                    let _ = SetWindowPos(
-                        ctrl,
-                        None,
-                        x,
-                        y,
-                        cw,
-                        ch,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                    let _ = SetWindowPos(ctrl, None, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             };
 
@@ -1323,10 +1328,7 @@ impl SettingsWindowUserData {
                 }
 
                 if should_write(d.fps) {
-                    let fps_idx = fps_options
-                        .iter()
-                        .position(|&f| f == cfg.fps)
-                        .unwrap_or(1);
+                    let fps_idx = fps_options.iter().position(|&f| f == cfg.fps).unwrap_or(1);
                     let _ = SendMessageW(
                         ctrls.cmb_fps,
                         CB_SETCURSEL,
@@ -1409,7 +1411,10 @@ impl SettingsWindowUserData {
                 if should_write(d.mic_endpoint_id) {
                     let mic_idx = mic_options
                         .iter()
-                        .position(|m| m.endpoint_id.eq_ignore_ascii_case(cfg.mic_endpoint_id.trim()))
+                        .position(|m| {
+                            m.endpoint_id
+                                .eq_ignore_ascii_case(cfg.mic_endpoint_id.trim())
+                        })
                         .unwrap_or(0);
                     let _ = SendMessageW(
                         ctrls.cmb_mic_device,
@@ -1474,8 +1479,13 @@ impl SettingsWindowUserData {
                 )
             };
 
-            let mon_sel =
-                SendMessageW(ctrls.cmb_monitor, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+            let mon_sel = SendMessageW(
+                ctrls.cmb_monitor,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
             if let Some(opt) = monitor_options.get(mon_sel.max(0) as usize) {
                 draft.monitor_mode = opt.mode;
                 if opt.mode == MonitorMode::Specific {
@@ -1485,16 +1495,26 @@ impl SettingsWindowUserData {
                 }
             }
 
-            let preset_sel =
-                SendMessageW(ctrls.cmb_preset, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+            let preset_sel = SendMessageW(
+                ctrls.cmb_preset,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
             draft.output_preset = match preset_sel {
                 1 => OutputPreset::Fit1080p,
                 2 => OutputPreset::Fit720p,
                 _ => OutputPreset::Native,
             };
 
-            let fps_sel =
-                SendMessageW(ctrls.cmb_fps, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+            let fps_sel = SendMessageW(
+                ctrls.cmb_fps,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
             if let Some(&fps) = fps_options.get(fps_sel.max(0) as usize) {
                 draft.fps = fps;
             }
@@ -1828,9 +1848,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             )
                             .0;
                             if let Some(&secs) = BUFFER_PRESET_SECS.get(sel.max(0) as usize) {
-                                let _sup = SuppressNotificationsGuard::enter(
-                                    &ud.suppress_notifications,
-                                );
+                                let _sup =
+                                    SuppressNotificationsGuard::enter(&ud.suppress_notifications);
                                 set_ctrl_text(ctrls.edt_buf_secs, &secs.to_string());
                             }
                             ud.refresh_live_preview();
@@ -1997,9 +2016,8 @@ unsafe extern "system" fn settings_wnd_proc(
                             ud.mark_dirty(|d| d.video_bitrate = true);
                             let mbps = (fit_bps as f64) / 1_000_000.0;
                             {
-                                let _sup = SuppressNotificationsGuard::enter(
-                                    &ud.suppress_notifications,
-                                );
+                                let _sup =
+                                    SuppressNotificationsGuard::enter(&ud.suppress_notifications);
                                 set_ctrl_text(ctrls.edt_vbps_mbps, &format!("{mbps:.1}"));
                             }
                             ud.refresh_live_preview();
@@ -2221,8 +2239,12 @@ impl SettingsWindow {
                 let mut ctrls = SettingsControls::default();
 
                 // 1. Capture controls (strictly ordered for clean Tab navigation):
-                ctrls.grp_capture =
-                    mk(w!("BUTTON"), w!("Capture"), WINDOW_STYLE(BS_GROUPBOX as u32), 0)?;
+                ctrls.grp_capture = mk(
+                    w!("BUTTON"),
+                    w!("Capture"),
+                    WINDOW_STYLE(BS_GROUPBOX as u32),
+                    0,
+                )?;
                 ctrls.lbl_monitor = mk(w!("STATIC"), w!("Monitor Source:"), WINDOW_STYLE(0), 0)?;
                 ctrls.cmb_monitor = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_MONITOR)?;
                 ctrls.lbl_preset = mk(w!("STATIC"), w!("Output Size:"), WINDOW_STYLE(0), 0)?;
@@ -2231,8 +2253,12 @@ impl SettingsWindow {
                 ctrls.cmb_fps = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_FPS)?;
                 ctrls.lbl_vbps = mk(w!("STATIC"), w!("Video Mbps:"), WINDOW_STYLE(0), 0)?;
                 ctrls.edt_vbps_mbps = mk(w!("EDIT"), w!("14"), edt_style, IDC_EDT_VBPS_MBPS)?;
-                ctrls.chk_cursor =
-                    mk(w!("BUTTON"), w!("Capture Mouse Cursor"), chk_style, IDC_CHK_CURSOR)?;
+                ctrls.chk_cursor = mk(
+                    w!("BUTTON"),
+                    w!("Capture Mouse Cursor"),
+                    chk_style,
+                    IDC_CHK_CURSOR,
+                )?;
 
                 // 2. Replay & Memory controls:
                 ctrls.grp_memory = mk(

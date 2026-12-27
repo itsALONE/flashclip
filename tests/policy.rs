@@ -94,7 +94,10 @@ exclude_discord_audio = false
     assert!(r2.migrated_from_v1);
     assert_eq!(c2.ram_mode, RamMode::Fixed);
     assert_eq!(c2.max_ram_mib, 200);
-    assert!(c2.quick_hotkey.is_empty(), "Quick hotkey must remain unbound when legacy auto-compress was off");
+    assert!(
+        c2.quick_hotkey.is_empty(),
+        "Quick hotkey must remain unbound when legacy auto-compress was off"
+    );
     assert_eq!(c2.full_hotkey, "F9");
     assert_eq!(c2.full_alias_hotkey, "Alt+F10");
     assert_eq!(c2.audio_mode, AudioMode::IncludeAll);
@@ -103,7 +106,9 @@ exclude_discord_audio = false
 #[test]
 fn test_malformed_unknown_schema_and_duplicate_hotkeys_rejected() {
     assert!(FlashClipConfig::parse_and_migrate_str("not valid toml === [").is_err());
-    assert!(FlashClipConfig::parse_and_migrate_str("schema_version = 99\nbuffer_seconds = 45").is_err());
+    assert!(
+        FlashClipConfig::parse_and_migrate_str("schema_version = 99\nbuffer_seconds = 45").is_err()
+    );
 
     let dup_hk = r#"
 schema_version = 2
@@ -121,7 +126,10 @@ fn test_utf8_titles_and_reserved_dos_basenames() {
     assert_eq!(sanitize_game_name("CON.txt"), "Game_CON.txt");
     assert_eq!(sanitize_game_name("aux.mp4"), "Game_aux.mp4");
     assert_eq!(sanitize_game_name("COM\u{00b9}.exe"), "Game_COM\u{00b9}");
-    assert_eq!(sanitize_game_name(r"C:\Program Files\Discord\Discord.exe"), "Discord");
+    assert_eq!(
+        sanitize_game_name(r"C:\Program Files\Discord\Discord.exe"),
+        "Discord"
+    );
 }
 
 #[test]

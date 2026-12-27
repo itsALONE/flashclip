@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use crossbeam_channel::{Receiver, Sender, bounded};
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows_core::HSTRING;
 
@@ -22,9 +24,7 @@ use crate::runtime::{
     AppMfGuard, ClipboardStatus, ComThreadGuard, SaveErrorReport, SaveKind, SaveOutcome, UiEvent,
     next_export_job_id,
 };
-use crate::transcoder::{
-    is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
-};
+use crate::transcoder::{is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range};
 
 static SAVE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -163,11 +163,8 @@ where
                 return TempCleanupOutcome::AlreadyAbsent;
             }
             Err(e) => {
-                last_err_msg = format!(
-                    "{e} (kind={:?}, os_error={:?})",
-                    e.kind(),
-                    e.raw_os_error()
-                );
+                last_err_msg =
+                    format!("{e} (kind={:?}, os_error={:?})", e.kind(), e.raw_os_error());
                 if attempt < attempts && !retry_delay.is_zero() {
                     thread::sleep(retry_delay);
                 }
@@ -338,7 +335,10 @@ pub fn execute_save_job_with_id(
 
     match job.kind {
         SaveKind::FullReplay => {
-            check_disk_space_available(&game_dir, (job.snapshot.total_payload_bytes as u64) + 4_000_000)?;
+            check_disk_space_available(
+                &game_dir,
+                (job.snapshot.total_payload_bytes as u64) + 4_000_000,
+            )?;
             let partial_guard = TempFileGuard::new(allocate_unique_partial_path(&game_dir, "full"));
 
             mux_snapshot_streaming_to_mp4(job.snapshot, partial_guard.path(), cancel_flag)
@@ -383,7 +383,8 @@ pub fn execute_save_job_with_id(
             let est_bytes = (job.snapshot.total_payload_bytes as u64) + 12_000_000;
 
             check_disk_space_available(&game_dir, est_bytes)?;
-            let src_guard = TempFileGuard::new(allocate_unique_partial_path(&game_dir, "quick_src"));
+            let src_guard =
+                TempFileGuard::new(allocate_unique_partial_path(&game_dir, "quick_src"));
 
             // 1. Stream-copy short tail intermediate AND immediately drop `job.snapshot` so zero RAM blocks stay pinned during transcode!
             mux_snapshot_streaming_to_mp4(job.snapshot, src_guard.path(), cancel_flag)
@@ -601,8 +602,8 @@ pub fn execute_trim_job_with_id(
 
     ensure_export_not_cancelled(cancel_flag)?;
 
-    let d_probe = probe_mp4_file(trim_guard.path())
-        .context("Trimmed Discord MP4 verification failed")?;
+    let d_probe =
+        probe_mp4_file(trim_guard.path()).context("Trimmed Discord MP4 verification failed")?;
 
     if !is_valid_discord_file_size(d_probe.file_bytes) {
         bail!(

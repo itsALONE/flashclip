@@ -139,6 +139,39 @@ impl Drop for OwnedHGlobal {
     }
 }
 
+/// Explicit tray action. Only the allow-listed report can be copied here.
+pub fn copy_diagnostics(owner: HWND, status: &crate::runtime::RuntimeStatusSnapshot) -> Result<()> {
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+    if owner.0.is_null() {
+        bail!("Missing clipboard owner");
+    }
+    let sequence = capture_clipboard_sequence();
+    let data: Vec<u16> = crate::diagnostics::report(Some(status))
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        let mut memory =
+            OwnedHGlobal::new(GlobalAlloc(GMEM_MOVEABLE, data.len() * size_of::<u16>())?);
+        let dst = GlobalLock(memory.raw()).cast::<u16>();
+        if dst.is_null() {
+            bail!("Cannot lock clipboard allocation");
+        }
+        ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        let _ = GlobalUnlock(memory.raw());
+        open_clipboard_with_retry(Some(owner))?;
+        let _close = ClipboardCloseGuard;
+        if sequence == 0 || capture_clipboard_sequence() != sequence {
+            bail!("Clipboard changed");
+        }
+        EmptyClipboard()?;
+        SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.raw().0)))?;
+        memory.disarm();
+    }
+    Ok(())
+}
+
 struct ClipboardCloseGuard;
 
 impl Drop for ClipboardCloseGuard {

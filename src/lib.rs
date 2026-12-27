@@ -2,8 +2,10 @@ pub mod audio;
 pub mod budget;
 pub mod capture;
 pub mod clipboard;
+pub mod color;
 pub mod config;
 pub mod control_window;
+pub mod diagnostics;
 pub mod display;
 pub mod encoder;
 pub mod mixer;
@@ -41,9 +43,7 @@ use crate::audio::{
 use crate::budget::{
     BudgetTracker, ReplayBudgetPlan, SystemMemorySnapshot, plan_replay_budget, probe_system_memory,
 };
-use crate::capture::{
-    AcquireFrameOutcome, GpuScreenCapturer, create_d3d11_device_for_display,
-};
+use crate::capture::{AcquireFrameOutcome, GpuScreenCapturer, create_d3d11_device_for_display};
 use crate::clipboard::{copy_file_to_clipboard_hdrop, play_confirmation_chime};
 use crate::config::{AudioMode, FlashClipConfig, MonitorMode};
 use crate::control_window::UiWakeHandle;
@@ -60,9 +60,7 @@ use crate::runtime::{
     RuntimeStatusSnapshot, SaveKind, SaveOutcome, SupervisorCmd, UiEvent, WinRtThreadGuard,
 };
 use crate::save::{SaveJob, SaveWorker, TrimExportJob, execute_save_job};
-use crate::startup::{
-    IdleTransition, evaluate_idle_auto_pause_for_phase, query_system_idle_ms,
-};
+use crate::startup::{IdleTransition, evaluate_idle_auto_pause_for_phase, query_system_idle_ms};
 use crate::timeline::{EpochTimeline, VideoTickDecision, qpc_now_hns};
 use crate::transcoder::DiscordTranscodePlan;
 
@@ -71,8 +69,7 @@ const DISPLAY_DEBOUNCE_DURATION: Duration = Duration::from_millis(250);
 const MEMORY_PRESSURE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const RECOVERY_BACKOFF_MS: &[u64] = &[250, 1_000, 2_000, 4_000, 10_000];
 pub const MAX_RECOVERY_ATTEMPTS: u32 = 8;
-pub const EPOCH_EXHAUSTED_FAULT_MSG: &str =
-    "Capture epoch counter exhausted; restart FlashClip";
+pub const EPOCH_EXHAUSTED_FAULT_MSG: &str = "Capture epoch counter exhausted; restart FlashClip";
 
 /// A manual refresh also requests recovery, so it must not outlive an exhaustion fault.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -189,17 +186,15 @@ pub fn fault_on_epoch_exhaustion<P: ActiveCapturePipeline>(
         retiring_tracker.record_retiring_epoch(live_worker_ep);
     }
     if epoch != 0
-        && (pipe_ep != 0
-            || live_worker_ep != 0
-            || retiring_tracker.has_unbound_retiring_epochs())
+        && (pipe_ep != 0 || live_worker_ep != 0 || retiring_tracker.has_unbound_retiring_epochs())
     {
         retiring_tracker.record_retiring_epoch(epoch);
     }
     let stop_res = audio_ctrl.stop_stream_and_wait(reset_audio_privacy, stop_wait_timeout);
     retiring_tracker.bind_pending_stop_fence(stop_res.fence_seq());
 
-    let confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     let drained = audio_ctrl.drain_control_events();
     let mut max_new_privacy_seq: Option<u64> = None;
     for ev in &drained {
@@ -226,13 +221,7 @@ pub fn fault_on_epoch_exhaustion<P: ActiveCapturePipeline>(
         *active_privacy_revision = privacy_gate.advance_past(*active_privacy_revision);
         {
             let mut rb = ring_buffer.lock();
-            rb.start_new_epoch_with_privacy(
-                epoch,
-                *active_privacy_revision,
-                None,
-                None,
-                "Desktop",
-            );
+            rb.start_new_epoch_with_privacy(epoch, *active_privacy_revision, None, None, "Desktop");
             rb.set_paused(true);
         }
         let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
@@ -528,6 +517,9 @@ struct LivePipeline {
     origin_sent_to_audio: bool,
     started_at: Instant,
     last_reactive_idr_request: Option<Instant>,
+    frames: diagnostics::FrameStats,
+    last_fresh_qpc: Option<i64>,
+    last_idr_pts: Option<i64>,
     encoded_frames_window: u32,
     fps_window_start: Instant,
     measured_fps: f32,
@@ -535,6 +527,14 @@ struct LivePipeline {
 }
 
 impl LivePipeline {
+    fn record_frame(&mut self, duplicate: bool, qpc: i64) {
+        if duplicate {
+            self.frames.duplicates += 1;
+        } else {
+            self.frames.fresh += 1;
+            self.last_fresh_qpc = Some(qpc);
+        }
+    }
     fn request_immediate_idr(&mut self) {
         self.video_encoder.request_keyframe();
         self.last_reactive_idr_request = Some(Instant::now());
@@ -711,7 +711,8 @@ pub fn reconcile_display_refresh(
             .iter()
             .any(|d| d.same_topology_fingerprint(active))
     });
-    let topology_changed = active_changed || !display_topology_matches(prev_displays, &fresh_displays);
+    let topology_changed =
+        active_changed || !display_topology_matches(prev_displays, &fresh_displays);
     *prev_displays = fresh_displays;
 
     if manual {
@@ -830,11 +831,7 @@ where
         if !cand.is_verified() {
             return false;
         }
-        if !is_exe_eligible_for_policy(
-            &cand.exe_stem,
-            pin_opt.as_deref(),
-            configured_game_exes,
-        ) {
+        if !is_exe_eligible_for_policy(&cand.exe_stem, pin_opt.as_deref(), configured_game_exes) {
             return false;
         }
         is_alive(cand.pid, cand.create_time_100ns)
@@ -1115,13 +1112,7 @@ pub fn try_apply_privacy_boundary_epoch_reset(
     while audio_pkt_rx.try_recv().is_ok() {}
     {
         let mut rb = ring_buffer.lock();
-        rb.start_new_epoch_with_privacy(
-            *epoch,
-            *active_privacy_revision,
-            None,
-            None,
-            "Desktop",
-        );
+        rb.start_new_epoch_with_privacy(*epoch, *active_privacy_revision, None, None, "Desktop");
         if advance_res.is_err() {
             rb.set_paused(true);
         }
@@ -1745,8 +1736,8 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
     let live_worker_epoch = audio_ctrl.command_mailbox().active_epoch();
     // Snapshot fences ALREADY confirmed BEFORE draining `first_batch` so happens-before guarantees
     // any `EncoderFailed` emitted before fence completion is included in `first_batch`:
-    let pre_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let pre_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     let first_out = process_drained_audio_control_batch_with_confirmed_fences(
         audio_ctrl.drain_control_events(),
         &pre_confirmed_fences,
@@ -1781,8 +1772,8 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
     retiring_tracker.bind_pending_stop_fence(wait_res.fence_seq());
 
     // Snapshot fences confirmed BEFORE the post-stop drain runs (never clearing timed-out fences!):
-    let mut post_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let mut post_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     for fseq in pre_confirmed_fences {
         if !post_confirmed_fences.contains(&fseq) {
             post_confirmed_fences.push(fseq);
@@ -1902,8 +1893,8 @@ pub fn execute_privacy_teardown_preserving_control_events(
     wake: Option<&UiWakeHandle>,
     stop_wait_timeout: Duration,
 ) -> bool {
-    let pre_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let pre_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     let pre_stop_events = audio_ctrl.drain_control_events();
     retiring_tracker.observe_privacy_events_already_flushed(&pre_stop_events);
     let pre_out = if !pre_stop_events.is_empty() || !pre_confirmed_fences.is_empty() {
@@ -1939,8 +1930,8 @@ pub fn execute_privacy_teardown_preserving_control_events(
     *active_privacy_revision = privacy_gate.advance_past(*active_privacy_revision);
     let epoch_exhausted_err = advance_epoch(epoch).err();
 
-    let mut post_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let mut post_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     for fseq in &pre_confirmed_fences {
         if !post_confirmed_fences.contains(fseq) {
             post_confirmed_fences.push(*fseq);
@@ -1981,13 +1972,7 @@ pub fn execute_privacy_teardown_preserving_control_events(
     while audio_pkt_rx.try_recv().is_ok() {}
     {
         let mut rb = ring_buffer.lock();
-        rb.start_new_epoch_with_privacy(
-            *epoch,
-            *active_privacy_revision,
-            None,
-            None,
-            "Desktop",
-        );
+        rb.start_new_epoch_with_privacy(*epoch, *active_privacy_revision, None, None, "Desktop");
         rb.set_paused(set_ring_paused || epoch_exhausted_err.is_some());
     }
     let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
@@ -2053,8 +2038,8 @@ pub fn retire_departing_audio_epoch_for_rebuild(
     stop_wait_timeout: Duration,
 ) -> AudioControlBatchOutcome {
     let live_worker_epoch = audio_ctrl.command_mailbox().active_epoch();
-    let pre_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let pre_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     let pre_events = audio_ctrl.drain_control_events();
     let pre_out = if !pre_events.is_empty() || !pre_confirmed_fences.is_empty() {
         process_drained_audio_control_batch_with_confirmed_fences(
@@ -2093,8 +2078,8 @@ pub fn retire_departing_audio_epoch_for_rebuild(
     let stop_res = audio_ctrl.stop_stream_and_wait(pre_out.stop_reset_privacy, stop_wait_timeout);
     retiring_tracker.bind_pending_stop_fence(stop_res.fence_seq());
 
-    let mut post_confirmed_fences = retiring_tracker
-        .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
+    let mut post_confirmed_fences =
+        retiring_tracker.collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
     for fseq in pre_confirmed_fences {
         if !post_confirmed_fences.contains(&fseq) {
             post_confirmed_fences.push(fseq);
@@ -2137,8 +2122,7 @@ pub fn retire_departing_audio_epoch_for_rebuild(
         audio_ctrl.prune_stale_failures_below(retiring_tracker.min_relevant_epoch(*epoch));
     }
 
-    let encoder_failed_handled =
-        pre_out.encoder_failed_handled || post_out.encoder_failed_handled;
+    let encoder_failed_handled = pre_out.encoder_failed_handled || post_out.encoder_failed_handled;
     AudioControlBatchOutcome {
         retire_pipeline: true,
         stop_audio_stream: false,
@@ -2484,12 +2468,7 @@ pub fn handle_supervisor_resume_command(
                 );
                 // Keep all unconfirmed `retiring_spans` (and `counted_failed_epochs >= oldest_unconfirmed_min_epoch`)
                 // intact until their stop fence is confirmed + drained!
-                reset_phase_for_retry(
-                    current_phase,
-                    recovery_attempt,
-                    retry_after,
-                    last_error,
-                );
+                reset_phase_for_retry(current_phase, recovery_attempt, retry_after, last_error);
                 return true;
             }
             *retry_after = None;
@@ -3063,7 +3042,9 @@ pub fn handle_supervisor_pin_current_game_command<P: ActiveCapturePipeline>(
     }
     if pinned_opt.is_some() {
         reset_phase_for_retry(current_phase, recovery_attempt, retry_after, last_error);
-        if monitor_mode == MonitorMode::ActiveGame || audio_mode == AudioMode::GameOnly || was_faulted
+        if monitor_mode == MonitorMode::ActiveGame
+            || audio_mode == AudioMode::GameOnly
+            || was_faulted
         {
             *force_rebuild = true;
         }
@@ -3277,6 +3258,7 @@ fn run_supervisor_loop(
     let mut recovery_attempt: u32 = 0;
     let mut retry_after: Option<Instant> = None;
     let mut deferred_refresh = DeferredDisplayRefresh::None;
+    let mut last_color_check = Instant::now();
     let mut last_game_poll = Instant::now() - Duration::from_secs(1);
     let mut last_idle_check = Instant::now();
     let mut last_mem_check = Instant::now();
@@ -3307,8 +3289,7 @@ fn run_supervisor_loop(
                     let mix_params_changed = (cfg.system_gain - new_cfg.system_gain).abs() > 1e-5
                         || (cfg.mic_gain - new_cfg.mic_gain).abs() > 1e-5
                         || cfg.mic_muted != new_cfg.mic_muted;
-                    let entered_already_faulted =
-                        matches!(current_phase, RuntimePhase::Faulted(_));
+                    let entered_already_faulted = matches!(current_phase, RuntimePhase::Faulted(_));
                     cfg = new_cfg;
 
                     let unfroze_needs_idr = reconcile_monitor_mode_transition(
@@ -3483,8 +3464,7 @@ fn run_supervisor_loop(
                     );
                 }
                 SupervisorCmd::Resume(reason) => {
-                    let was_all_paused_before =
-                        manual_paused || session_locked || system_suspended;
+                    let was_all_paused_before = manual_paused || session_locked || system_suspended;
                     let should_rebuild = handle_supervisor_resume_command(
                         reason,
                         &mut manual_paused,
@@ -3510,7 +3490,10 @@ fn run_supervisor_loop(
                         wake.as_ref(),
                         Duration::from_millis(250),
                     );
-                    if was_all_paused_before && !manual_paused && !session_locked && !system_suspended
+                    if was_all_paused_before
+                        && !manual_paused
+                        && !session_locked
+                        && !system_suspended
                     {
                         displays = enumerate_displays();
                         let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(displays.clone()));
@@ -3814,7 +3797,15 @@ fn run_supervisor_loop(
         }
 
         // 2. Debounced display topology refresh (`WM_DISPLAYCHANGE` vs manual `RefreshDisplays`):
+        // Windows can change Advanced Color or SDR white without a resolution broadcast.
+        if pipeline_opt.is_some()
+            && last_color_check.elapsed() >= Duration::from_secs(5)
+            && deferred_refresh == DeferredDisplayRefresh::None
+        {
+            deferred_refresh = DeferredDisplayRefresh::Automatic(Instant::now());
+        }
         if let Some(user_refresh) = deferred_refresh.take_due(Instant::now(), &current_phase) {
+            last_color_check = Instant::now();
             let fresh_displays = enumerate_displays();
             let active_disp_ref = pipeline_opt.as_ref().map(|p| &p.display);
 
@@ -4197,8 +4188,9 @@ fn run_supervisor_loop(
                         save_worker.request_cancel_active();
                     }
                     if next_epoch_opt.is_some() {
-                    let (initial_game_name, bound_identity_opt) =
-                        if cfg.monitor_mode == MonitorMode::ActiveGame {
+                        let (initial_game_name, bound_identity_opt) = if cfg.monitor_mode
+                            == MonitorMode::ActiveGame
+                        {
                             let id = game_tracker
                                 .accepted_game()
                                 .filter(|g| {
@@ -4262,68 +4254,66 @@ fn run_supervisor_loop(
                             ("Desktop".to_string(), None)
                         };
 
-                    // Fail-closed GameOnly audio target resolution enforcing both `pinned_exe_stem` and `cfg.game_exes`:
-                    let resolved_audio = resolve_epoch_game_audio_target_for_policy(
-                        game_tracker.pinned_exe_stem(),
-                        &cfg.game_exes,
-                        &mut active_game_identity,
-                        bound_identity_opt.as_ref(),
-                        game_tracker.last_seen_eligible(),
-                        is_process_still_alive_with_creation_time,
-                    );
+                        // Fail-closed GameOnly audio target resolution enforcing both `pinned_exe_stem` and `cfg.game_exes`:
+                        let resolved_audio = resolve_epoch_game_audio_target_for_policy(
+                            game_tracker.pinned_exe_stem(),
+                            &cfg.game_exes,
+                            &mut active_game_identity,
+                            bound_identity_opt.as_ref(),
+                            game_tracker.last_seen_eligible(),
+                            is_process_still_alive_with_creation_time,
+                        );
 
-                    match build_epoch_pipeline(
-                        epoch,
-                        &target_disp,
-                        bound_identity_opt,
-                        &cfg,
-                    ) {
-                        Ok(mut pipe) => {
-                            let vcfg = pipe.video_encoder.video_codec_config();
-                            {
-                                let mut rb = ring_buffer.lock();
-                                rb.start_new_epoch_with_privacy(
+                        match build_epoch_pipeline(epoch, &target_disp, bound_identity_opt, &cfg) {
+                            Ok(mut pipe) => {
+                                let vcfg = pipe.video_encoder.video_codec_config();
+                                {
+                                    let mut rb = ring_buffer.lock();
+                                    rb.start_new_epoch_with_privacy(
+                                        epoch,
+                                        active_privacy_revision,
+                                        Some(vcfg),
+                                        None,
+                                        &initial_game_name,
+                                    );
+                                    rb.set_paused(false);
+                                }
+                                audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
                                     epoch,
-                                    active_privacy_revision,
-                                    Some(vcfg),
-                                    None,
-                                    &initial_game_name,
-                                );
-                                rb.set_paused(false);
+                                    mode: cfg.audio_mode,
+                                    bitrate_bps: cfg.audio_bitrate_bps,
+                                    game_target: resolved_audio.game_target,
+                                    pinned_exe_stem: resolved_audio.pinned_exe_stem,
+                                    mic: MicSessionSpec {
+                                        enabled: cfg.mic_enabled,
+                                        muted: cfg.mic_muted,
+                                        endpoint_id: cfg.mic_endpoint_id.clone(),
+                                        system_gain: cfg.system_gain,
+                                        mic_gain: cfg.mic_gain,
+                                    },
+                                });
+                                pipe.request_immediate_idr();
+                                current_phase = RuntimePhase::Warming;
+                                // Do NOT reset `recovery_attempt = 0` yet! `EpochHealthGate` resets `recovery_attempt`
+                                // only after BOTH video IDR and expected audio/AAC health survive `EPOCH_HEALTH_STABILITY_WINDOW`!
+                                epoch_health_opt = Some(EpochHealthGate::new(
+                                    epoch,
+                                    cfg.audio_mode,
+                                    Instant::now(),
+                                ));
+                                pipeline_opt = Some(pipe);
                             }
-                            audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
-                                epoch,
-                                mode: cfg.audio_mode,
-                                bitrate_bps: cfg.audio_bitrate_bps,
-                                game_target: resolved_audio.game_target,
-                                pinned_exe_stem: resolved_audio.pinned_exe_stem,
-                                mic: MicSessionSpec {
-                                    enabled: cfg.mic_enabled,
-                                    muted: cfg.mic_muted,
-                                    endpoint_id: cfg.mic_endpoint_id.clone(),
-                                    system_gain: cfg.system_gain,
-                                    mic_gain: cfg.mic_gain,
-                                },
-                            });
-                            pipe.request_immediate_idr();
-                            current_phase = RuntimePhase::Warming;
-                            // Do NOT reset `recovery_attempt = 0` yet! `EpochHealthGate` resets `recovery_attempt`
-                            // only after BOTH video IDR and expected audio/AAC health survive `EPOCH_HEALTH_STABILITY_WINDOW`!
-                            epoch_health_opt =
-                                Some(EpochHealthGate::new(epoch, cfg.audio_mode, Instant::now()));
-                            pipeline_opt = Some(pipe);
+                            Err(e) => {
+                                epoch_health_opt = None;
+                                schedule_pipeline_recovery(
+                                    format!("{e:#}"),
+                                    &mut recovery_attempt,
+                                    &mut retry_after,
+                                    &mut current_phase,
+                                    &mut last_error,
+                                );
+                            }
                         }
-                        Err(e) => {
-                            epoch_health_opt = None;
-                            schedule_pipeline_recovery(
-                                format!("{e:#}"),
-                                &mut recovery_attempt,
-                                &mut retry_after,
-                                &mut current_phase,
-                                &mut last_error,
-                            );
-                        }
-                    }
                     }
                 }
             }
@@ -4370,7 +4360,8 @@ fn run_supervisor_loop(
                     if let Some((grace_start, _)) = pipe.focus_grace_started {
                         if grace_start.elapsed() >= ACTIVE_GAME_GRACE_DURATION {
                             // 2-second grace expired: close GPU & audio capture resources while PRESERVING frozen gameplay history in RAM!
-                            let saved_game_label = ring_buffer.lock().current_game_name().to_string();
+                            let saved_game_label =
+                                ring_buffer.lock().current_game_name().to_string();
                             keep_pipe = false;
                             epoch_health_opt = None;
                             game_tracker.clear_accepted();
@@ -4382,11 +4373,10 @@ fn run_supervisor_loop(
                                 );
                             }
                             frozen_unfocused_game = Some(saved_game_label.clone());
-                            current_phase = RuntimePhase::Paused(
-                                PauseReason::GameUnfocusedLastAvailable {
+                            current_phase =
+                                RuntimePhase::Paused(PauseReason::GameUnfocusedLastAvailable {
                                     game_name: saved_game_label,
-                                },
-                            );
+                                });
                         } else {
                             next_wait_ms = 20;
                         }
@@ -4478,8 +4468,9 @@ fn run_supervisor_loop(
                                 Ok(AcquireFrameOutcome::Frame {
                                     frame,
                                     qpc_hns,
-                                    is_duplicate: _,
+                                    is_duplicate,
                                 }) => {
+                                    pipe.record_frame(is_duplicate, qpc_hns);
                                     let (_slot0, pts0) =
                                         pipe.timeline.anchor_first_video_frame(qpc_hns);
                                     if !pipe.origin_sent_to_audio {
@@ -4572,8 +4563,9 @@ fn run_supervisor_loop(
                                         Ok(AcquireFrameOutcome::Frame {
                                             frame,
                                             qpc_hns,
-                                            is_duplicate: _,
+                                            is_duplicate,
                                         }) => {
+                                            pipe.record_frame(is_duplicate, qpc_hns);
                                             if !pipe.origin_sent_to_audio {
                                                 let origin = pipe
                                                     .timeline
@@ -4610,7 +4602,9 @@ fn run_supervisor_loop(
                                         }
                                         Ok(AcquireFrameOutcome::WarmingEmpty)
                                         | Ok(AcquireFrameOutcome::DroppedNoFreeSlot) => {}
-                                        Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
+                                        Ok(AcquireFrameOutcome::OutputDimensionsChanged {
+                                            ..
+                                        })
                                         | Ok(AcquireFrameOutcome::ItemClosed) => {
                                             keep_pipe = false;
                                             deferred_refresh.debounce_topology_change();
@@ -4712,9 +4706,12 @@ fn run_supervisor_loop(
                     rb.global_charged_bytes(),
                     rb.gop_count(),
                     rb.current_game_name().to_string(),
+                    rb.live_charged_bytes(),
+                    rb.dropped_due_to_pressure(),
                 )
             };
 
+            let gpu_bytes = pipeline_opt.as_ref().and_then(|p| p.capturer.gpu_usage());
             let mut snap = status_snapshot.lock();
             let phase_changed = snap.phase != current_phase;
             snap.epoch = epoch;
@@ -4723,6 +4720,11 @@ fn run_supervisor_loop(
             snap.target_fps = cfg.fps;
             snap.buffered_secs = rb_stats.0;
             snap.charged_bytes = rb_stats.1;
+            snap.detached_bytes = rb_stats.1.saturating_sub(rb_stats.4);
+            snap.cap_bytes = budget.hard_cap_bytes;
+            snap.pressure_drops = rb_stats.5;
+            snap.monitor_mode = cfg.monitor_mode;
+            snap.audio_mode = cfg.audio_mode;
             snap.gop_count = rb_stats.2;
             snap.active_game_name = rb_stats.3;
             snap.pinned_game_stem = game_tracker.pinned_exe_stem().map(str::to_string);
@@ -4751,7 +4753,26 @@ fn run_supervisor_loop(
                 snap.encoder_name = pipe.video_encoder.encoder_name().to_string();
                 snap.is_hardware_encoder = pipe.video_encoder.is_hardware();
                 snap.hdr_warning = pipe.display.hdr_active;
-                snap.dropped_video_ticks = pipe.timeline.dropped_slots();
+                snap.frames = pipe.frames;
+                snap.frames.gpu_bytes = gpu_bytes;
+                snap.frames.submitted = pipe.video_encoder.submitted();
+                snap.frames.last_fresh_ms = pipe
+                    .last_fresh_qpc
+                    .map(|t| qpc_now_hns().saturating_sub(t).max(0) as u64 / 10000);
+                snap.dropped_video_ticks = pipe
+                    .timeline
+                    .scheduled_slots()
+                    .saturating_sub(snap.frames.submitted);
+            } else {
+                snap.frames = Default::default();
+                snap.hdr_warning = false;
+                snap.encoded_fps = 0.;
+                snap.is_hardware_encoder = false;
+                snap.dropped_video_ticks = 0;
+                snap.source_width = 0;
+                snap.source_height = 0;
+                snap.output_width = 0;
+                snap.output_height = 0;
             }
             drop(snap);
 
@@ -4824,6 +4845,9 @@ fn build_epoch_pipeline(
         origin_sent_to_audio: false,
         started_at: now,
         last_reactive_idr_request: None,
+        frames: Default::default(),
+        last_fresh_qpc: None,
+        last_idr_pts: None,
         encoded_frames_window: 0,
         fps_window_start: now,
         measured_fps: 0.0,
@@ -4858,7 +4882,17 @@ fn ingest_encoded_video_packets(
 
     let mut rb = ring_buffer.lock();
     for pkt in packets {
+        pipe.frames.encoded += 1;
         let is_idr = pkt.is_keyframe;
+        if is_idr {
+            pipe.frames
+                .first_idr_ms
+                .get_or_insert(pipe.started_at.elapsed().as_millis() as u64);
+            pipe.frames.idr_interval_ms = pipe
+                .last_idr_pts
+                .replace(pkt.pts_hns)
+                .map(|prev| pkt.pts_hns.saturating_sub(prev).max(0) as u64 / 10000);
+        }
         if rb.push_video_packet_epoch(pipe.epoch, pkt) {
             pipe.encoded_frames_window += 1;
             if is_idr && !pipe.has_received_idr && !pipe.video_encoder.sequence_header().is_empty()
@@ -4986,7 +5020,12 @@ pub fn save_and_process_snapshot(
         let s_path = quick_outcome.share_path.expect("QuickDiscord share_path");
         let s_bytes = quick_outcome.share_bytes.unwrap_or(0);
         copy_file_to_clipboard_hdrop(&s_path)?;
-        (Some(s_path.clone()), Some(s_bytes), quick_outcome.share_plan, s_path)
+        (
+            Some(s_path.clone()),
+            Some(s_bytes),
+            quick_outcome.share_plan,
+            s_path,
+        )
     } else {
         (None, None, None, master_path.clone())
     };

@@ -40,7 +40,10 @@ pub enum RegistryRunEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupSyncOutcome {
     /// Wrote or updated `"\"<exe>\" --tray"` (including moved portable EXE path updates) and verified via read-back.
-    EnabledVerified { command: String, updated_moved_exe: bool },
+    EnabledVerified {
+        command: String,
+        updated_moved_exe: bool,
+    },
     /// Registry already contained the exact expected command for the current EXE path.
     AlreadyUpToDate { command: String },
     /// Startup disabled and no registry entry existed.
@@ -102,7 +105,11 @@ pub fn is_owned_startup_command(raw_value: &str, expected_exe_stem: &str) -> boo
     let Some(exe_token) = extract_command_exe_token(raw_value) else {
         return false;
     };
-    let basename = exe_token.rsplit(['\\', '/']).next().unwrap_or(exe_token).trim();
+    let basename = exe_token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_token)
+        .trim();
     let bytes = basename.as_bytes();
     if bytes.len() < 5 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         return false;

@@ -27,6 +27,7 @@ pub enum TrayCommand {
     SaveFullReplay,
     OpenTrimWindow,
     CopyLastDiscordClip,
+    CopyDiagnostics,
     TogglePause,
     SelectMonitorPrimary,
     SelectMonitorActiveGame,
@@ -178,6 +179,7 @@ pub struct FlashClipTray {
     id_full_save: MenuId,
     id_trim_clip: MenuId,
     id_copy_last: MenuId,
+    id_diagnostics: MenuId,
     id_pause: MenuId,
     id_mon_primary: MenuId,
     id_mon_active_game: MenuId,
@@ -228,7 +230,8 @@ impl FlashClipTray {
             None,
         );
 
-        let quick_label = Self::format_quick_menu_label(cfg.effective_quick_seconds(), quick_hk_label);
+        let quick_label =
+            Self::format_quick_menu_label(cfg.effective_quick_seconds(), quick_hk_label);
         let full_label = Self::format_full_menu_label(cfg.buffer_seconds, full_hk_label);
         let quick_save_item = MenuItem::new(quick_label, true, None);
         let full_save_item = MenuItem::new(full_label, true, None);
@@ -413,6 +416,8 @@ impl FlashClipTray {
         menu.append(&open_folder_item)?;
         menu.append(&open_config_item)?;
         menu.append(&reload_config_item)?;
+        let diagnostics = MenuItem::new("Copy Redacted Diagnostics", true, None);
+        menu.append(&diagnostics)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit_item)?;
 
@@ -489,6 +494,7 @@ impl FlashClipTray {
             id_full_save,
             id_trim_clip,
             id_copy_last,
+            id_diagnostics: diagnostics.id().clone(),
             id_pause,
             id_mon_primary,
             id_mon_active_game,
@@ -583,8 +589,10 @@ impl FlashClipTray {
             cfg.effective_quick_seconds(),
             quick_hk_label,
         ));
-        self.full_save_item
-            .set_text(Self::format_full_menu_label(cfg.buffer_seconds, full_hk_label));
+        self.full_save_item.set_text(Self::format_full_menu_label(
+            cfg.buffer_seconds,
+            full_hk_label,
+        ));
 
         self.mon_primary_item
             .set_checked(cfg.monitor_mode == MonitorMode::Primary);
@@ -631,7 +639,11 @@ impl FlashClipTray {
     }
 
     /// Refreshes badge color, concise tooltip, and detailed status menu lines from a `RuntimeStatusSnapshot`.
-    pub fn apply_runtime_status(&mut self, snap: &RuntimeStatusSnapshot, notice_override: Option<&str>) {
+    pub fn apply_runtime_status(
+        &mut self,
+        snap: &RuntimeStatusSnapshot,
+        notice_override: Option<&str>,
+    ) {
         let desired_color = if snap.saving_active {
             TrayBadgeColor::BlueSaving
         } else if matches!(snap.phase, RuntimePhase::Ready) {
@@ -672,7 +684,10 @@ impl FlashClipTray {
 
         let res_part = if snap.source_width > 0 && snap.output_width > 0 {
             if snap.source_width == snap.output_width && snap.source_height == snap.output_height {
-                format!("{}×{} @ {}fps", snap.output_width, snap.output_height, snap.target_fps)
+                format!(
+                    "{}×{} @ {}fps",
+                    snap.output_width, snap.output_height, snap.target_fps
+                )
             } else {
                 format!(
                     "{}×{} → {}×{} @ {}fps",
@@ -779,6 +794,9 @@ impl FlashClipTray {
         }
         if *id == self.id_trim_clip {
             return Some(TrayCommand::OpenTrimWindow);
+        }
+        if *id == self.id_diagnostics {
+            return Some(TrayCommand::CopyDiagnostics);
         }
         if *id == self.id_copy_last {
             return Some(TrayCommand::CopyLastDiscordClip);
