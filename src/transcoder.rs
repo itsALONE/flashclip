@@ -414,6 +414,12 @@ fn execute_single_transcode_pass(
     override_plan: Option<DiscordTranscodePlan>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<TranscodePlanDecision> {
+    if !input_mp4.exists() {
+        bail!(
+            "Source MP4 clip does not exist: {}",
+            input_mp4.display()
+        );
+    }
     if output_mp4.exists() {
         bail!(
             "Refusing to overwrite existing destination file during transcode: {}",
@@ -551,11 +557,13 @@ fn execute_single_transcode_pass(
             None
         };
 
-        // Seek to prior keyframe when trimming deep into a long master clip (> 2.5s offset):
+        // Seek slightly ahead (`-50 ms`) of `trim_start_hns` when trimming deep into a long master clip (> 2.5s offset):
+        // guarantees landing on the prior H.264 IDR keyframe AND primes at least two AAC MDCT overlap-add blocks before `trim_start_hns`.
         if trim_start_hns > 25 * (HNS_PER_SEC / 10) {
+            let seek_target_hns = (trim_start_hns - 500_000).max(0);
             let mut pos_var = PROPVARIANT::default();
             (*pos_var.Anonymous.Anonymous).vt = VT_I8;
-            (*pos_var.Anonymous.Anonymous).Anonymous.hVal = trim_start_hns;
+            (*pos_var.Anonymous.Anonymous).Anonymous.hVal = seek_target_hns;
             let _ = reader.SetCurrentPosition(&GUID::zeroed(), &pos_var);
         }
 
@@ -693,11 +701,12 @@ fn execute_single_transcode_pass(
             };
 
             if actual_stream == v_src_id && !video_done {
-                if timestamp < trim_start_hns {
+                // Allow 250 µs (`2,500` hns) container timescale rounding tolerance so an exact boundary frame is never skipped:
+                if timestamp + 2_500 < trim_start_hns {
                     // Decoded IDR preroll frame prior to requested cut start: drop after updating decoder reference state!
                     continue;
                 }
-                if trim_range_hns.is_some() && timestamp >= trim_end_hns {
+                if trim_range_hns.is_some() && timestamp >= trim_end_hns - 2_500 {
                     video_done = true;
                     let _ = reader.SetStreamSelection(v_src_id, false);
                     continue;
@@ -724,6 +733,15 @@ fn execute_single_transcode_pass(
                     let _ = sample.SetSampleDuration(target_frame_dur_hns);
                 } else {
                     let _ = sample.SetSampleTime(rebased_pts);
+                    if trim_range_hns.is_some() {
+                        let rem = (trim_end_hns - timestamp).max(1);
+                        let dur = sample
+                            .GetSampleDuration()
+                            .unwrap_or(target_frame_dur_hns)
+                            .max(1)
+                            .min(rem);
+                        let _ = sample.SetSampleDuration(dur);
+                    }
                 }
 
                 writer.WriteSample(out_v_stream, &sample)?;

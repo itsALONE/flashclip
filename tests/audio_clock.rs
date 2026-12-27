@@ -158,3 +158,175 @@ fn test_discord_privacy_root_resolution_never_broadens_capture() {
         DiscordRootResolution::Unverifiable { .. }
     ));
 }
+
+#[test]
+fn test_phase2_mixer_all_four_route_combinations_clipping_limiter_mute_disconnect_and_drift() {
+    use flashclip::audio::classify_mic_open_error;
+    use flashclip::mixer::{
+        FractionalFloatStereoResampler, RealTimeAudioMixer, StereoSoftLimiter,
+        pcm_i16_to_stereo_f32,
+    };
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    use windows_core::HRESULT;
+
+    // 1. Explicit microphone open error classification (denial & explicit-device non-fallback):
+    assert_eq!(
+        classify_mic_open_error(false, E_ACCESSDENIED),
+        "Mic access denied"
+    );
+    assert_eq!(
+        classify_mic_open_error(true, HRESULT(0x80070490u32 as i32)),
+        "Selected mic disconnected"
+    );
+
+    // Helper generating `frames` of mono or stereo sine at `freq_hz` & `sample_rate`:
+    let gen_sine_f32 = |frames: usize, sample_rate: u32, freq_hz: f32, amp: f32, mono: bool| -> Vec<f32> {
+        let mut raw_i16 = Vec::with_capacity(frames * if mono { 1 } else { 2 });
+        for i in 0..frames {
+            let ph = (i as f32) * 2.0 * std::f32::consts::PI * freq_hz / (sample_rate as f32);
+            let s = (ph.sin() * amp * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            raw_i16.push(s);
+            if !mono {
+                raw_i16.push(s);
+            }
+        }
+        pcm_i16_to_stereo_f32(&raw_i16, if mono { 1 } else { 2 })
+    };
+
+    // Goertzel single-bin magnitude probe at `target_hz` on interleaved stereo `i16` (Left channel):
+    let probe_freq_power = |stereo_i16: &[i16], target_hz: f64| -> f64 {
+        let n = stereo_i16.len() / 2;
+        if n == 0 {
+            return 0.0;
+        }
+        let k = ((n as f64) * target_hz / 48_000.0).round();
+        let omega = 2.0 * std::f64::consts::PI * k / (n as f64);
+        let coeff = 2.0 * omega.cos();
+        let mut s_prev = 0.0_f64;
+        let mut s_prev2 = 0.0_f64;
+        for f in 0..n {
+            let x = (stereo_i16[f * 2] as f64) / 32768.0;
+            let s = x + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
+        }
+        let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
+        (power.max(0.0)).sqrt() / (n as f64)
+    };
+
+    let sys_440 = gen_sine_f32(4_800, 48_000, 440.0, 0.45, false); // 100 ms @ 48 kHz stereo
+    let mic_1000_mono_44k = gen_sine_f32(4_410, 44_100, 1000.0, 0.45, true); // 100 ms @ 44.1 kHz mono
+
+    // 2. Combination A: System Active + Mic Active (44.1 kHz mono mapped equally to L/R + 48 kHz stereo):
+    let mut mix_both = RealTimeAudioMixer::new(48_000, 44_100, 1.0, 1.0, false);
+    mix_both.push_system_stereo_f32(&sys_440, 0, false);
+    mix_both.push_mic_stereo_f32(&mic_1000_mono_44k, 0, false);
+    let chunks_both = mix_both.drain_ready_chunks(1_000_000, true, true);
+    let pcm_both: Vec<i16> = chunks_both.into_iter().flat_map(|c| c.samples_i16).collect();
+    assert!(pcm_both.len() >= 4_700 * 2);
+    assert!(probe_freq_power(&pcm_both, 440.0) > 0.15, "Missing 440 Hz game tone in mixed output");
+    assert!(probe_freq_power(&pcm_both, 1000.0) > 0.15, "Missing 1000 Hz mono mic tone in mixed output");
+    // Verify mono mic mapped symmetrically to both L and R:
+    let l_rms: f64 = pcm_both.iter().step_by(2).map(|&s| (s as f64).powi(2)).sum();
+    let r_rms: f64 = pcm_both.iter().skip(1).step_by(2).map(|&s| (s as f64).powi(2)).sum();
+    assert!(((l_rms - r_rms).abs() / l_rms.max(1.0)) < 0.01);
+
+    // 3. Combination B: System Active + Mic Off:
+    let mut mix_sys_only = RealTimeAudioMixer::new(48_000, 44_100, 1.0, 1.0, false);
+    mix_sys_only.push_system_stereo_f32(&sys_440, 0, false);
+    let pcm_sys: Vec<i16> = mix_sys_only
+        .drain_ready_chunks(1_000_000, true, false)
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
+    assert!(probe_freq_power(&pcm_sys, 440.0) > 0.15);
+    assert!(probe_freq_power(&pcm_sys, 1000.0) < 0.01);
+
+    // 4. Combination C: System Muted (`ExcludeDiscord` unavailable) + Mic Active:
+    let mut mix_mic_only = RealTimeAudioMixer::new(48_000, 44_100, 1.0, 1.0, false);
+    mix_mic_only.push_mic_stereo_f32(&mic_1000_mono_44k, 0, false);
+    let pcm_mic: Vec<i16> = mix_mic_only
+        .drain_ready_chunks(1_000_000, false, true)
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
+    assert!(probe_freq_power(&pcm_mic, 440.0) < 0.01);
+    assert!(probe_freq_power(&pcm_mic, 1000.0) > 0.15);
+
+    // 5. Combination D: Both Muted -> Timed Digital Silence:
+    let mut mix_silent = RealTimeAudioMixer::new(48_000, 48_000, 1.0, 1.0, true);
+    let pcm_sil: Vec<i16> = mix_silent
+        .drain_ready_chunks(1_000_000, false, false)
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
+    assert_eq!(pcm_sil.len() / 2, 4_800);
+    assert!(pcm_sil.iter().all(|&s| s == 0));
+
+    // 6. Full-scale overload clipping protection (`1.0` game + `1.0` mic at `2.0x` boost = `+12 dBFS` raw sum `4.0`!):
+    let hot_sys = gen_sine_f32(4_800, 48_000, 440.0, 1.0, false);
+    let hot_mic = gen_sine_f32(4_800, 48_000, 1000.0, 1.0, false);
+    let mut mix_hot = RealTimeAudioMixer::new(48_000, 48_000, 2.0, 2.0, false);
+    mix_hot.push_system_stereo_f32(&hot_sys, 0, false);
+    mix_hot.push_mic_stereo_f32(&hot_mic, 0, false);
+    let pcm_hot: Vec<i16> = mix_hot
+        .drain_ready_chunks(1_000_000, true, true)
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
+    let max_abs = pcm_hot.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+    // Ceiling is -0.30 dBFS (~31,655 < 32,767): zero digital hard-clipping!
+    assert!(
+        (28_000..=31_700).contains(&max_abs),
+        "Soft-knee peak limiter failed: max_abs={max_abs} (expected 28000..=31700)"
+    );
+    // Quiet signal below knee (`0.5`) passes with exact unity gain (`1.0`):
+    let mut lim = StereoSoftLimiter::new(48_000);
+    let (ql, qr) = lim.process_frame(0.5, -0.25);
+    assert!((ql - 0.5).abs() < 1e-6 && (qr + 0.25).abs() < 1e-6);
+
+    // 7. Live Mic Mute purges queued unmixed mic frames immediately AND stalled/unplugged mic NEVER stalls system audio:
+    let mut mix_live = RealTimeAudioMixer::new(48_000, 48_000, 1.0, 1.0, false);
+    mix_live.push_mic_stereo_f32(&hot_mic, 0, false);
+    // Mute BEFORE draining: queued pre-mute mic audio must be purged immediately!
+    mix_live.update_mix_params(1.0, 1.0, true);
+    mix_live.push_system_stereo_f32(&sys_440, 0, false);
+    let pcm_muted: Vec<i16> = mix_live
+        .drain_ready_chunks(1_000_000, true, true)
+        .into_iter()
+        .flat_map(|c| c.samples_i16)
+        .collect();
+    assert!(probe_freq_power(&pcm_muted, 440.0) > 0.15);
+    assert!(
+        probe_freq_power(&pcm_muted, 1000.0) < 0.005,
+        "Pre-mute queued microphone voice leaked after mute toggle!"
+    );
+
+    // Unmute mic, then simulate mic stalling/unplugging (0 mic packets while 500 ms of system packets arrive):
+    let mut mix_stalled_mic = RealTimeAudioMixer::new(48_000, 48_000, 1.0, 1.0, false);
+    let mut drained_sys_frames = 0usize;
+    for step in 0..25i64 {
+        // 25 x 20 ms = 500 ms of system audio, ZERO mic packets despite `mic_active = true`:
+        let chunk_sys = gen_sine_f32(960, 48_000, 440.0, 0.4, false);
+        let pts = step * 200_000;
+        mix_stalled_mic.push_system_stereo_f32(&chunk_sys, pts, false);
+        let out = mix_stalled_mic.drain_ready_chunks(pts + 200_000, true, true);
+        for c in out {
+            drained_sys_frames += c.samples_i16.len() / 2;
+        }
+    }
+    // System audio must keep flowing smoothly (within the 25 ms = 1,200-frame holdback window of 24,000 frames):
+    assert!(
+        drained_sys_frames >= 24_000 - 1_200,
+        "Stalled microphone blocked system audio! Only {drained_sys_frames}/24000 frames drained"
+    );
+
+    // 8. Independent float resampler clock-skew drift (+150 ppm USB mic):
+    let mut r_float = FractionalFloatStereoResampler::new(48_000, 48_000);
+    r_float.set_skew_ppm(150.0);
+    let mut total_f = 0usize;
+    for _ in 0..100 {
+        total_f += r_float.process_stereo_f32(&vec![0.25_f32; 480 * 2]).len() / 2;
+    }
+    assert!((total_f as isize - 47_993).abs() <= 2);
+}

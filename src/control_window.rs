@@ -18,8 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::w;
 
 use crate::config::{
-    FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_QUICK, ParsedHotkey,
-    parse_hotkey,
+    FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_MIC_MUTE, HOTKEY_ID_QUICK,
+    ParsedHotkey, parse_hotkey,
 };
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
@@ -249,7 +249,7 @@ struct ActiveSlot {
     registered: bool,
 }
 
-/// Manages Win32 global hotkeys (`0x1001..0x1003`) on a `ControlWindow` with atomic rollback:
+/// Manages Win32 global hotkeys (`0x1001..0x1004`) on a `ControlWindow` with atomic rollback:
 /// if registering any requested shortcut in a new configuration fails (e.g. OS/other-app conflict),
 /// previous working bindings are automatically restored!
 #[derive(Default)]
@@ -258,8 +258,10 @@ pub struct HotkeyBindings {
     quick: ActiveSlot,
     full: ActiveSlot,
     alias: ActiveSlot,
+    mic_mute: ActiveSlot,
     pub quick_label: String,
     pub full_label: String,
+    pub mic_mute_label: String,
 }
 
 impl HotkeyBindings {
@@ -282,10 +284,12 @@ impl HotkeyBindings {
         let new_q = Self::parse_optional(&cfg.quick_hotkey)?;
         let new_f = Self::parse_optional(&cfg.full_hotkey)?;
         let new_a = Self::parse_optional(&cfg.full_alias_hotkey)?;
+        let new_m = Self::parse_optional(&cfg.mic_mute_hotkey)?;
 
         let prev_q = self.quick.clone();
         let prev_f = self.full.clone();
         let prev_a = self.alias.clone();
+        let prev_m = self.mic_mute.clone();
 
         // Temporarily release existing OS registrations on `hwnd` so key swaps (e.g. Quick <-> Full) don't self-conflict:
         self.unregister_os_only();
@@ -293,6 +297,7 @@ impl HotkeyBindings {
         let mut q_ok = false;
         let mut f_ok = false;
         let mut a_ok = false;
+        let mut m_ok = false;
         let mut failure_msg: Option<String> = None;
 
         if let Some(hk) = new_q {
@@ -342,6 +347,27 @@ impl HotkeyBindings {
             }
         }
 
+        if failure_msg.is_none()
+            && let Some(hk) = new_m
+        {
+            match unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_ID_MIC_MUTE,
+                    hk.modifiers,
+                    hk.vk.0 as u32,
+                )
+            } {
+                Ok(()) => m_ok = true,
+                Err(e) => {
+                    failure_msg = Some(format!(
+                        "Failed registering mic_mute_hotkey '{}' (already in use: {e})",
+                        cfg.mic_mute_hotkey
+                    ));
+                }
+            }
+        }
+
         if let Some(err) = failure_msg {
             // Undo partial new registrations and restore previous working bindings!
             unsafe {
@@ -354,8 +380,11 @@ impl HotkeyBindings {
                 if a_ok {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
                 }
+                if m_ok {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE);
+                }
             }
-            self.restore_previous(prev_q, prev_f, prev_a);
+            self.restore_previous(prev_q, prev_f, prev_a, prev_m);
             bail!("{err}");
         }
 
@@ -373,6 +402,11 @@ impl HotkeyBindings {
             spec: cfg.full_alias_hotkey.trim().to_string(),
             parsed: new_a,
             registered: a_ok,
+        };
+        self.mic_mute = ActiveSlot {
+            spec: cfg.mic_mute_hotkey.trim().to_string(),
+            parsed: new_m,
+            registered: m_ok,
         };
         self.refresh_labels();
         Ok(())
@@ -462,11 +496,46 @@ impl HotkeyBindings {
             }
         }
 
+        if !cfg.mic_mute_hotkey.trim().is_empty() {
+            match parse_hotkey(&cfg.mic_mute_hotkey) {
+                Ok(hk) => {
+                    if unsafe {
+                        RegisterHotKey(
+                            Some(hwnd),
+                            HOTKEY_ID_MIC_MUTE,
+                            hk.modifiers,
+                            hk.vk.0 as u32,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        self.mic_mute = ActiveSlot {
+                            spec: cfg.mic_mute_hotkey.trim().to_string(),
+                            parsed: Some(hk),
+                            registered: true,
+                        };
+                    } else {
+                        warnings.push(format!(
+                            "Shortcut '{}' is in use by another app",
+                            cfg.mic_mute_hotkey
+                        ));
+                    }
+                }
+                Err(e) => warnings.push(format!("Invalid mic_mute_hotkey: {e}")),
+            }
+        }
+
         self.refresh_labels();
         warnings
     }
 
-    fn restore_previous(&mut self, mut prev_q: ActiveSlot, mut prev_f: ActiveSlot, mut prev_a: ActiveSlot) {
+    fn restore_previous(
+        &mut self,
+        mut prev_q: ActiveSlot,
+        mut prev_f: ActiveSlot,
+        mut prev_a: ActiveSlot,
+        mut prev_m: ActiveSlot,
+    ) {
         if let Some(hwnd) = self.hwnd {
             unsafe {
                 if prev_q.registered
@@ -494,11 +563,23 @@ impl HotkeyBindings {
                     )
                     .is_ok();
                 }
+                if prev_m.registered
+                    && let Some(hk) = prev_m.parsed
+                {
+                    prev_m.registered = RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_ID_MIC_MUTE,
+                        hk.modifiers,
+                        hk.vk.0 as u32,
+                    )
+                    .is_ok();
+                }
             }
         }
         self.quick = prev_q;
         self.full = prev_f;
         self.alias = prev_a;
+        self.mic_mute = prev_m;
         self.refresh_labels();
     }
 
@@ -517,6 +598,12 @@ impl HotkeyBindings {
             full_parts.push(self.alias.spec.clone());
         }
         self.full_label = full_parts.join(" / ");
+
+        self.mic_mute_label = if self.mic_mute.registered {
+            self.mic_mute.spec.clone()
+        } else {
+            String::new()
+        };
     }
 
     fn parse_optional(spec: &str) -> Result<Option<ParsedHotkey>> {
@@ -540,6 +627,9 @@ impl HotkeyBindings {
                 if self.alias.registered {
                     let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
                 }
+                if self.mic_mute.registered {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE);
+                }
             }
         }
     }
@@ -549,8 +639,10 @@ impl HotkeyBindings {
         self.quick = ActiveSlot::default();
         self.full = ActiveSlot::default();
         self.alias = ActiveSlot::default();
+        self.mic_mute = ActiveSlot::default();
         self.quick_label.clear();
         self.full_label.clear();
+        self.mic_mute_label.clear();
     }
 }
 

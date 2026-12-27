@@ -25,6 +25,7 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const HOTKEY_ID_QUICK: i32 = 0x1001;
 pub const HOTKEY_ID_FULL: i32 = 0x1002;
 pub const HOTKEY_ID_FULL_ALIAS: i32 = 0x1003;
+pub const HOTKEY_ID_MIC_MUTE: i32 = 0x1004;
 
 static TEMP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -128,7 +129,12 @@ pub struct FlashClipConfig {
     pub audio_mode: AudioMode,
     /// Independent microphone opt-in (off by default; Phase 2 mixer).
     pub mic_enabled: bool,
+    /// Live microphone mute state when `mic_enabled = true` (`false` by default).
+    pub mic_muted: bool,
+    /// Specific WASAPI `eCapture` endpoint ID (`""` = system default microphone).
     pub mic_endpoint_id: String,
+    /// Optional global shortcut to toggle live microphone mute (`""` = unbound).
+    pub mic_mute_hotkey: String,
     pub system_gain: f32,
     pub mic_gain: f32,
     /// Optional idle auto-pause timeout in minutes (`0` = disabled).
@@ -168,7 +174,9 @@ impl Default for FlashClipConfig {
             full_alias_hotkey: String::new(),
             audio_mode: AudioMode::ExcludeDiscord,
             mic_enabled: false,
+            mic_muted: false,
             mic_endpoint_id: String::new(),
+            mic_mute_hotkey: String::new(),
             system_gain: 1.0,
             mic_gain: 1.0,
             idle_minutes: 0,
@@ -465,10 +473,13 @@ impl FlashClipConfig {
 
         self.system_gain = self.system_gain.clamp(0.0, 4.0);
         self.mic_gain = self.mic_gain.clamp(0.0, 4.0);
+        self.idle_minutes = self.idle_minutes.min(1_440);
 
         self.quick_hotkey = self.quick_hotkey.trim().to_string();
         self.full_hotkey = self.full_hotkey.trim().to_string();
         self.full_alias_hotkey = self.full_alias_hotkey.trim().to_string();
+        self.mic_mute_hotkey = self.mic_mute_hotkey.trim().to_string();
+        self.mic_endpoint_id = self.mic_endpoint_id.trim().to_string();
 
         // Validate non-empty hotkey syntax and ensure no duplicate bindings across actions.
         let hk_quick = if self.quick_hotkey.is_empty() {
@@ -486,6 +497,11 @@ impl FlashClipConfig {
         } else {
             Some(parse_hotkey(&self.full_alias_hotkey).context("Invalid `full_alias_hotkey`")?)
         };
+        let hk_mic = if self.mic_mute_hotkey.is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(&self.mic_mute_hotkey).context("Invalid `mic_mute_hotkey`")?)
+        };
 
         if let (Some(q), Some(f)) = (hk_quick, hk_full)
             && q == f
@@ -502,6 +518,33 @@ impl FlashClipConfig {
             bail!(
                 "`quick_hotkey` ('{}') and `full_alias_hotkey` ('{}') resolve to the same shortcut",
                 self.quick_hotkey,
+                self.full_alias_hotkey
+            );
+        }
+        if let (Some(m), Some(q)) = (hk_mic, hk_quick)
+            && m == q
+        {
+            bail!(
+                "`mic_mute_hotkey` ('{}') and `quick_hotkey` ('{}') resolve to the same shortcut",
+                self.mic_mute_hotkey,
+                self.quick_hotkey
+            );
+        }
+        if let (Some(m), Some(f)) = (hk_mic, hk_full)
+            && m == f
+        {
+            bail!(
+                "`mic_mute_hotkey` ('{}') and `full_hotkey` ('{}') resolve to the same shortcut",
+                self.mic_mute_hotkey,
+                self.full_hotkey
+            );
+        }
+        if let (Some(m), Some(a)) = (hk_mic, hk_alias)
+            && m == a
+        {
+            bail!(
+                "`mic_mute_hotkey` ('{}') and `full_alias_hotkey` ('{}') resolve to the same shortcut",
+                self.mic_mute_hotkey,
                 self.full_alias_hotkey
             );
         }
@@ -532,6 +575,30 @@ impl FlashClipConfig {
         } else {
             0
         }
+    }
+
+    /// Returns `true` when the active audio capture/privacy route (system `audio_mode`, `mic_enabled`,
+    /// and selected `mic_endpoint_id` when enabled) is identical between `self` and `other`.
+    /// Whenever this returns `false`, the supervisor bumps `PrivacyClipboardGate`, closes old audio clients,
+    /// purges queued PCM/AAC, and starts a clean replay epoch waiting for a fresh IDR.
+    pub fn audio_privacy_route_matches(&self, other: &Self) -> bool {
+        if self.audio_mode != other.audio_mode {
+            return false;
+        }
+        let self_mic = self.audio_mode.has_audio() && self.mic_enabled;
+        let other_mic = other.audio_mode.has_audio() && other.mic_enabled;
+        if self_mic != other_mic {
+            return false;
+        }
+        if self_mic
+            && !self
+                .mic_endpoint_id
+                .trim()
+                .eq_ignore_ascii_case(other.mic_endpoint_id.trim())
+        {
+            return false;
+        }
+        true
     }
 
     /// Atomically persists configuration via a same-directory temporary file and `MoveFileExW`.

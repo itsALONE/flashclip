@@ -148,6 +148,8 @@ pub enum SaveKind {
     QuickDiscord,
     /// `Alt+F10`: Stream-copy full retained replay at original master quality without touching clipboard.
     FullReplay,
+    /// Phase 2 Trimmer: Decode-trim `[in_hns, out_hns)` from a finalized local MP4 into `< 9,500,000` bytes + copy `CF_HDROP`.
+    TrimDiscord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +186,46 @@ pub enum RuntimePhase {
     Recovering { error: String, attempt: u32 },
     Faulted(String),
     Stopping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum EffectiveMicStatus {
+    #[default]
+    Off,
+    Initializing,
+    Active {
+        device_label: String,
+        muted: bool,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+impl EffectiveMicStatus {
+    pub fn short_label(&self) -> String {
+        match self {
+            Self::Off => "Mic off".to_string(),
+            Self::Initializing => "Mic init...".to_string(),
+            Self::Active {
+                device_label,
+                muted,
+            } => {
+                if *muted {
+                    if device_label.trim().is_empty() {
+                        "Mic muted".to_string()
+                    } else {
+                        format!("Mic muted ({device_label})")
+                    }
+                } else if device_label.trim().is_empty() {
+                    "Mic on".to_string()
+                } else {
+                    format!("Mic on ({device_label})")
+                }
+            }
+            Self::Unavailable { reason } => format!("Mic unavailable ({reason})"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -421,9 +463,24 @@ impl PrivacyClipboardGate {
         )
     }
 
-    /// Bumps the privacy revision whenever the audio privacy route changes.
+    /// Bumps the privacy revision whenever the audio privacy route (or microphone route) changes.
     pub fn on_audio_mode_change(&self, old_mode: AudioMode, new_mode: AudioMode) -> bool {
         if old_mode != new_mode {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Bumps the privacy revision whenever the full audio/microphone privacy route changes
+    /// (`audio_mode`, `mic_enabled`, or `mic_endpoint_id`).
+    pub fn on_audio_config_change(
+        &self,
+        old_cfg: &FlashClipConfig,
+        new_cfg: &FlashClipConfig,
+    ) -> bool {
+        if !old_cfg.audio_privacy_route_matches(new_cfg) {
             self.bump();
             true
         } else {
@@ -479,9 +536,17 @@ pub enum SupervisorCmd {
     Resume(PauseReason),
     PinCurrentGame,
     ClearPinnedGame,
+    SetMicMuted(bool),
     Save {
         kind: SaveKind,
         pressed_qpc_hns: i64,
+        clipboard_seq: u32,
+        privacy_revision: u64,
+    },
+    SubmitTrim {
+        source_path: PathBuf,
+        trim_start_hns: i64,
+        trim_end_hns: i64,
         clipboard_seq: u32,
         privacy_revision: u64,
     },
@@ -516,6 +581,7 @@ pub struct RuntimeStatusSnapshot {
     pub gop_count: usize,
     pub dropped_video_ticks: u64,
     pub audio_route: EffectiveAudioRoute,
+    pub mic_status: EffectiveMicStatus,
     pub last_error: Option<String>,
 }
 
@@ -547,6 +613,7 @@ impl Default for RuntimeStatusSnapshot {
             gop_count: 0,
             dropped_video_ticks: 0,
             audio_route: EffectiveAudioRoute::Initializing,
+            mic_status: EffectiveMicStatus::Off,
             last_error: None,
         }
     }

@@ -16,7 +16,7 @@ use crate::capture::create_d3d11_device;
 use crate::config::sanitize_game_name;
 use crate::control_window::UiWakeHandle;
 use crate::muxer::mux_snapshot_streaming_to_mp4;
-use crate::ring_buffer::ReplaySnapshot;
+use crate::ring_buffer::{HNS_PER_SEC, ReplaySnapshot};
 use crate::runtime::{AppMfGuard, ClipboardStatus, ComThreadGuard, SaveKind, SaveOutcome, UiEvent};
 use crate::transcoder::{
     is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
@@ -36,8 +36,19 @@ pub struct SaveJob {
     pub play_chime_on_success: bool,
 }
 
+pub struct TrimExportJob {
+    pub source_path: PathBuf,
+    pub trim_start_hns: i64,
+    pub trim_end_hns: i64,
+    pub output_root: PathBuf,
+    pub privacy_revision: u64,
+    pub clipboard_seq: u32,
+    pub play_chime_on_success: bool,
+}
+
 enum WorkerMsg {
     Run(Box<SaveJob>),
+    RunTrim(Box<TrimExportJob>),
     Shutdown,
 }
 
@@ -314,7 +325,110 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
                 }
             }
         }
+        SaveKind::TrimDiscord => {
+            bail!("SaveKind::TrimDiscord must be executed via execute_trim_job")
+        }
     }
+}
+
+/// Executes a local file-to-Discord range trim synchronously (`IMFSourceReader` seek + decode preroll + PCM clip -> `< 9,500,000` byte MP4).
+/// Strictly preserves `job.source_path` untouched on all success, cancellation, and failure paths.
+pub fn execute_trim_job(
+    job: TrimExportJob,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<SaveOutcome> {
+    let t0 = Instant::now();
+    if !job.source_path.exists() {
+        bail!(
+            "Cannot trim missing source clip: {}",
+            job.source_path.display()
+        );
+    }
+    if job.trim_start_hns < 0 || job.trim_end_hns <= job.trim_start_hns {
+        bail!(
+            "Invalid trim range [{}, {}) hns",
+            job.trim_start_hns,
+            job.trim_end_hns
+        );
+    }
+
+    let src_probe = probe_mp4_file(&job.source_path)
+        .with_context(|| format!("Source MP4 cannot be read: {}", job.source_path.display()))?;
+
+    let target_dir = job
+        .source_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| job.output_root.join("Trimmed"));
+    let game_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_game_name)
+        .unwrap_or_else(|| "Trimmed".to_string());
+
+    check_disk_space_available(&target_dir, 16_000_000)?;
+    let trim_partial = allocate_unique_partial_path(&target_dir, "trim_discord");
+    let cut_secs = ((job.trim_end_hns - job.trim_start_hns) as f64) / (HNS_PER_SEC as f64);
+    let d3d_dev = create_d3d11_device().ok().map(|(dev, _)| dev);
+
+    let plan = match transcode_for_discord_range(
+        &job.source_path,
+        &trim_partial,
+        Some((job.trim_start_hns, job.trim_end_hns)),
+        cut_secs,
+        d3d_dev.as_ref(),
+        cancel_flag,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&trim_partial);
+            return Err(e).context("Discord range trim failed (original clip preserved)");
+        }
+    };
+
+    let d_probe = match probe_mp4_file(&trim_partial) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = fs::remove_file(&trim_partial);
+            return Err(e).context("Trimmed Discord MP4 verification failed");
+        }
+    };
+
+    if !is_valid_discord_file_size(d_probe.file_bytes) {
+        let _ = fs::remove_file(&trim_partial);
+        bail!(
+            "Trimmed MP4 exceeded strict <9,500,000 byte limit ({} bytes); choose a shorter cut",
+            d_probe.file_bytes
+        );
+    }
+    if src_probe.has_audio && !d_probe.has_audio {
+        let _ = fs::remove_file(&trim_partial);
+        bail!("Trimmed Discord MP4 lost expected audio track");
+    }
+
+    let stem_base = format!("clip_{}", Local::now().format("%Y%m%d_%H%M%S_%3f"));
+    let final_share =
+        publish_partial_without_overwrite(&trim_partial, &target_dir, &stem_base, "_trim_discord")?;
+
+    Ok(SaveOutcome {
+        kind: SaveKind::TrimDiscord,
+        privacy_revision: job.privacy_revision,
+        game_name,
+        master_path: Some(job.source_path),
+        master_bytes: Some(src_probe.file_bytes),
+        share_path: Some(final_share.clone()),
+        share_bytes: Some(d_probe.file_bytes),
+        share_plan: Some(plan),
+        duration_secs: d_probe.duration_secs,
+        elapsed_ms: t0.elapsed().as_millis(),
+        clipboard: ClipboardStatus::ReadyToCopy {
+            path: final_share,
+            press_seq: job.clipboard_seq,
+        },
+        play_chime: job.play_chime_on_success,
+        warning: None,
+    })
 }
 
 /// Joinable single-flight MTA save worker admitting at most ONE export job at a time.
@@ -372,6 +486,23 @@ impl SaveWorker {
         true
     }
 
+    /// Attempts to admit a single local-file trim export job under the same single-flight export cap.
+    pub fn try_submit_trim(&self, job: TrimExportJob) -> bool {
+        if self
+            .busy_flag
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        self.cancel_flag.store(false, Ordering::Release);
+        if self.tx.try_send(WorkerMsg::RunTrim(Box::new(job))).is_err() {
+            self.busy_flag.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+
     pub fn request_cancel_active(&self) {
         self.cancel_flag.store(true, Ordering::Release);
     }
@@ -409,6 +540,21 @@ fn run_save_loop(
                 let outcome_res = {
                     let _busy_guard = BusyFlagGuard(Arc::clone(&busy_flag));
                     execute_save_job(*job, Some(&cancel_flag))
+                        .map(Box::new)
+                        .map_err(|e| format!("{e:#}"))
+                };
+                let _ = ui_tx.send_timeout(
+                    UiEvent::SaveCompleted(outcome_res),
+                    std::time::Duration::from_millis(250),
+                );
+                if let Some(ref w) = wake {
+                    w.wake();
+                }
+            }
+            WorkerMsg::RunTrim(job) => {
+                let outcome_res = {
+                    let _busy_guard = BusyFlagGuard(Arc::clone(&busy_flag));
+                    execute_trim_job(*job, Some(&cancel_flag))
                         .map(Box::new)
                         .map_err(|e| format!("{e:#}"))
                 };

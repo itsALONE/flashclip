@@ -25,6 +25,7 @@ pub enum TrayBadgeColor {
 pub enum TrayCommand {
     SaveQuickDiscord,
     SaveFullReplay,
+    OpenTrimWindow,
     CopyLastDiscordClip,
     TogglePause,
     SelectMonitorPrimary,
@@ -38,6 +39,9 @@ pub enum TrayCommand {
     SetBufferSeconds(u32),
     SetQuickSeconds(u32),
     SetAudioMode(AudioMode),
+    ToggleMicEnabled,
+    ToggleMicMuted,
+    OpenSettingsWindow,
     OpenClipsFolder,
     OpenConfigFile,
     ReloadConfig,
@@ -142,6 +146,7 @@ pub struct FlashClipTray {
 
     quick_save_item: MenuItem,
     full_save_item: MenuItem,
+    trim_clip_item: MenuItem,
     copy_last_item: MenuItem,
     pause_item: MenuItem,
 
@@ -166,9 +171,12 @@ pub struct FlashClipTray {
     audio_incl_all_item: CheckMenuItem,
     audio_game_only_item: CheckMenuItem,
     audio_video_only_item: CheckMenuItem,
+    mic_enable_item: CheckMenuItem,
+    mic_mute_item: CheckMenuItem,
 
     id_quick_save: MenuId,
     id_full_save: MenuId,
+    id_trim_clip: MenuId,
     id_copy_last: MenuId,
     id_pause: MenuId,
     id_mon_primary: MenuId,
@@ -185,6 +193,9 @@ pub struct FlashClipTray {
     id_audio_all: MenuId,
     id_audio_game: MenuId,
     id_audio_none: MenuId,
+    id_mic_enable: MenuId,
+    id_mic_mute: MenuId,
+    id_open_settings: MenuId,
     id_open_folder: MenuId,
     id_open_config: MenuId,
     id_reload_config: MenuId,
@@ -221,6 +232,7 @@ impl FlashClipTray {
         let full_label = Self::format_full_menu_label(cfg.buffer_seconds, full_hk_label);
         let quick_save_item = MenuItem::new(quick_label, true, None);
         let full_save_item = MenuItem::new(full_label, true, None);
+        let trim_clip_item = MenuItem::new("Trim Saved Clip for Discord (<9.5 MB)...", true, None);
         let copy_last_item = MenuItem::new("Copy Last Discord Clip", false, None);
         let pause_item = MenuItem::new("Pause Buffering", true, None);
 
@@ -355,14 +367,27 @@ impl FlashClipTray {
             cfg.audio_mode == AudioMode::VideoOnly,
             None,
         );
-        let mic_status_item = MenuItem::new("Microphone: Off (Phase 2 opt-in)", false, None);
+        let mic_enable_item = CheckMenuItem::new(
+            "Enable Microphone Mixing (Resets replay)",
+            cfg.audio_mode.has_audio(),
+            cfg.mic_enabled,
+            None,
+        );
+        let mic_mute_item = CheckMenuItem::new(
+            "Mute Microphone Live",
+            cfg.audio_mode.has_audio() && cfg.mic_enabled,
+            cfg.mic_muted,
+            None,
+        );
         audio_submenu.append(&audio_excl_discord_item)?;
         audio_submenu.append(&audio_incl_all_item)?;
         audio_submenu.append(&audio_game_only_item)?;
         audio_submenu.append(&audio_video_only_item)?;
         audio_submenu.append(&PredefinedMenuItem::separator())?;
-        audio_submenu.append(&mic_status_item)?;
+        audio_submenu.append(&mic_enable_item)?;
+        audio_submenu.append(&mic_mute_item)?;
 
+        let open_settings_item = MenuItem::new("Settings...", true, None);
         let open_folder_item = MenuItem::new("Open Clips Folder", true, None);
         let open_config_item = MenuItem::new("Open config.toml", true, None);
         let reload_config_item = MenuItem::new("Reload config.toml", true, None);
@@ -374,6 +399,7 @@ impl FlashClipTray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quick_save_item)?;
         menu.append(&full_save_item)?;
+        menu.append(&trim_clip_item)?;
         menu.append(&copy_last_item)?;
         menu.append(&pause_item)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -383,6 +409,7 @@ impl FlashClipTray {
         menu.append(&quick_submenu)?;
         menu.append(&audio_submenu)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&open_settings_item)?;
         menu.append(&open_folder_item)?;
         menu.append(&open_config_item)?;
         menu.append(&reload_config_item)?;
@@ -391,6 +418,7 @@ impl FlashClipTray {
 
         let id_quick_save = quick_save_item.id().clone();
         let id_full_save = full_save_item.id().clone();
+        let id_trim_clip = trim_clip_item.id().clone();
         let id_copy_last = copy_last_item.id().clone();
         let id_pause = pause_item.id().clone();
         let id_mon_primary = mon_primary_item.id().clone();
@@ -407,6 +435,9 @@ impl FlashClipTray {
         let id_audio_all = audio_incl_all_item.id().clone();
         let id_audio_game = audio_game_only_item.id().clone();
         let id_audio_none = audio_video_only_item.id().clone();
+        let id_mic_enable = mic_enable_item.id().clone();
+        let id_mic_mute = mic_mute_item.id().clone();
+        let id_open_settings = open_settings_item.id().clone();
         let id_open_folder = open_folder_item.id().clone();
         let id_open_config = open_config_item.id().clone();
         let id_reload_config = reload_config_item.id().clone();
@@ -431,6 +462,7 @@ impl FlashClipTray {
             audio_line_item,
             quick_save_item,
             full_save_item,
+            trim_clip_item,
             copy_last_item,
             pause_item,
             display_submenu,
@@ -451,8 +483,11 @@ impl FlashClipTray {
             audio_incl_all_item,
             audio_game_only_item,
             audio_video_only_item,
+            mic_enable_item,
+            mic_mute_item,
             id_quick_save,
             id_full_save,
+            id_trim_clip,
             id_copy_last,
             id_pause,
             id_mon_primary,
@@ -469,6 +504,9 @@ impl FlashClipTray {
             id_audio_all,
             id_audio_game,
             id_audio_none,
+            id_mic_enable,
+            id_mic_mute,
+            id_open_settings,
             id_open_folder,
             id_open_config,
             id_reload_config,
@@ -583,6 +621,13 @@ impl FlashClipTray {
             .set_checked(cfg.audio_mode == AudioMode::GameOnly);
         self.audio_video_only_item
             .set_checked(cfg.audio_mode == AudioMode::VideoOnly);
+        self.mic_enable_item.set_enabled(cfg.audio_mode.has_audio());
+        self.mic_enable_item
+            .set_checked(cfg.audio_mode.has_audio() && cfg.mic_enabled);
+        self.mic_mute_item
+            .set_enabled(cfg.audio_mode.has_audio() && cfg.mic_enabled);
+        self.mic_mute_item.set_checked(cfg.mic_muted);
+        let _ = &self.trim_clip_item;
     }
 
     /// Refreshes badge color, concise tooltip, and detailed status menu lines from a `RuntimeStatusSnapshot`.
@@ -684,7 +729,11 @@ impl FlashClipTray {
         };
         self.memory_line_item.set_text(mem_line);
 
-        let audio_line = format!("Audio: {} · Mic off", snap.audio_route.short_label());
+        let audio_line = format!(
+            "Audio: {} · {}",
+            snap.audio_route.short_label(),
+            snap.mic_status.short_label()
+        );
         self.audio_line_item.set_text(audio_line);
 
         // Keep Win32 tray tooltip concise (<= 120 chars) alongside text state:
@@ -703,13 +752,14 @@ impl FlashClipTray {
         };
         let mut tooltip = if snap.output_width > 0 {
             format!(
-                "FlashClip · {short_state} · {}×{} {}fps · {}/{} · {}",
+                "FlashClip · {short_state} · {}×{} {}fps · {}/{} · {} · {}",
                 snap.output_width,
                 snap.output_height,
                 snap.target_fps,
                 format_mm_ss(cur_secs),
                 format_mm_ss(snap.requested_secs),
-                snap.audio_route.short_label()
+                snap.audio_route.short_label(),
+                snap.mic_status.short_label()
             )
         } else {
             format!("FlashClip · {phase_text}")
@@ -726,6 +776,9 @@ impl FlashClipTray {
         }
         if *id == self.id_full_save {
             return Some(TrayCommand::SaveFullReplay);
+        }
+        if *id == self.id_trim_clip {
+            return Some(TrayCommand::OpenTrimWindow);
         }
         if *id == self.id_copy_last {
             return Some(TrayCommand::CopyLastDiscordClip);
@@ -789,6 +842,15 @@ impl FlashClipTray {
         }
         if *id == self.id_audio_none {
             return Some(TrayCommand::SetAudioMode(AudioMode::VideoOnly));
+        }
+        if *id == self.id_mic_enable {
+            return Some(TrayCommand::ToggleMicEnabled);
+        }
+        if *id == self.id_mic_mute {
+            return Some(TrayCommand::ToggleMicMuted);
+        }
+        if *id == self.id_open_settings {
+            return Some(TrayCommand::OpenSettingsWindow);
         }
         if *id == self.id_open_folder {
             return Some(TrayCommand::OpenClipsFolder);

@@ -17,30 +17,35 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, SW_SHOWNORMAL, TranslateMessage,
+    DispatchMessageW, GetMessageW, IsDialogMessageW, MSG, SW_SHOWNORMAL, TranslateMessage,
 };
 use windows_core::{HSTRING, w};
 
 use flashclip::CaptureEngine;
+use flashclip::audio::enumerate_mic_endpoints;
 use flashclip::budget::MIB;
 use flashclip::clipboard::{
     ClipboardCopyOutcome, capture_clipboard_sequence, copy_file_to_clipboard_hdrop,
     copy_file_to_clipboard_hdrop_guarded, play_confirmation_chime, read_clipboard_hdrop_files,
 };
 use flashclip::config::{
-    AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_QUICK,
-    MonitorMode, OutputPreset, RamMode,
+    AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_MIC_MUTE,
+    HOTKEY_ID_QUICK, MonitorMode, OutputPreset, RamMode,
 };
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
+use flashclip::ring_buffer::HNS_PER_SEC;
 use flashclip::runtime::{
     AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase, SaveKind,
     SupervisorCmd, UiEvent,
 };
-use flashclip::save::{SaveJob, execute_save_job};
+use flashclip::save::{SaveJob, TrimExportJob, execute_save_job, execute_trim_job};
+use flashclip::settings::{SettingsUiEvent, SettingsWindow};
+use flashclip::startup::{SingleInstanceGuard, sync_startup_registration};
 use flashclip::timeline::qpc_now_hns;
 use flashclip::transcoder::{DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file};
 use flashclip::tray::{FlashClipTray, TrayCommand, install_menu_event_handler};
+use flashclip::trim::{TrimUiEvent, TrimWindow, probe_trim_source};
 
 fn attach_parent_console_if_cli() {
     unsafe {
@@ -75,7 +80,9 @@ struct SmokeOptions {
     quick_seconds: u32,
     fixed_ram_mib: Option<usize>,
     audio_mode: AudioMode,
+    mic_enabled: bool,
     verify_both: bool,
+    verify_trim: bool,
     test_clipboard: bool,
     emit_test_tone: bool,
 }
@@ -92,7 +99,9 @@ impl Default for SmokeOptions {
             quick_seconds: 20,
             fixed_ram_mib: None,
             audio_mode: AudioMode::IncludeAll,
+            mic_enabled: false,
             verify_both: true,
+            verify_trim: false,
             test_clipboard: false,
             emit_test_tone: false,
         }
@@ -189,6 +198,13 @@ fn parse_smoke_args(args: &[String]) -> Result<SmokeOptions> {
             "--quick-only" => {
                 opts.verify_both = false;
             }
+            "--mic-enabled" => {
+                opts.mic_enabled = true;
+            }
+            "--verify-trim" => {
+                opts.verify_both = true;
+                opts.verify_trim = true;
+            }
             "--test-clipboard" => {
                 opts.test_clipboard = true;
             }
@@ -229,16 +245,30 @@ fn print_connected_displays() {
     }
 }
 
-/// Phase 1 live acceptance harness using an isolated output folder and explicit clipboard opt-in (`--test-clipboard`).
+fn print_connected_mics() {
+    let mics = enumerate_mic_endpoints();
+    println!("Enumerated Active Microphones ({}):", mics.len());
+    for (idx, m) in mics.iter().enumerate() {
+        println!(
+            "  [{}] {} | Default={} | EndpointID={}",
+            idx, m.friendly_name, m.is_default, m.endpoint_id
+        );
+    }
+}
+
+/// Phase 1 & Phase 2 live acceptance harness using an isolated output folder and explicit clipboard opt-in (`--test-clipboard`).
 fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     let _com = ComThreadGuard::init(COINIT_MULTITHREADED)?;
     let _mf = AppMfGuard::acquire()?;
 
-    println!("=== FlashClip v0.2 (Phase 1) Pure-Rust Live Acceptance Test ===");
+    println!("=== FlashClip v0.2 (Phase 1+2) Pure-Rust Live Acceptance Test ===");
     print_connected_displays();
+    if opts.mic_enabled {
+        print_connected_mics();
+    }
 
     let isolated_root = std::env::temp_dir()
-        .join("FlashClip_Phase1_Smoke")
+        .join("FlashClip_Phase2_Smoke")
         .join(format!("run_{}", std::process::id()));
     fs::create_dir_all(&isolated_root)?;
 
@@ -250,6 +280,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         buffer_seconds: opts.buffer_seconds,
         quick_seconds: opts.quick_seconds,
         audio_mode: opts.audio_mode,
+        mic_enabled: opts.mic_enabled,
         output_dir: isolated_root.clone(),
         ..Default::default()
     };
@@ -318,8 +349,9 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         st.encoder_name, st.is_hardware_encoder
     );
     println!(
-        "Effective Audio   : {}",
-        st.audio_route.short_label()
+        "Effective Audio   : {} | {}",
+        st.audio_route.short_label(),
+        st.mic_status.short_label()
     );
     println!(
         "RAM Budget & Ring : {:.2}s buffered across {} GOPs | charged={:.2} MiB | planned={} MiB | ceiling={} MiB | shortfall={:?}",
@@ -422,6 +454,68 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         if !opts.test_clipboard && capture_clipboard_sequence() != clip_seq_before {
             log::warn!("Clipboard sequence changed externally during Full Replay test");
         }
+
+        // Optional Phase 2 Trimmer verification against the finalized Full Replay MP4:
+        if opts.verify_trim {
+            let trim_info = probe_trim_source(master_path)?;
+            let dur_hns = trim_info.duration_hns;
+            // Trim a sub-range from a non-zero offset `[1.25s, min(dur - 0.5s, 4.25s))` (non-IDR start!):
+            let in_hns = (12_500_000_i64).min(dur_hns / 4);
+            let out_hns = (dur_hns - 3_000_000).max(in_hns + 10_000_000).min(dur_hns);
+            let trim_out = execute_trim_job(
+                TrimExportJob {
+                    source_path: master_path.clone(),
+                    trim_start_hns: in_hns,
+                    trim_end_hns: out_hns,
+                    output_root: isolated_root.clone(),
+                    privacy_revision: 1,
+                    clipboard_seq: clip_seq_before,
+                    play_chime_on_success: false,
+                },
+                None,
+            )
+            .context("Phase 2 TrimExportJob failed")?;
+
+            let trim_share = trim_out
+                .share_path
+                .as_ref()
+                .context("Missing TrimDiscord share_path")?;
+            let trim_probe = probe_mp4_file(trim_share)?;
+            println!(
+                "Phase 2 Trim MP4  : {} ({} bytes = {:.3} MB, {}x{}, {:.2}s cut vs {:.2}s expected, audio_pkts={}, monotonic={}) in {} ms",
+                trim_share.display(),
+                trim_probe.file_bytes,
+                (trim_probe.file_bytes as f64) / 1_000_000.0,
+                trim_probe.width,
+                trim_probe.height,
+                trim_probe.duration_secs,
+                ((out_hns - in_hns) as f64) / (HNS_PER_SEC as f64),
+                trim_probe.decoded_audio_packets,
+                trim_probe.monotonic_timestamps,
+                trim_out.elapsed_ms
+            );
+            if !is_valid_discord_file_size(trim_probe.file_bytes) {
+                bail!(
+                    "Trimmed Discord MP4 violated <9,500,000 byte limit: {}",
+                    trim_probe.file_bytes
+                );
+            }
+            if !master_path.exists() {
+                bail!("Original Full Replay master MP4 was not preserved during trim!");
+            }
+            if opts.test_clipboard {
+                copy_file_to_clipboard_hdrop(trim_share)?;
+                let clip_files = read_clipboard_hdrop_files()?;
+                let exp_c = fs::canonicalize(trim_share).unwrap_or_else(|_| trim_share.clone());
+                let got_c = clip_files
+                    .first()
+                    .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                    .context("CF_HDROP empty after trim copy")?;
+                if exp_c != got_c {
+                    bail!("Trim CF_HDROP mismatch: expected {}, got {}", exp_c.display(), got_c.display());
+                }
+            }
+        }
     }
 
     // Let live capture continue for 400 ms after Full Replay to confirm uninterrupted live buffering:
@@ -511,7 +605,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     }
 
     engine.stop_and_join();
-    println!("PHASE 1 ACCEPTANCE TEST PASSED!");
+    println!("ACCEPTANCE TEST PASSED!");
     Ok(())
 }
 
@@ -519,11 +613,23 @@ fn run_desktop_tray_app() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+
+    // Enforce single tray instance per desktop session:
+    let Some(_instance_guard) = SingleInstanceGuard::try_acquire_default()? else {
+        return Ok(());
+    };
+
     let _com = ComThreadGuard::init(COINIT_APARTMENTTHREADED)?;
     let _mf = AppMfGuard::acquire()?;
 
     let (mut cfg, load_report) = FlashClipConfig::load_or_create()?;
     let cfg_path = load_report.path.clone();
+
+    // Heal moved portable `.exe` path in HKCU\...\Run when `start_with_windows` is enabled,
+    // or ensure owned value is removed when disabled:
+    if let Ok(exe_path) = std::env::current_exe() {
+        let _ = sync_startup_registration(cfg.start_with_windows, &exe_path);
+    }
 
     let (win_ev_tx, win_ev_rx) = bounded::<ControlWindowEvent>(128);
     let control_win = ControlWindow::create(win_ev_tx)?;
@@ -532,12 +638,17 @@ fn run_desktop_tray_app() -> Result<()> {
     let (menu_tx, menu_rx) = bounded::<MenuId>(64);
     install_menu_event_handler(menu_tx, wake_handle);
 
+    let (settings_ev_tx, settings_ev_rx) = bounded::<SettingsUiEvent>(32);
+    let (trim_ev_tx, trim_ev_rx) = bounded::<TrimUiEvent>(32);
+    let mut settings_win: Option<SettingsWindow> = None;
+    let mut trim_win: Option<TrimWindow> = None;
+
     let (mut hotkeys, hk_warnings) = HotkeyBindings::register_initial(control_win.hwnd(), &cfg);
-    let initial_displays = enumerate_displays();
+    let mut known_displays = enumerate_displays();
 
     let mut tray = FlashClipTray::new(
         &cfg,
-        &initial_displays,
+        &known_displays,
         &hotkeys.quick_label,
         &hotkeys.full_label,
     )?;
@@ -548,6 +659,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let mut config_revision: u64 = 1;
     let privacy_gate = engine.privacy_gate().clone();
     let mut last_discord_clip: Option<PathBuf> = None;
+    let mut latest_master_clip: Option<PathBuf> = None;
     let mut transient_notice: Option<(String, Instant)> = load_report
         .notices
         .first()
@@ -570,8 +682,19 @@ fn run_desktop_tray_app() -> Result<()> {
             break;
         }
         unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            let handled_by_settings = settings_win
+                .as_ref()
+                .filter(|w| w.is_alive())
+                .is_some_and(|w| IsDialogMessageW(w.hwnd(), &msg).as_bool());
+            let handled_by_trim = !handled_by_settings
+                && trim_win
+                    .as_ref()
+                    .filter(|w| w.is_alive())
+                    .is_some_and(|w| IsDialogMessageW(w.hwnd(), &msg).as_bool());
+            if !handled_by_settings && !handled_by_trim {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         // 1. Drain Win32 control window broadcasts & global hotkeys:
@@ -595,6 +718,18 @@ fn run_desktop_tray_app() -> Result<()> {
                             clipboard_seq: clip_seq,
                             privacy_revision: priv_rev,
                         });
+                    } else if hk_id == HOTKEY_ID_MIC_MUTE && cfg.mic_enabled {
+                        cfg.mic_muted = !cfg.mic_muted;
+                        engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
+                        tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                        let _ = cfg.save_to_atomic(&cfg_path);
+                        let msg_txt = if cfg.mic_muted {
+                            "Microphone muted"
+                        } else {
+                            "Microphone unmuted"
+                        };
+                        transient_notice =
+                            Some((msg_txt.to_string(), Instant::now() + Duration::from_secs(4)));
                     }
                 }
                 ControlWindowEvent::DisplayChanged => {
@@ -627,10 +762,14 @@ fn run_desktop_tray_app() -> Result<()> {
             match uev {
                 UiEvent::StateUpdated => {}
                 UiEvent::DisplaysUpdated(list) => {
-                    tray.sync_display_list(&list, &cfg);
+                    known_displays = list;
+                    tray.sync_display_list(&known_displays, &cfg);
                     tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
                 }
                 UiEvent::SaveRejectedBusy => {
+                    if let Some(ref tw) = trim_win {
+                        tw.notify_export_finished("Another save/trim is already running.");
+                    }
                     transient_notice = Some((
                         "Saving already in progress".to_string(),
                         Instant::now() + Duration::from_secs(4),
@@ -646,6 +785,9 @@ fn run_desktop_tray_app() -> Result<()> {
                             if outcome.play_chime {
                                 play_confirmation_chime();
                             }
+                            if let Some(ref mp) = outcome.master_path {
+                                latest_master_clip = Some(mp.clone());
+                            }
                             let name = outcome
                                 .master_path
                                 .as_ref()
@@ -653,17 +795,25 @@ fn run_desktop_tray_app() -> Result<()> {
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("clip.mp4");
                             transient_notice = Some((
-                                format!("Saved Full Replay ({name})"),
+                                format!("Saved Full Replay ({name}) — Trim ready in menu"),
                                 Instant::now() + Duration::from_secs(6),
                             ));
                         }
-                        SaveKind::QuickDiscord => {
+                        SaveKind::QuickDiscord | SaveKind::TrimDiscord => {
+                            let is_trim = outcome.kind == SaveKind::TrimDiscord;
+                            let label_kind = if is_trim { "trimmed Discord clip" } else { "Discord clip" };
+
                             if !privacy_gate.admits_clipboard_copy(outcome.privacy_revision) {
-                                transient_notice = Some((
-                                    "Saved Discord clip · Auto-copy suppressed after privacy change"
-                                        .to_string(),
-                                    Instant::now() + Duration::from_secs(8),
-                                ));
+                                let msg_txt = format!(
+                                    "Saved {label_kind} · Auto-copy suppressed after privacy change"
+                                );
+                                if is_trim
+                                    && let Some(ref tw) = trim_win
+                                {
+                                    tw.notify_export_finished(&msg_txt);
+                                }
+                                transient_notice =
+                                    Some((msg_txt, Instant::now() + Duration::from_secs(8)));
                             } else if let ClipboardStatus::ReadyToCopy {
                                 ref path,
                                 press_seq,
@@ -683,21 +833,42 @@ fn run_desktop_tray_app() -> Result<()> {
                                         }
                                         let mb = (outcome.share_bytes.unwrap_or(0) as f64)
                                             / 1_000_000.0;
+                                        let msg_txt = format!(
+                                            "Copied {label_kind} ({mb:.2} MB, Ctrl+V ready)"
+                                        );
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            tw.notify_export_finished(&msg_txt);
+                                        }
                                         transient_notice = Some((
-                                            format!("Copied Discord clip ({mb:.2} MB, Ctrl+V ready)"),
+                                            msg_txt,
                                             Instant::now() + Duration::from_secs(6),
                                         ));
                                     }
                                     Ok(ClipboardCopyOutcome::SkippedSequenceChanged { .. }) => {
+                                        let msg_txt = format!(
+                                            "Saved {label_kind} · Clipboard changed (use Copy Last Clip)"
+                                        );
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            tw.notify_export_finished(&msg_txt);
+                                        }
                                         transient_notice = Some((
-                                            "Saved Discord clip · Clipboard changed (use Copy Last Clip)"
-                                                .to_string(),
+                                            msg_txt,
                                             Instant::now() + Duration::from_secs(8),
                                         ));
                                     }
                                     Err(e) => {
+                                        let msg_txt = format!("Saved · Copy failed ({e})");
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            tw.notify_export_finished(&msg_txt);
+                                        }
                                         transient_notice = Some((
-                                            format!("Saved · Copy failed ({e})"),
+                                            msg_txt,
                                             Instant::now() + Duration::from_secs(8),
                                         ));
                                     }
@@ -707,10 +878,108 @@ fn run_desktop_tray_app() -> Result<()> {
                     }
                 }
                 UiEvent::SaveCompleted(Err(err_msg)) => {
+                    if let Some(ref tw) = trim_win {
+                        tw.notify_export_finished(&format!("Export failed: {err_msg}"));
+                    }
                     transient_notice = Some((
                         format!("Save failed: {err_msg}"),
                         Instant::now() + Duration::from_secs(10),
                     ));
+                }
+            }
+        }
+
+        // 2b. Drain native SettingsWindow events:
+        while let Ok(sev) = settings_ev_rx.try_recv() {
+            match sev {
+                SettingsUiEvent::WindowClosed => {
+                    settings_win = None;
+                }
+                SettingsUiEvent::ApplyRequested {
+                    mut draft,
+                    close_on_success,
+                } => {
+                    if let Err(e) = draft.validate_and_normalize() {
+                        if let Some(ref sw) = settings_win {
+                            sw.notify_apply_outcome(None, &format!("Validation failed: {e}"), false);
+                        }
+                        continue;
+                    }
+
+                    // 1. Transactional OS hotkey registration FIRST (rolls back automatically on conflict!):
+                    if let Err(hk_err) = hotkeys.try_rebind(&draft) {
+                        if let Some(ref sw) = settings_win {
+                            sw.notify_apply_outcome(
+                                None,
+                                &format!("Shortcut conflict (rolled back): {hk_err}"),
+                                false,
+                            );
+                        }
+                        continue;
+                    }
+
+                    // 2. Sync per-user Windows Startup registry entry if changed:
+                    let mut startup_warning: Option<String> = None;
+                    if draft.start_with_windows != cfg.start_with_windows
+                        && let Ok(exe_path) = std::env::current_exe()
+                        && let Err(e) = sync_startup_registration(draft.start_with_windows, &exe_path)
+                    {
+                        startup_warning = Some(format!("Startup registry warning: {e}"));
+                    }
+
+                    // 3. Enforce privacy gate on any audio/mic route transition:
+                    if privacy_gate.on_audio_config_change(&cfg, &draft) {
+                        last_discord_clip = None;
+                        tray.set_last_clip_available(None);
+                    }
+
+                    cfg = *draft;
+                    config_revision += 1;
+                    engine.send_cmd(SupervisorCmd::ApplyConfig {
+                        revision: config_revision,
+                        config: Box::new(cfg.clone()),
+                    });
+                    tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+
+                    let status_note = match (cfg.save_to_atomic(&cfg_path), startup_warning) {
+                        (Err(e), _) => format!("Applied for session only (config write failed: {e})"),
+                        (Ok(()), Some(sw_warn)) => format!("Settings applied ({sw_warn})"),
+                        (Ok(()), None) => "Settings applied and saved.".to_string(),
+                    };
+
+                    if let Some(ref sw) = settings_win {
+                        sw.notify_apply_outcome(Some(&cfg), &status_note, close_on_success);
+                    }
+                    if close_on_success {
+                        settings_win = None;
+                    }
+                    transient_notice =
+                        Some((status_note, Instant::now() + Duration::from_secs(6)));
+                }
+            }
+        }
+
+        // 2c. Drain native TrimWindow events:
+        while let Ok(tev) = trim_ev_rx.try_recv() {
+            match tev {
+                TrimUiEvent::WindowClosed => {
+                    trim_win = None;
+                }
+                TrimUiEvent::CancelTrim => {
+                    engine.send_cmd(SupervisorCmd::CancelActiveSave);
+                }
+                TrimUiEvent::RequestTrim {
+                    source_path,
+                    in_hns,
+                    out_hns,
+                } => {
+                    engine.send_cmd(SupervisorCmd::SubmitTrim {
+                        source_path,
+                        trim_start_hns: in_hns,
+                        trim_end_hns: out_hns,
+                        clipboard_seq: capture_clipboard_sequence(),
+                        privacy_revision: privacy_gate.current_revision(),
+                    });
                 }
             }
         }
@@ -738,6 +1007,29 @@ fn run_desktop_tray_app() -> Result<()> {
                         clipboard_seq: capture_clipboard_sequence(),
                         privacy_revision: privacy_gate.current_revision(),
                     });
+                }
+                TrayCommand::OpenTrimWindow => {
+                    if let Some(ref tw) = trim_win
+                        && tw.is_alive()
+                    {
+                        tw.focus();
+                    } else {
+                        match TrimWindow::open(
+                            cfg.output_dir.clone(),
+                            latest_master_clip.as_deref(),
+                            trim_ev_tx.clone(),
+                            wake_handle,
+                            true,
+                        ) {
+                            Ok(win) => trim_win = Some(win),
+                            Err(e) => {
+                                transient_notice = Some((
+                                    format!("Failed opening trimmer: {e}"),
+                                    Instant::now() + Duration::from_secs(6),
+                                ));
+                            }
+                        }
+                    }
                 }
                 TrayCommand::CopyLastDiscordClip => {
                     if let Some(ref last_path) = last_discord_clip {
@@ -834,6 +1126,59 @@ fn run_desktop_tray_app() -> Result<()> {
                     cfg.audio_mode = mode;
                     config_mutated = true;
                 }
+                TrayCommand::ToggleMicEnabled => {
+                    let mut next = cfg.clone();
+                    next.mic_enabled = !cfg.mic_enabled;
+                    if !next.mic_enabled {
+                        next.mic_muted = false;
+                    }
+                    if privacy_gate.on_audio_config_change(&cfg, &next) {
+                        last_discord_clip = None;
+                        tray.set_last_clip_available(None);
+                    }
+                    cfg = next;
+                    config_mutated = true;
+                }
+                TrayCommand::ToggleMicMuted => {
+                    if cfg.mic_enabled {
+                        cfg.mic_muted = !cfg.mic_muted;
+                        engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
+                        tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                        if let Err(e) = cfg.save_to_atomic(&cfg_path) {
+                            transient_notice = Some((
+                                format!("Applied mic mute for session only ({e})"),
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                }
+                TrayCommand::OpenSettingsWindow => {
+                    if let Some(ref sw) = settings_win
+                        && sw.is_alive()
+                    {
+                        sw.focus();
+                    } else {
+                        let mics = enumerate_mic_endpoints();
+                        let charged = engine.status().charged_bytes;
+                        match SettingsWindow::open(
+                            &cfg,
+                            &known_displays,
+                            &mics,
+                            charged,
+                            settings_ev_tx.clone(),
+                            wake_handle,
+                            true,
+                        ) {
+                            Ok(win) => settings_win = Some(win),
+                            Err(e) => {
+                                transient_notice = Some((
+                                    format!("Failed opening settings: {e}"),
+                                    Instant::now() + Duration::from_secs(6),
+                                ));
+                            }
+                        }
+                    }
+                }
                 TrayCommand::OpenClipsFolder => {
                     open_in_explorer_or_default(&cfg.output_dir);
                 }
@@ -847,10 +1192,17 @@ fn run_desktop_tray_app() -> Result<()> {
                 TrayCommand::ReloadConfig => {
                     match FlashClipConfig::load_or_create_at(&cfg_path) {
                         Ok((reloaded, rep)) => {
-                            if privacy_gate.on_audio_mode_change(cfg.audio_mode, reloaded.audio_mode)
-                            {
+                            if privacy_gate.on_audio_config_change(&cfg, &reloaded) {
                                 last_discord_clip = None;
                                 tray.set_last_clip_available(None);
+                            }
+                            if reloaded.start_with_windows != cfg.start_with_windows
+                                && let Ok(exe_path) = std::env::current_exe()
+                            {
+                                let _ = sync_startup_registration(
+                                    reloaded.start_with_windows,
+                                    &exe_path,
+                                );
                             }
                             let hk_rebind_err = hotkeys.try_rebind(&reloaded).err();
                             cfg = reloaded;
@@ -921,6 +1273,8 @@ fn run_desktop_tray_app() -> Result<()> {
         );
     }
 
+    drop(settings_win);
+    drop(trim_win);
     hotkeys.unregister_all();
     engine.stop_and_join();
     drop(tray);
@@ -955,6 +1309,9 @@ fn main() {
             } else if first == "--list-displays" {
                 print_connected_displays();
                 return;
+            } else if first == "--list-mics" {
+                print_connected_mics();
+                return;
             } else if first == "--version" || first == "-V" {
                 println!("FlashClip {}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -964,12 +1321,13 @@ fn main() {
                      Usage:\n  \
                      flashclip.exe                              Launch background system tray Instant Replay\n  \
                      flashclip.exe --list-displays              List enumerated monitors, refresh rates & device paths\n  \
+                     flashclip.exe --list-mics                  List enumerated active microphone endpoints\n  \
                      flashclip.exe --smoke-test [s] [options]   Run isolated live GPU/audio acceptance test\n    \
                        --monitor primary|active_game|specific:<key>\n    \
                        --preset native|fit_1080p|fit_720p\n    \
                        --fps <30|60|120>  --buffer-seconds <5..1800>  --quick-seconds <5..60>\n    \
                        --ram-mib <fixed_mib>  --audio-mode exclude_discord|include_all|game_only|video_only\n    \
-                       --verify-both  --test-clipboard  --emit-test-tone",
+                       --mic-enabled  --verify-trim  --verify-both  --test-clipboard  --emit-test-tone",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;

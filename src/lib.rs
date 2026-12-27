@@ -6,13 +6,17 @@ pub mod config;
 pub mod control_window;
 pub mod display;
 pub mod encoder;
+pub mod mixer;
 pub mod muxer;
 pub mod ring_buffer;
 pub mod runtime;
 pub mod save;
+pub mod settings;
+pub mod startup;
 pub mod timeline;
 pub mod transcoder;
 pub mod tray;
+pub mod trim;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +36,7 @@ use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
 
 use crate::audio::{
     AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd, GameAudioTarget,
-    is_process_still_alive_with_creation_time,
+    MicSessionSpec, is_process_still_alive_with_creation_time,
 };
 use crate::budget::{
     BudgetTracker, ReplayBudgetPlan, SystemMemorySnapshot, plan_replay_budget, probe_system_memory,
@@ -51,11 +55,12 @@ use crate::display::{
 use crate::encoder::HardwareH264Encoder;
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
 use crate::runtime::{
-    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, EpochHealthGate, OwnedHandle, PauseReason,
-    PrivacyClipboardGate, RuntimePhase, RuntimeStatusSnapshot, SaveKind, SupervisorCmd, UiEvent,
-    WinRtThreadGuard,
+    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, EffectiveMicStatus, EpochHealthGate,
+    OwnedHandle, PauseReason, PrivacyClipboardGate, RuntimePhase, RuntimeStatusSnapshot, SaveKind,
+    SupervisorCmd, UiEvent, WinRtThreadGuard,
 };
-use crate::save::{SaveJob, SaveWorker, execute_save_job};
+use crate::save::{SaveJob, SaveWorker, TrimExportJob, execute_save_job};
+use crate::startup::{IdleTransition, evaluate_idle_auto_pause, query_system_idle_ms};
 use crate::timeline::{EpochTimeline, VideoTickDecision, qpc_now_hns};
 use crate::transcoder::DiscordTranscodePlan;
 
@@ -150,6 +155,11 @@ impl CaptureEngine {
             tracker,
         )));
 
+        let init_mic_status = if cfg.audio_mode.has_audio() && cfg.mic_enabled {
+            EffectiveMicStatus::Initializing
+        } else {
+            EffectiveMicStatus::Off
+        };
         let init_status = RuntimeStatusSnapshot {
             requested_secs: cfg.buffer_seconds,
             estimated_secs: initial_budget.estimated_seconds,
@@ -157,6 +167,7 @@ impl CaptureEngine {
             ceiling_mib: initial_budget.ceiling_mib,
             shortfall_notice: initial_budget.shortfall_notice.clone(),
             target_fps: cfg.fps,
+            mic_status: init_mic_status,
             ..Default::default()
         };
         let status_snapshot = Arc::new(Mutex::new(init_status));
@@ -361,7 +372,7 @@ fn capture_contract_changed(old: &FlashClipConfig, new: &FlashClipConfig) -> boo
         || old.fps != new.fps
         || old.video_bitrate_bps != new.video_bitrate_bps
         || old.audio_bitrate_bps != new.audio_bitrate_bps
-        || old.audio_mode != new.audio_mode
+        || !old.audio_privacy_route_matches(new)
         || old.capture_cursor != new.capture_cursor
         || old.game_exes != new.game_exes
 }
@@ -851,6 +862,7 @@ fn run_supervisor_loop(
     let mut manual_paused = false;
     let mut session_locked = false;
     let mut system_suspended = false;
+    let mut idle_paused = false;
     let mut frozen_unfocused_game: Option<String> = None;
     let mut active_game_identity: Option<GameIdentity> = None;
 
@@ -870,12 +882,18 @@ fn run_supervisor_loop(
     let mut current_phase = RuntimePhase::Starting;
     let mut effective_audio_route =
         idle_audio_route_for_mode(cfg.audio_mode, game_tracker.pinned_exe_stem());
+    let mut effective_mic_status = if cfg.audio_mode.has_audio() && cfg.mic_enabled {
+        EffectiveMicStatus::Initializing
+    } else {
+        EffectiveMicStatus::Off
+    };
     let mut last_error: Option<String> = None;
     let mut recovery_attempt: u32 = 0;
     let mut retry_after: Option<Instant> = None;
     let mut topology_debounce_until: Option<Instant> = None;
     let mut user_requested_display_refresh = false;
     let mut last_game_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_idle_check = Instant::now();
     let mut last_mem_check = Instant::now();
     let mut last_ui_status_push = Instant::now() - Duration::from_secs(2);
     let mut latest_applied_revision: u64 = 0;
@@ -899,9 +917,11 @@ fn run_supervisor_loop(
                     let new_cfg = *config;
 
                     let old_mode = cfg.monitor_mode;
-                    let old_audio_mode = cfg.audio_mode;
                     let restart_needed = capture_contract_changed(&cfg, &new_cfg);
-                    let privacy_route_changed = old_audio_mode != new_cfg.audio_mode;
+                    let privacy_route_changed = !cfg.audio_privacy_route_matches(&new_cfg);
+                    let mix_params_changed = (cfg.system_gain - new_cfg.system_gain).abs() > 1e-5
+                        || (cfg.mic_gain - new_cfg.mic_gain).abs() > 1e-5
+                        || cfg.mic_muted != new_cfg.mic_muted;
                     let was_faulted = matches!(
                         current_phase,
                         RuntimePhase::Faulted(_) | RuntimePhase::Recovering { .. }
@@ -965,6 +985,11 @@ fn run_supervisor_loop(
                         epoch_health_opt = None;
                         effective_audio_route =
                             idle_audio_route_for_mode(cfg.audio_mode, game_tracker.pinned_exe_stem());
+                        effective_mic_status = if cfg.audio_mode.has_audio() && cfg.mic_enabled {
+                            EffectiveMicStatus::Initializing
+                        } else {
+                            EffectiveMicStatus::Off
+                        };
                         audio_ctrl.send(AudioWorkerCmd::StopStream);
                         let _ = audio_ctrl.drain_control_events();
                         while audio_pkt_rx.try_recv().is_ok() {}
@@ -977,6 +1002,21 @@ fn run_supervisor_loop(
                             None,
                             "Desktop",
                         );
+                    } else if mix_params_changed {
+                        audio_ctrl.send(AudioWorkerCmd::UpdateMixParams {
+                            system_gain: cfg.system_gain,
+                            mic_gain: cfg.mic_gain,
+                            mic_muted: cfg.mic_muted,
+                        });
+                    }
+
+                    if cfg.idle_minutes == 0 && idle_paused {
+                        idle_paused = false;
+                        if !manual_paused && !session_locked && !system_suspended {
+                            ring_buffer.lock().set_paused(false);
+                            current_phase = RuntimePhase::Starting;
+                            force_rebuild = true;
+                        }
                     }
 
                     if restart_needed || was_faulted {
@@ -1053,9 +1093,11 @@ fn run_supervisor_loop(
                         PauseReason::Manual => manual_paused = false,
                         PauseReason::SessionLocked => session_locked = false,
                         PauseReason::SystemSuspended => system_suspended = false,
+                        PauseReason::IdleTimeout => idle_paused = false,
                         _ => manual_paused = false,
                     }
                     if !manual_paused && !session_locked && !system_suspended {
+                        idle_paused = false;
                         ring_buffer.lock().set_paused(false);
                         displays = enumerate_displays();
                         let _ = ui_tx.try_send(UiEvent::DisplaysUpdated(displays.clone()));
@@ -1069,6 +1111,15 @@ fn run_supervisor_loop(
                             current_phase = RuntimePhase::Starting;
                         }
                         force_rebuild = true;
+                    } else {
+                        // Preserve higher-priority surviving pause (e.g. Manual pause surviving SessionUnlocked!):
+                        current_phase = RuntimePhase::Paused(if session_locked {
+                            PauseReason::SessionLocked
+                        } else if system_suspended {
+                            PauseReason::SystemSuspended
+                        } else {
+                            PauseReason::Manual
+                        });
                     }
                 }
                 SupervisorCmd::PinCurrentGame => {
@@ -1111,8 +1162,56 @@ fn run_supervisor_loop(
                         force_rebuild = true;
                     }
                 }
+                SupervisorCmd::SetMicMuted(muted) => {
+                    cfg.mic_muted = muted;
+                    audio_ctrl.send(AudioWorkerCmd::UpdateMixParams {
+                        system_gain: cfg.system_gain,
+                        mic_gain: cfg.mic_gain,
+                        mic_muted: muted,
+                    });
+                }
                 SupervisorCmd::CancelActiveSave => {
                     save_worker.request_cancel_active();
+                }
+                SupervisorCmd::SubmitTrim {
+                    source_path,
+                    trim_start_hns,
+                    trim_end_hns,
+                    clipboard_seq,
+                    privacy_revision,
+                } => {
+                    if save_worker.is_busy() {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
+                        continue;
+                    }
+                    let pending_privacy_tightening =
+                        privacy_gate.current_revision() > active_privacy_revision;
+                    let effective_trim_privacy_rev = if pending_privacy_tightening {
+                        0
+                    } else {
+                        privacy_revision
+                    };
+                    let allow_chime =
+                        cfg.play_sound && !effective_audio_route.would_capture_own_chime();
+
+                    let trim_job = TrimExportJob {
+                        source_path,
+                        trim_start_hns,
+                        trim_end_hns,
+                        output_root: cfg.output_dir.clone(),
+                        privacy_revision: effective_trim_privacy_rev,
+                        clipboard_seq,
+                        play_chime_on_success: allow_chime,
+                    };
+                    if !save_worker.try_submit_trim(trim_job) {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                    }
+                    if let Some(ref w) = wake {
+                        w.wake();
+                    }
                 }
                 SupervisorCmd::Save {
                     kind,
@@ -1152,6 +1251,7 @@ fn run_supervisor_loop(
                                 rb.snapshot_tail(pressed_rel_pts, cfg.effective_quick_seconds())
                             }
                             SaveKind::FullReplay => rb.snapshot(),
+                            SaveKind::TrimDiscord => None,
                         }
                     };
 
@@ -1242,6 +1342,14 @@ fn run_supervisor_loop(
                         }
                         effective_audio_route = route;
                         ring_buffer.lock().set_audio_config(config);
+                    }
+                }
+                AudioControlEvent::MicStatusChanged {
+                    epoch: ev_ep,
+                    status,
+                } => {
+                    if ev_ep == epoch {
+                        effective_mic_status = status;
                     }
                 }
                 AudioControlEvent::RouteInvalidated {
@@ -1374,8 +1482,52 @@ fn run_supervisor_loop(
             }
         }
 
+        // 5b. Periodic 1-second optional idle auto-pause check (wrap-safe `GetLastInputInfo`, vetoed by eligible game for controller play):
+        if last_idle_check.elapsed() >= Duration::from_secs(1) {
+            last_idle_check = Instant::now();
+            let hard_paused = manual_paused || session_locked || system_suspended;
+            let eligible_game_active = active_game_identity.is_some()
+                || game_tracker.accepted_game().is_some()
+                || frozen_unfocused_game.is_some();
+            if let Some(idle_ms) = query_system_idle_ms() {
+                match evaluate_idle_auto_pause(
+                    cfg.idle_minutes,
+                    idle_ms,
+                    idle_paused,
+                    hard_paused,
+                    eligible_game_active,
+                ) {
+                    IdleTransition::EnterIdlePause => {
+                        idle_paused = true;
+                        if let Some(p) = pipeline_opt.take() {
+                            p.retire();
+                        }
+                        epoch_health_opt = None;
+                        audio_ctrl.send(AudioWorkerCmd::StopStream);
+                        ring_buffer.lock().set_paused(true);
+                        current_phase = RuntimePhase::Paused(PauseReason::IdleTimeout);
+                    }
+                    IdleTransition::ExitIdlePause => {
+                        idle_paused = false;
+                        if !hard_paused {
+                            ring_buffer.lock().set_paused(false);
+                            reset_phase_for_retry(
+                                &mut current_phase,
+                                &mut recovery_attempt,
+                                &mut retry_after,
+                                &mut last_error,
+                            );
+                            current_phase = RuntimePhase::Starting;
+                            force_rebuild = true;
+                        }
+                    }
+                    IdleTransition::NoChange => {}
+                }
+            }
+        }
+
         // 6. Rebuild / start capture epoch when needed and not paused or in backoff:
-        let is_any_hard_paused = manual_paused || session_locked || system_suspended;
+        let is_any_hard_paused = manual_paused || session_locked || system_suspended || idle_paused;
         if force_rebuild && !is_any_hard_paused {
             if let Some(p) = pipeline_opt.take() {
                 p.retire();
@@ -1525,12 +1677,19 @@ fn run_supervisor_loop(
                                 );
                                 rb.set_paused(false);
                             }
-                            audio_ctrl.send(AudioWorkerCmd::StartEpoch {
+                            audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
                                 epoch,
                                 mode: cfg.audio_mode,
                                 bitrate_bps: cfg.audio_bitrate_bps,
                                 game_target: resolved_audio.game_target,
                                 pinned_exe_stem: resolved_audio.pinned_exe_stem,
+                                mic: MicSessionSpec {
+                                    enabled: cfg.mic_enabled,
+                                    muted: cfg.mic_muted,
+                                    endpoint_id: cfg.mic_endpoint_id.clone(),
+                                    system_gain: cfg.system_gain,
+                                    mic_gain: cfg.mic_gain,
+                                },
                             });
                             pipe.request_immediate_idr();
                             current_phase = RuntimePhase::Warming;
@@ -1917,6 +2076,11 @@ fn run_supervisor_loop(
             snap.ceiling_mib = budget.ceiling_mib;
             snap.shortfall_notice = budget.shortfall_notice.clone();
             snap.audio_route = effective_audio_route.clone();
+            snap.mic_status = if !cfg.audio_mode.has_audio() || !cfg.mic_enabled {
+                EffectiveMicStatus::Off
+            } else {
+                effective_mic_status.clone()
+            };
             snap.last_error = last_error.clone();
 
             if let Some(ref pipe) = pipeline_opt {
