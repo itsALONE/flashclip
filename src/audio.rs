@@ -2136,7 +2136,9 @@ pub fn apply_focus_grace_pause_transition(
 ) {
     *focus_paused = paused;
     if added_paused_delta_hns > 0 {
-        *paused_accum_hns = paused_accum_hns.saturating_add(added_paused_delta_hns);
+        *paused_accum_hns = paused_accum_hns
+            .checked_add(added_paused_delta_hns)
+            .unwrap_or(i64::MAX);
     }
 }
 

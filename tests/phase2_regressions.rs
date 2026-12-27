@@ -64,13 +64,15 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    CaptureEngine, ForegroundFocusSample, RetiringAudioEpochTracker, RetiringEpochSpan,
-    admits_outcome_auto_clipboard_copy, apply_privacy_boundary_epoch_reset,
-    drain_and_process_audio_control_with_stop_fence,
+    ApplyConfigRecoveryDecision, CaptureEngine, ForegroundFocusSample, MAX_RECOVERY_ATTEMPTS,
+    RetiringAudioEpochTracker, RetiringEpochSpan, admits_outcome_auto_clipboard_copy,
+    apply_privacy_boundary_epoch_reset, drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
-    is_eligible_game_vetoing_idle, process_drained_audio_control_batch,
-    process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
-    reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
+    handle_supervisor_apply_config_audio_and_recovery, handle_supervisor_pause_command,
+    handle_supervisor_resume_command, is_eligible_game_vetoing_idle,
+    process_drained_audio_control_batch, process_drained_audio_control_batch_with_tracker,
+    reconcile_foreground_game_poll, reset_phase_for_retry,
+    resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -5653,4 +5655,712 @@ fn regression_p2_r8_02_sparse_failed_epochs_across_merged_retiring_spans_never_f
         attempt_b, 1,
         "Already-counted epoch 10 + outside epoch 1000 falsely incremented recovery_attempt for unfailed epoch 50!"
     );
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 8 Regressions (870af60..db39ca4 Fixes 1 ..= 2)
+// ============================================================================
+
+/// Round-8 Sign-Off Fix #1a (P1): `Pause` (and `Pause` -> `Resume`) with an undrained eligible `EncoderFailed`
+/// in `AudioControlMailbox` (including both pre-stop mailbox failures AND late post-stop/timed-out retiring-epoch
+/// teardown failures) NEVER discards the failure: it increments `recovery_attempt`, preserves `recovery_attempt`
+/// across `Pause` -> `Resume`, escalates to `RuntimePhase::Faulted` upon reaching `MAX_RECOVERY_ATTEMPTS` (8),
+/// and strictly enforces the `UPGRADE_PLAN.md:97` privacy-clear invariant (`privacy_revision` bump + RAM history purge).
+#[test]
+fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_and_escalate_to_faulted_while_clearing_private_history()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(64);
+
+    let cfg = FlashClipConfig {
+        audio_mode: AudioMode::IncludeAll,
+        mic_enabled: true,
+        mic_muted: false,
+        ..Default::default()
+    };
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 10u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Active {
+        device_label: "Default Mic".to_string(),
+        muted: false,
+    };
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+    let mut manual_paused = false;
+    let mut session_locked = false;
+    let mut system_suspended = false;
+    let mut idle_paused = false;
+    let mut frozen_unfocused = None;
+
+    // 1. Steps 1..=6: Undrained eligible `EncoderFailed` sitting in `AudioControlMailbox` when `Pause` runs,
+    //    followed by `Resume(Manual)` — `recovery_attempt` MUST increment and persist across `Pause` -> `Resume`!
+    for expected_attempt in 1..=6u32 {
+        let rev_before_pause = active_privacy_rev;
+        let epoch_before_pause = epoch;
+        {
+            let mut g = rb.lock();
+            g.start_new_epoch_with_privacy(
+                epoch,
+                active_privacy_rev,
+                Some(sample_video_cfg()),
+                Some(sample_audio_cfg()),
+                "Valorant",
+            );
+            assert!(g.push_video_packet_epoch(
+                epoch,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4][..]),
+                    pts_hns: 0,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+            assert!(g.push_audio_packet_epoch(
+                epoch,
+                EncodedPacket {
+                    data: Arc::from(&[0xAA, 0xBB, 0xCC][..]),
+                    pts_hns: 0,
+                    duration_hns: 213_333,
+                    is_keyframe: true,
+                }
+            ));
+            assert!(g.snapshot().is_some());
+        }
+
+        // Queue an undrained eligible `EncoderFailed` for `epoch_before_pause` right before `Pause`:
+        audio_ctrl
+            .control_mailbox()
+            .publish(AudioControlEvent::EncoderFailed {
+                epoch: epoch_before_pause,
+                error: format!("Undrained AAC failure #{expected_attempt} before Pause"),
+            });
+
+        handle_supervisor_pause_command(
+            PauseReason::Manual,
+            &cfg,
+            None,
+            &mut manual_paused,
+            &mut session_locked,
+            &mut system_suspended,
+            &mut frozen_unfocused,
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(250),
+        );
+
+        assert!(manual_paused);
+        assert_eq!(
+            recovery_attempt, expected_attempt,
+            "Pause discarded undrained EncoderFailed instead of incrementing recovery_attempt!"
+        );
+        assert_eq!(
+            current_phase,
+            RuntimePhase::Paused(PauseReason::Manual),
+            "Below threshold ({expected_attempt} < 8), Pause must stay in RuntimePhase::Paused(Manual)"
+        );
+        // Verify UPGRADE_PLAN.md:97 privacy-clear invariant on Manual Pause:
+        assert!(active_privacy_rev > rev_before_pause);
+        assert!(!privacy_gate.admits_clipboard_copy(rev_before_pause));
+        assert!(epoch > epoch_before_pause);
+        {
+            let g = rb.lock();
+            assert_eq!(g.gop_count(), 0, "Manual Pause must clear buffered GOPs");
+            assert_eq!(g.total_bytes(), 0, "Manual Pause must clear buffered audio/video bytes");
+            assert!(g.snapshot().is_none());
+        }
+        let mut saw_privacy_reset_ev = false;
+        while let Ok(ev) = ui_rx.try_recv() {
+            if matches!(ev, UiEvent::PrivacyBoundaryReset) {
+                saw_privacy_reset_ev = true;
+            }
+        }
+        assert!(saw_privacy_reset_ev, "Manual Pause must emit UiEvent::PrivacyBoundaryReset");
+
+        // Now `Resume(Manual)` -> MUST NOT lose `recovery_attempt`!
+        let should_rebuild = handle_supervisor_resume_command(
+            PauseReason::Manual,
+            &mut manual_paused,
+            &mut session_locked,
+            &mut system_suspended,
+            &mut idle_paused,
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(250),
+        );
+        assert!(should_rebuild);
+        assert!(!manual_paused);
+        assert_eq!(current_phase, RuntimePhase::Starting);
+        assert_eq!(
+            recovery_attempt, expected_attempt,
+            "Resume wiped accumulated recovery_attempt across Pause -> Resume!"
+        );
+        epoch += 1;
+        current_phase = RuntimePhase::Ready;
+    }
+
+    // 2. Step 7: Late retiring-epoch `EncoderFailed` emitted AFTER `stop_stream_and_wait` times out during `Pause`!
+    let ep_step7 = epoch;
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: ep_step7,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: false,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    let start7_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started7 = false;
+    while Instant::now() < start7_deadline && !started7 {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: e, .. } if e == ep_step7) {
+                started7 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started7);
+
+    // Hold outgoing session teardown so `stop_stream_and_wait` times out inside `Pause`,
+    // then emit late `EncoderFailed(ep_step7)` from the retiring audio worker before releasing the stop fence:
+    audio_ctrl.set_teardown_hold_for_test(true);
+    audio_ctrl.send(
+        AudioWorkerCmd::SimulatePrivacyChangeWithLateStopEncodeFailure {
+            epoch: ep_step7,
+            reason: "Mic route change right before Pause".to_string(),
+            encode_error: "Late outgoing teardown AAC failure #7 during Pause".to_string(),
+        },
+    );
+    // Wait briefly until `PrivacyRouteChanged` is published so the teardown failure is armed on `sess`:
+    let arm_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < arm_deadline {
+        let snap_ev = audio_ctrl.drain_control_events();
+        if snap_ev
+            .iter()
+            .any(|e| matches!(e, AudioControlEvent::PrivacyRouteChanged { .. }))
+        {
+            for ev in snap_ev {
+                audio_ctrl.control_mailbox().publish(ev);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    handle_supervisor_pause_command(
+        PauseReason::Manual,
+        &cfg,
+        None,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(
+        tracker.is_tracking_retiring_epoch(ep_step7),
+        "Timed-out stop fence during Pause must keep retiring epoch ep_step7 tracked!"
+    );
+
+    // Release the outgoing worker's late `EncoderFailed(ep_step7)` and complete the stop fence:
+    audio_ctrl.allow_held_teardown_failure_emit_for_test();
+    std::thread::sleep(Duration::from_millis(30));
+    audio_ctrl.set_teardown_hold_for_test(false);
+    std::thread::sleep(Duration::from_millis(30));
+
+    let _ = handle_supervisor_resume_command(
+        PauseReason::Manual,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut idle_paused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert_eq!(
+        recovery_attempt, 7,
+        "Late post-stop retiring EncoderFailed from Pause was lost instead of reaching attempt 7!"
+    );
+    assert!(!tracker.is_tracking_retiring_epoch(ep_step7));
+
+    // 3. Step 8: Undrained `EncoderFailed` during `Pause` hits `MAX_RECOVERY_ATTEMPTS` (8) ->
+    //    MUST escalate immediately to `RuntimePhase::Faulted` while STILL clearing private history!
+    epoch += 1;
+    current_phase = RuntimePhase::Ready;
+    let rev_before_fault_pause = active_privacy_rev;
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(
+            epoch,
+            active_privacy_rev,
+            Some(sample_video_cfg()),
+            Some(sample_audio_cfg()),
+            "Valorant",
+        );
+        assert!(g.push_video_packet_epoch(
+            epoch,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 9, 8, 7][..]),
+                pts_hns: 0,
+                duration_hns: HNS_PER_SEC,
+                is_keyframe: true,
+            }
+        ));
+        assert_eq!(g.gop_count(), 1);
+    }
+    audio_ctrl
+        .control_mailbox()
+        .publish(AudioControlEvent::EncoderFailed {
+            epoch,
+            error: "8th AAC failure hitting threshold on Pause".to_string(),
+        });
+
+    handle_supervisor_pause_command(
+        PauseReason::Manual,
+        &cfg,
+        None,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert_eq!(recovery_attempt, MAX_RECOVERY_ATTEMPTS);
+    assert!(retry_after.is_none());
+    assert!(
+        matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("8th AAC failure")),
+        "8th failure drained during Pause must escalate to RuntimePhase::Faulted, got {current_phase:?}"
+    );
+    assert!(active_privacy_rev > rev_before_fault_pause);
+    assert!(!privacy_gate.admits_clipboard_copy(rev_before_fault_pause));
+    assert_eq!(rb.lock().gop_count(), 0, "Private history must still be purged even when Pause escalates to Faulted");
+
+    // Automatic `SessionUnlocked` wake must NOT clear `RuntimePhase::Faulted`:
+    manual_paused = false;
+    session_locked = true;
+    assert!(!handle_supervisor_resume_command(
+        PauseReason::SessionLocked,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut idle_paused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    ));
+    assert!(matches!(current_phase, RuntimePhase::Faulted(_)));
+    assert_eq!(recovery_attempt, MAX_RECOVERY_ATTEMPTS);
+
+    // Explicit user `Resume(Manual)` retry cleanly exits `Faulted` back to `Starting` (`recovery_attempt = 0`):
+    manual_paused = true;
+    assert!(handle_supervisor_resume_command(
+        PauseReason::Manual,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut idle_paused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    ));
+    assert_eq!(current_phase, RuntimePhase::Starting);
+    assert_eq!(recovery_attempt, 0);
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-8 Sign-Off Fix #1b & #2 (P1): `ApplyConfig` (across privacy-tightening updates like `mic_muted: false -> true`
+/// and `IncludeAll -> ExcludeDiscord`, benign live tweaks like `quick_seconds` / `mic_gain`, and contract restarts)
+/// NEVER drains-and-discards `EncoderFailed` and NEVER prematurely resets `recovery_attempt`, deterministically
+/// escalating to `RuntimePhase::Faulted` (with exact bounded arithmetic and zero `saturating_add`).
+#[test]
+fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undrained_encoder_failed_and_escalate_to_faulted()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(64);
+
+    let mut cfg = FlashClipConfig {
+        audio_mode: AudioMode::IncludeAll,
+        mic_enabled: true,
+        mic_muted: false,
+        quick_seconds: 15,
+        ..Default::default()
+    };
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 50u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Active {
+        device_label: "Default Mic".to_string(),
+        muted: false,
+    };
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+    let mut idle_paused = false;
+    let mut frozen_unfocused = None;
+
+    // Exercise 8 consecutive `ApplyConfig` updates with undrained `EncoderFailed` events:
+    // - Odd steps (1, 3, 5, 7) and final step 8: privacy-tightening `ApplyConfig` (`mic_muted: false -> true`
+    //   or `IncludeAll -> ExcludeDiscord` -> `GameOnly` -> `VideoOnly`) — the exact `lib.rs:1837` path!
+    // - Even steps (2, 4, 6): live non-privacy tweaks (`quick_seconds`, `mic_gain`) and contract restarts (`fps`).
+    for expected_attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+        let is_privacy_tightening = matches!(expected_attempt, 1 | 3 | 5 | 7 | 8);
+        let is_contract_restart = expected_attempt == 6;
+        let mix_params_changed = matches!(expected_attempt, 1 | 2 | 5 | 8);
+
+        if is_privacy_tightening {
+            cfg.mic_muted = true;
+            if expected_attempt == 3 {
+                cfg.audio_mode = AudioMode::ExcludeDiscord;
+            } else if expected_attempt == 5 {
+                cfg.audio_mode = AudioMode::GameOnly;
+            }
+        } else if is_contract_restart {
+            cfg.fps = if cfg.fps == 60 { 30 } else { 60 };
+        } else {
+            cfg.quick_seconds = 20 + expected_attempt;
+            cfg.mic_gain = 1.15;
+            cfg.mic_muted = false;
+        }
+
+        let pre_rev = active_privacy_rev;
+        {
+            let mut g = rb.lock();
+            g.start_new_epoch_with_privacy(
+                epoch,
+                active_privacy_rev,
+                Some(sample_video_cfg()),
+                Some(sample_audio_cfg()),
+                "CS2",
+            );
+            assert!(g.push_video_packet_epoch(
+                epoch,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, 1, 3, 5, 7][..]),
+                    pts_hns: 0,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+            assert_eq!(g.gop_count(), 1);
+        }
+
+        audio_ctrl
+            .control_mailbox()
+            .publish(AudioControlEvent::EncoderFailed {
+                epoch,
+                error: format!("Undrained AAC failure #{expected_attempt} before ApplyConfig"),
+            });
+
+        let entered_already_faulted = matches!(current_phase, RuntimePhase::Faulted(_));
+        assert!(!entered_already_faulted);
+
+        let dec: ApplyConfigRecoveryDecision = handle_supervisor_apply_config_audio_and_recovery(
+            entered_already_faulted,
+            is_privacy_tightening || is_contract_restart,
+            is_privacy_tightening,
+            mix_params_changed,
+            false,
+            &cfg,
+            None,
+            false,
+            false,
+            false,
+            &mut idle_paused,
+            &mut frozen_unfocused,
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(250),
+        );
+
+        assert_eq!(
+            recovery_attempt, expected_attempt,
+            "ApplyConfig (step #{expected_attempt}, privacy={is_privacy_tightening}) discarded EncoderFailed or wiped recovery_attempt!"
+        );
+        assert!(
+            !dec.force_rebuild,
+            "ApplyConfig handling an EncoderFailed must respect backoff / Faulted instead of forcing immediate unthrottled rebuild"
+        );
+        if is_privacy_tightening {
+            assert!(
+                active_privacy_rev > pre_rev,
+                "Privacy-tightening ApplyConfig must bump privacy_revision"
+            );
+            assert!(!privacy_gate.admits_clipboard_copy(pre_rev));
+            assert_eq!(
+                rb.lock().gop_count(),
+                0,
+                "Privacy-tightening ApplyConfig must clear buffered replay history"
+            );
+            let mut saw_reset = false;
+            while let Ok(ev) = ui_rx.try_recv() {
+                if matches!(ev, UiEvent::PrivacyBoundaryReset) {
+                    saw_reset = true;
+                }
+            }
+            assert!(saw_reset);
+        }
+
+        if expected_attempt < MAX_RECOVERY_ATTEMPTS {
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == expected_attempt
+            ));
+            assert!(retry_after.is_some());
+
+            // Also confirm a subsequent benign live `ApplyConfig` with NO new failure while in `Recovering`
+            // does NOT wipe `recovery_attempt` back to 0!
+            cfg.quick_seconds += 1;
+            let benign_dec = handle_supervisor_apply_config_audio_and_recovery(
+                false,
+                false,
+                false,
+                false,
+                false,
+                &cfg,
+                None,
+                false,
+                false,
+                false,
+                &mut idle_paused,
+                &mut frozen_unfocused,
+                &audio_ctrl,
+                &mut tracker,
+                &mut epoch,
+                &mut active_privacy_rev,
+                &privacy_gate,
+                &mut epoch_health,
+                &mut effective_route,
+                &mut effective_mic,
+                &mut recovery_attempt,
+                &mut retry_after,
+                &mut current_phase,
+                &mut last_error,
+                &rb,
+                &pkt_rx,
+                &ui_tx,
+                None,
+                Duration::from_millis(250),
+            );
+            assert!(!benign_dec.force_rebuild);
+            assert_eq!(
+                recovery_attempt, expected_attempt,
+                "Benign live ApplyConfig during Recovering wiped recovery_attempt!"
+            );
+
+            epoch += 1;
+        } else {
+            assert!(retry_after.is_none());
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("Undrained AAC failure #8")),
+                "8th failure during privacy-tightening ApplyConfig must escalate to RuntimePhase::Faulted, got {current_phase:?}"
+            );
+        }
+    }
+
+    // Confirm exact bounded arithmetic in `schedule_pipeline_recovery` (never wraps or exceeds `MAX_RECOVERY_ATTEMPTS`):
+    schedule_pipeline_recovery(
+        "Extra post-fault call".to_string(),
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+    );
+    assert_eq!(recovery_attempt, MAX_RECOVERY_ATTEMPTS);
+    assert!(retry_after.is_none());
+    assert!(matches!(current_phase, RuntimePhase::Faulted(_)));
+
+    // Finally, verify explicit user `ApplyConfig` WHEN ALREADY in `RuntimePhase::Faulted` (`entered_already_faulted == true`)
+    // honors any pending `PrivacyRouteChanged` in `AudioControlMailbox` AND cleanly resets `Faulted` -> `Starting` (`recovery_attempt = 0`):
+    let pre_recovery_priv = active_privacy_rev;
+    audio_ctrl
+        .control_mailbox()
+        .publish(AudioControlEvent::PrivacyRouteChanged {
+            epoch,
+            privacy_event_seq: next_privacy_event_seq(),
+            reason: "Default mic changed while Faulted before user ApplyConfig".to_string(),
+        });
+    let recover_dec = handle_supervisor_apply_config_audio_and_recovery(
+        true,
+        true,
+        false,
+        false,
+        false,
+        &cfg,
+        None,
+        false,
+        false,
+        false,
+        &mut idle_paused,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(
+        active_privacy_rev > pre_recovery_priv,
+        "Pending PrivacyRouteChanged must still be honored when recovering from Faulted via ApplyConfig"
+    );
+    assert!(recover_dec.force_rebuild);
+    assert_eq!(recovery_attempt, 0);
+    assert_eq!(current_phase, RuntimePhase::Starting);
+    assert!(retry_after.is_none());
+
+    audio_ctrl.shutdown_and_join();
 }
