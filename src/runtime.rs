@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex as ParkingMutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Media::MediaFoundation::{MFSTARTUP_FULL, MFShutdown, MFStartup, MF_VERSION};
 use windows::Win32::System::Com::{COINIT, CoInitializeEx, CoUninitialize};
@@ -497,6 +499,42 @@ impl PrivacyClipboardGate {
     /// Returns `true` strictly when `outcome_revision` is non-zero and equals the currently active live privacy revision.
     pub fn admits_clipboard_copy(&self, outcome_revision: u64) -> bool {
         outcome_revision != 0 && outcome_revision == self.current_revision()
+    }
+}
+
+/// Thread-safe bounded tracker of cancelled export `job_id`s shared between `TrimWindow`'s `wndproc`
+/// and the STA coordinator loop so closing/cancelling a trim job synchronously marks its `job_id`
+/// cancelled before any already-queued `UiEvent::SaveCompleted` can auto-copy to the clipboard.
+#[derive(Debug, Clone, Default)]
+pub struct CancelledJobTracker {
+    ids: Arc<ParkingMutex<VecDeque<u64>>>,
+}
+
+impl CancelledJobTracker {
+    pub fn new() -> Self {
+        Self {
+            ids: Arc::new(ParkingMutex::new(VecDeque::with_capacity(128))),
+        }
+    }
+
+    pub fn record_cancelled(&self, job_id: u64) {
+        if job_id == 0 {
+            return;
+        }
+        let mut q = self.ids.lock();
+        if !q.contains(&job_id) {
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back(job_id);
+        }
+    }
+
+    pub fn is_cancelled(&self, job_id: u64) -> bool {
+        if job_id == 0 {
+            return false;
+        }
+        self.ids.lock().contains(&job_id)
     }
 }
 

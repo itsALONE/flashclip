@@ -102,6 +102,47 @@ fn allocate_unique_partial_path(dir: &Path, tag: &str) -> PathBuf {
     dir.join(format!(".clip_{ts}_{tag}_{pid}_{seq}.partial.mp4"))
 }
 
+/// RAII guard for temporary `*.partial.mp4` export files.
+/// Automatically deletes the temporary file on drop (covering early/late cancellation, transcode error,
+/// verification failure, or atomic `MoveFileExW` publish failure) and is disarmed ONLY after atomic publish succeeds.
+pub struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    #[inline]
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[inline]
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[inline]
+pub fn ensure_export_not_cancelled(cancel_flag: Option<&AtomicBool>) -> Result<()> {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        bail!("Export cancelled before atomic publish");
+    }
+    Ok(())
+}
+
 /// Atomically publishes `partial_path` to a unique final filename in `dir` WITHOUT replacing any pre-existing file!
 pub fn publish_partial_without_overwrite(
     partial_path: &Path,
@@ -109,9 +150,19 @@ pub fn publish_partial_without_overwrite(
     stem_base: &str,
     suffix: &str,
 ) -> Result<PathBuf> {
+    publish_partial_without_overwrite_with_limit(partial_path, dir, stem_base, suffix, 1000)
+}
+
+fn publish_partial_without_overwrite_with_limit(
+    partial_path: &Path,
+    dir: &Path,
+    stem_base: &str,
+    suffix: &str,
+    max_attempts: u32,
+) -> Result<PathBuf> {
     unsafe {
         let src_h = HSTRING::from(partial_path.as_os_str());
-        for disambig in 0..1000u32 {
+        for disambig in 0..max_attempts {
             let file_name = if disambig == 0 {
                 format!("{stem_base}{suffix}.mp4")
             } else {
@@ -141,6 +192,28 @@ pub fn publish_partial_without_overwrite(
     bail!("Exhausted filename disambiguators in {}", dir.display())
 }
 
+/// Re-checks `cancel_flag` immediately before atomic `MoveFileExW` publish and publishes `temp_guard`
+/// into `dir`. On late cancellation or any publish error, `temp_guard` drops armed and deletes the temp file!
+pub fn publish_guarded_partial_with_limit(
+    mut temp_guard: TempFileGuard,
+    dir: &Path,
+    stem_base: &str,
+    suffix: &str,
+    cancel_flag: Option<&AtomicBool>,
+    max_attempts: u32,
+) -> Result<PathBuf> {
+    ensure_export_not_cancelled(cancel_flag)?;
+    let dst = publish_partial_without_overwrite_with_limit(
+        temp_guard.path(),
+        dir,
+        stem_base,
+        suffix,
+        max_attempts,
+    )?;
+    temp_guard.disarm();
+    Ok(dst)
+}
+
 /// Executes a `SaveJob` synchronously (used both by the joinable MTA `SaveWorker` and by CLI smoke tests).
 pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Result<SaveOutcome> {
     execute_save_job_with_id(next_export_job_id(), job, cancel_flag)
@@ -160,26 +233,25 @@ pub fn execute_save_job_with_id(
     match job.kind {
         SaveKind::FullReplay => {
             check_disk_space_available(&game_dir, (job.snapshot.total_payload_bytes as u64) + 4_000_000)?;
-            let partial = allocate_unique_partial_path(&game_dir, "full");
+            let partial_guard = TempFileGuard::new(allocate_unique_partial_path(&game_dir, "full"));
 
-            if let Err(e) = mux_snapshot_streaming_to_mp4(job.snapshot, &partial, cancel_flag) {
-                let _ = fs::remove_file(&partial);
-                return Err(e).context("Full Replay MP4 stream-copy mux failed");
-            }
+            mux_snapshot_streaming_to_mp4(job.snapshot, partial_guard.path(), cancel_flag)
+                .context("Full Replay MP4 stream-copy mux failed")?;
 
-            let probe = match probe_mp4_file(&partial) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = fs::remove_file(&partial);
-                    return Err(e).context("Full Replay MP4 verification probe failed");
-                }
-            };
+            let probe = probe_mp4_file(partial_guard.path())
+                .context("Full Replay MP4 verification probe failed")?;
             if expect_audio && !probe.has_audio {
-                let _ = fs::remove_file(&partial);
                 bail!("Full Replay MP4 lost expected audio track");
             }
 
-            let final_master = publish_partial_without_overwrite(&partial, &game_dir, &stem_base, "")?;
+            let final_master = publish_guarded_partial_with_limit(
+                partial_guard,
+                &game_dir,
+                &stem_base,
+                "",
+                cancel_flag,
+                1000,
+            )?;
 
             Ok(SaveOutcome {
                 job_id,
@@ -205,21 +277,14 @@ pub fn execute_save_job_with_id(
             let est_bytes = (job.snapshot.total_payload_bytes as u64) + 12_000_000;
 
             check_disk_space_available(&game_dir, est_bytes)?;
-            let src_partial = allocate_unique_partial_path(&game_dir, "quick_src");
+            let src_guard = TempFileGuard::new(allocate_unique_partial_path(&game_dir, "quick_src"));
 
             // 1. Stream-copy short tail intermediate AND immediately drop `job.snapshot` so zero RAM blocks stay pinned during transcode!
-            if let Err(e) = mux_snapshot_streaming_to_mp4(job.snapshot, &src_partial, cancel_flag) {
-                let _ = fs::remove_file(&src_partial);
-                return Err(e).context("Quick Discord intermediate mux failed");
-            }
+            mux_snapshot_streaming_to_mp4(job.snapshot, src_guard.path(), cancel_flag)
+                .context("Quick Discord intermediate mux failed")?;
 
-            let src_probe = match probe_mp4_file(&src_partial) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = fs::remove_file(&src_partial);
-                    return Err(e).context("Quick Discord intermediate MP4 invalid");
-                }
-            };
+            let src_probe = probe_mp4_file(src_guard.path())
+                .context("Quick Discord intermediate MP4 invalid")?;
 
             // Fast-path reuse: if no IDR preroll trim is needed (<= 1 frame = ~17 ms) AND the finalized short stream-copy
             // already satisfies `0 < bytes < 9,500,000` with verified audio/video, publish it directly without re-encoding!
@@ -227,11 +292,13 @@ pub fn execute_save_job_with_id(
                 && is_valid_discord_file_size(src_probe.file_bytes)
                 && (!expect_audio || src_probe.has_audio)
             {
-                let final_share = publish_partial_without_overwrite(
-                    &src_partial,
+                let final_share = publish_guarded_partial_with_limit(
+                    src_guard,
                     &game_dir,
                     &stem_base,
                     "_discord",
+                    cancel_flag,
+                    1000,
                 )?;
                 return Ok(SaveOutcome {
                     job_id,
@@ -255,7 +322,8 @@ pub fn execute_save_job_with_id(
             }
 
             // 2. Transcode exact intended `[trim_preroll_hns, trim_preroll_hns + target_cut_duration_hns)` cut to `< 9,500,000` bytes:
-            let discord_partial = allocate_unique_partial_path(&game_dir, "discord");
+            let discord_guard =
+                TempFileGuard::new(allocate_unique_partial_path(&game_dir, "discord"));
             let trim_range = if trim_preroll_hns > 0 {
                 Some((trim_preroll_hns, trim_preroll_hns + target_cut_duration_hns))
             } else {
@@ -264,8 +332,8 @@ pub fn execute_save_job_with_id(
             let d3d_dev = create_d3d11_device().ok().map(|(dev, _)| dev);
 
             let transcode_res = transcode_for_discord_range(
-                &src_partial,
-                &discord_partial,
+                src_guard.path(),
+                discord_guard.path(),
                 trim_range,
                 fallback_dur_secs,
                 d3d_dev.as_ref(),
@@ -274,20 +342,22 @@ pub fn execute_save_job_with_id(
 
             match transcode_res {
                 Ok(plan) => {
-                    let probe_res = probe_mp4_file(&discord_partial);
+                    let probe_res = probe_mp4_file(discord_guard.path());
                     match probe_res {
                         Ok(d_probe)
                             if is_valid_discord_file_size(d_probe.file_bytes)
                                 && (!expect_audio || d_probe.has_audio) =>
                         {
-                            let final_share = publish_partial_without_overwrite(
-                                &discord_partial,
+                            let final_share = publish_guarded_partial_with_limit(
+                                discord_guard,
                                 &game_dir,
                                 &stem_base,
                                 "_discord",
+                                cancel_flag,
+                                1000,
                             )?;
-                            // Clean up owned short intermediate only after final share is safely published!
-                            let _ = fs::remove_file(&src_partial);
+                            // `src_guard` drops armed at scope exit, deleting the short intermediate cleanly!
+                            drop(src_guard);
 
                             Ok(SaveOutcome {
                                 job_id,
@@ -310,12 +380,15 @@ pub fn execute_save_job_with_id(
                             })
                         }
                         other => {
-                            let _ = fs::remove_file(&discord_partial);
-                            let recovery = publish_partial_without_overwrite(
-                                &src_partial,
+                            drop(discord_guard);
+                            ensure_export_not_cancelled(cancel_flag)?;
+                            let recovery = publish_guarded_partial_with_limit(
+                                src_guard,
                                 &game_dir,
                                 &stem_base,
                                 "_recovery",
+                                cancel_flag,
+                                1000,
                             )
                             .ok();
                             let reason = match other {
@@ -333,13 +406,19 @@ pub fn execute_save_job_with_id(
                     }
                 }
                 Err(e) => {
-                    let _ = fs::remove_file(&discord_partial);
+                    drop(discord_guard);
+                    if cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        drop(src_guard);
+                        return Err(e).context("Quick Discord export cancelled");
+                    }
                     // Preserve usable short original as local recovery clip (never auto-copy oversized substitute!):
-                    let recovery = publish_partial_without_overwrite(
-                        &src_partial,
+                    let recovery = publish_guarded_partial_with_limit(
+                        src_guard,
                         &game_dir,
                         &stem_base,
                         "_recovery",
+                        cancel_flag,
+                        1000,
                     )
                     .ok();
                     Err(anyhow!(
@@ -400,48 +479,44 @@ pub fn execute_trim_job_with_id(
         .unwrap_or_else(|| "Trimmed".to_string());
 
     check_disk_space_available(&target_dir, 16_000_000)?;
-    let trim_partial = allocate_unique_partial_path(&target_dir, "trim_discord");
+    let trim_guard = TempFileGuard::new(allocate_unique_partial_path(&target_dir, "trim_discord"));
     let cut_secs = ((job.trim_end_hns - job.trim_start_hns) as f64) / (HNS_PER_SEC as f64);
     let d3d_dev = create_d3d11_device().ok().map(|(dev, _)| dev);
 
-    let plan = match transcode_for_discord_range(
+    let plan = transcode_for_discord_range(
         &job.source_path,
-        &trim_partial,
+        trim_guard.path(),
         Some((job.trim_start_hns, job.trim_end_hns)),
         cut_secs,
         d3d_dev.as_ref(),
         cancel_flag,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = fs::remove_file(&trim_partial);
-            return Err(e).context("Discord range trim failed (original clip preserved)");
-        }
-    };
+    )
+    .context("Discord range trim failed (original clip preserved)")?;
 
-    let d_probe = match probe_mp4_file(&trim_partial) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = fs::remove_file(&trim_partial);
-            return Err(e).context("Trimmed Discord MP4 verification failed");
-        }
-    };
+    ensure_export_not_cancelled(cancel_flag)?;
+
+    let d_probe = probe_mp4_file(trim_guard.path())
+        .context("Trimmed Discord MP4 verification failed")?;
 
     if !is_valid_discord_file_size(d_probe.file_bytes) {
-        let _ = fs::remove_file(&trim_partial);
         bail!(
             "Trimmed MP4 exceeded strict <9,500,000 byte limit ({} bytes); choose a shorter cut",
             d_probe.file_bytes
         );
     }
     if src_probe.has_audio && !d_probe.has_audio {
-        let _ = fs::remove_file(&trim_partial);
         bail!("Trimmed Discord MP4 lost expected audio track");
     }
 
     let stem_base = format!("clip_{}", Local::now().format("%Y%m%d_%H%M%S_%3f"));
-    let final_share =
-        publish_partial_without_overwrite(&trim_partial, &target_dir, &stem_base, "_trim_discord")?;
+    let final_share = publish_guarded_partial_with_limit(
+        trim_guard,
+        &target_dir,
+        &stem_base,
+        "_trim_discord",
+        cancel_flag,
+        1000,
+    )?;
 
     Ok(SaveOutcome {
         job_id,

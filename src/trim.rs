@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -30,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GetWindowLongPtrW,
+    DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
     GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow, SWP_NOACTIVATE,
     SWP_NOZORDER, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
@@ -40,9 +41,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
-use crate::control_window::{UiWakeHandle, WindowCreationGuard, attach_userdata_on_nccreate};
+use crate::control_window::{
+    UiWakeHandle, WM_APP_TEST_REENTRANT_DESTROY, WindowCreationGuard,
+    attach_rc_userdata_on_nccreate, clone_rc_userdata_from_hwnd, take_rc_userdata_on_ncdestroy,
+};
 use crate::ring_buffer::HNS_PER_SEC;
-use crate::runtime::{AppMfGuard, ComThreadGuard, next_export_job_id};
+use crate::runtime::{AppMfGuard, CancelledJobTracker, ComThreadGuard, next_export_job_id};
 use crate::transcoder::{
     DISCORD_MAX_BYTES, DiscordTranscodePlan, MAX_QUICK_GAMING_SECONDS, TranscodePlanDecision,
     plan_discord_transcode,
@@ -535,17 +539,24 @@ impl Drop for TrimWindowState {
 struct TrimWindowUserData {
     suppress_notifications: Cell<bool>,
     fully_initialized: Cell<bool>,
+    cancelled_tracker: Option<CancelledJobTracker>,
     event_tx: Sender<TrimUiEvent>,
     wake: UiWakeHandle,
     state: RefCell<TrimWindowState>,
 }
 
 impl TrimWindowUserData {
-    fn new(output_root: PathBuf, event_tx: Sender<TrimUiEvent>, wake: UiWakeHandle) -> Box<Self> {
+    fn new(
+        output_root: PathBuf,
+        event_tx: Sender<TrimUiEvent>,
+        wake: UiWakeHandle,
+        cancelled_tracker: Option<CancelledJobTracker>,
+    ) -> Rc<Self> {
         LIVE_TRIM_USERDATA_COUNT.fetch_add(1, Ordering::AcqRel);
-        Box::new(Self {
+        Rc::new(Self {
             suppress_notifications: Cell::new(false),
             fully_initialized: Cell::new(false),
+            cancelled_tracker,
             event_tx,
             wake,
             state: RefCell::new(TrimWindowState {
@@ -1270,9 +1281,9 @@ unsafe extern "system" fn trim_wnd_proc(
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const CREATESTRUCTW;
             if !cs.is_null() {
-                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<TrimWindowUserData>>;
+                let slot_ptr = (*cs).lpCreateParams as *mut Option<Rc<TrimWindowUserData>>;
                 if !slot_ptr.is_null() {
-                    let attached = attach_userdata_on_nccreate(&mut *slot_ptr, |val| {
+                    let attached = attach_rc_userdata_on_nccreate(&mut *slot_ptr, |val| {
                         SetLastError(WIN32_ERROR(0));
                         let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
                         let err = GetLastError().0;
@@ -1286,30 +1297,42 @@ unsafe extern "system" fn trim_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowUserData;
         if msg == WM_NCDESTROY {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !ud_ptr.is_null() {
-                let boxed = Box::from_raw(ud_ptr);
-                if boxed.fully_initialized.get() {
-                    let cancelled_job_id = boxed
-                        .state
-                        .try_borrow_mut()
-                        .ok()
-                        .and_then(|mut st| st.active_trim_job_id.take());
-                    let _ = boxed.event_tx.try_send(TrimUiEvent::WindowClosed {
-                        cancelled_job_id,
-                    });
-                    boxed.wake.wake();
+            if let Some(ud) = take_rc_userdata_on_ncdestroy::<TrimWindowUserData>(hwnd)
+                && ud.fully_initialized.replace(false)
+            {
+                let cancelled_job_id = ud
+                    .state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut st| st.active_trim_job_id.take());
+                if let (Some(jid), Some(tracker)) = (cancelled_job_id, &ud.cancelled_tracker) {
+                    tracker.record_cancelled(jid);
                 }
+                let _ = ud.event_tx.try_send(TrimUiEvent::WindowClosed {
+                    cancelled_job_id,
+                });
+                ud.wake.wake();
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        if ud_ptr.is_null() {
+        let Some(ud) = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(hwnd) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        if msg == WM_APP_TEST_REENTRANT_DESTROY {
+            let _sup = SuppressNotificationsGuard::enter(&ud.suppress_notifications);
+            let _ = DestroyWindow(hwnd);
+            // `WM_NCDESTROY` already dropped the window's stored `Rc`; verify `ud` remains valid across `_sup` drop and state read:
+            let has_root = ud
+                .state
+                .try_borrow()
+                .map(|st| usize::from(!st.output_root.as_os_str().is_empty()) as isize)
+                .unwrap_or(0);
+            let strong = Rc::strong_count(&ud) as isize;
+            return LRESULT((strong << 16) | has_root);
         }
-        let ud = &*ud_ptr;
 
         match msg {
             WM_DPICHANGED => {
@@ -1470,6 +1493,9 @@ unsafe extern "system" fn trim_wnd_proc(
                             }
                         });
                         if let Some((job_id, lbl_status)) = cancel_opt {
+                            if let Some(ref tracker) = ud.cancelled_tracker {
+                                tracker.record_cancelled(job_id);
+                            }
                             set_hwnd_text(lbl_status, "Cancelling active trim...");
                             let _ = ud.event_tx.try_send(TrimUiEvent::CancelTrim { job_id });
                             ud.wake.wake();
@@ -1509,7 +1535,27 @@ impl TrimWindow {
         wake: UiWakeHandle,
         visible: bool,
     ) -> Result<Self> {
-        Self::open_internal(output_root, preferred_clip, event_tx, wake, visible, None).0
+        Self::open_internal(output_root, preferred_clip, event_tx, wake, None, visible, None).0
+    }
+
+    pub fn open_with_cancel_tracker(
+        output_root: PathBuf,
+        preferred_clip: Option<&Path>,
+        event_tx: Sender<TrimUiEvent>,
+        wake: UiWakeHandle,
+        cancelled_tracker: CancelledJobTracker,
+        visible: bool,
+    ) -> Result<Self> {
+        Self::open_internal(
+            output_root,
+            preferred_clip,
+            event_tx,
+            wake,
+            Some(cancelled_tracker),
+            visible,
+            None,
+        )
+        .0
     }
 
     /// Test-support constructor injecting a deterministic child-control creation failure at `fail_at_child_idx`
@@ -1527,6 +1573,7 @@ impl TrimWindow {
             preferred_clip,
             event_tx,
             wake,
+            None,
             false,
             Some(fail_at_child_idx),
         )
@@ -1537,6 +1584,7 @@ impl TrimWindow {
         preferred_clip: Option<&Path>,
         event_tx: Sender<TrimUiEvent>,
         wake: UiWakeHandle,
+        cancelled_tracker: Option<CancelledJobTracker>,
         visible: bool,
         fail_at_child_idx: Option<usize>,
     ) -> (Result<Self>, HWND) {
@@ -1561,9 +1609,13 @@ impl TrimWindow {
                 };
                 register_class_ignore_exists(&wc);
 
-                let mut init_slot: Option<Box<TrimWindowUserData>> =
-                    Some(TrimWindowUserData::new(output_root, event_tx, wake));
-                let slot_ptr: *mut Option<Box<TrimWindowUserData>> = &mut init_slot;
+                let mut init_slot: Option<Rc<TrimWindowUserData>> = Some(TrimWindowUserData::new(
+                    output_root,
+                    event_tx,
+                    wake,
+                    cancelled_tracker,
+                ));
+                let slot_ptr: *mut Option<Rc<TrimWindowUserData>> = &mut init_slot;
 
                 let style =
                     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -1592,11 +1644,9 @@ impl TrimWindow {
                 // and synchronously runs `WM_NCDESTROY`, freeing `GWLP_USERDATA` with zero leak!
                 let hwnd_guard = WindowCreationGuard::new(hwnd);
 
-                let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowUserData;
-                if ud_ptr.is_null() {
+                let Some(ud) = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(hwnd) else {
                     bail!("TrimWindow missing GWLP_USERDATA after creation");
-                }
-                let ud = &*ud_ptr;
+                };
 
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 let _ = SetWindowPos(
@@ -1809,11 +1859,8 @@ impl TrimWindow {
             return None;
         }
         unsafe {
-            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
-            if ud_ptr.is_null() {
-                return None;
-            }
-            (*ud_ptr).state.try_borrow().ok().map(|st| st.ctrls.edt_in)
+            let ud = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.edt_in)
         }
     }
 
@@ -1822,15 +1869,10 @@ impl TrimWindow {
             return false;
         }
         unsafe {
-            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
-            if ud_ptr.is_null() {
+            let Some(ud) = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(self.hwnd) else {
                 return false;
-            }
-            (*ud_ptr)
-                .state
-                .try_borrow()
-                .ok()
-                .is_some_and(|st| st.export_busy)
+            };
+            ud.state.try_borrow().ok().is_some_and(|st| st.export_busy)
         }
     }
 
@@ -1839,12 +1881,8 @@ impl TrimWindow {
             return None;
         }
         unsafe {
-            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
-            if ud_ptr.is_null() {
-                return None;
-            }
-            (*ud_ptr)
-                .state
+            let ud = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(self.hwnd)?;
+            ud.state
                 .try_borrow()
                 .ok()
                 .and_then(|st| st.active_trim_job_id)
@@ -1863,11 +1901,7 @@ impl TrimWindow {
             return None;
         }
         unsafe {
-            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
-            if ud_ptr.is_null() {
-                return None;
-            }
-            let ud = &*ud_ptr;
+            let ud = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(self.hwnd)?;
             let (job_id, ctrls) = {
                 let mut st = ud.state.try_borrow_mut().ok()?;
                 if st.export_busy {
@@ -1903,11 +1937,9 @@ impl TrimWindow {
             return false;
         }
         unsafe {
-            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
-            if ud_ptr.is_null() {
+            let Some(ud) = clone_rc_userdata_from_hwnd::<TrimWindowUserData>(self.hwnd) else {
                 return false;
-            }
-            let ud = &*ud_ptr;
+            };
             let matched = {
                 let Ok(mut st) = ud.state.try_borrow_mut() else {
                     return false;

@@ -55,9 +55,9 @@ use crate::display::{
 use crate::encoder::HardwareH264Encoder;
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
 use crate::runtime::{
-    AppMfGuard, ComThreadGuard, EffectiveAudioRoute, EffectiveMicStatus, EpochHealthGate,
-    OwnedHandle, PauseReason, PrivacyClipboardGate, RuntimePhase, RuntimeStatusSnapshot, SaveKind,
-    SupervisorCmd, UiEvent, WinRtThreadGuard,
+    AppMfGuard, CancelledJobTracker, ComThreadGuard, EffectiveAudioRoute, EffectiveMicStatus,
+    EpochHealthGate, OwnedHandle, PauseReason, PrivacyClipboardGate, RuntimePhase,
+    RuntimeStatusSnapshot, SaveKind, SaveOutcome, SupervisorCmd, UiEvent, WinRtThreadGuard,
 };
 use crate::save::{SaveJob, SaveWorker, TrimExportJob, execute_save_job};
 use crate::startup::{
@@ -602,12 +602,14 @@ where
 }
 
 /// Policy-aware `AudioMode::GameOnly` target resolver enforcing both `pinned_exe_stem` AND `configured_game_exes`.
+/// Never resurrects a departed game's identity from stale cached `last_seen_eligible` state when focus has left the game
+/// (`active_game_identity == None && bound_identity == None`), preventing 250ms rebuild / ring-buffer wipe thrashing!
 pub fn resolve_epoch_game_audio_target_for_policy<F>(
     pinned_exe_stem: Option<&str>,
     configured_game_exes: &[String],
     active_game_identity: &mut Option<GameIdentity>,
     bound_identity: Option<&GameIdentity>,
-    last_seen_eligible: Option<&EligibleGameWindow>,
+    _last_seen_eligible: Option<&EligibleGameWindow>,
     mut is_alive: F,
 ) -> ResolvedEpochAudioTarget
 where
@@ -639,26 +641,17 @@ where
         *active_game_identity = None;
     }
 
-    if let Some(bid) = bound_identity
-        && verify_alive_and_policy(bid)
-    {
-        *active_game_identity = Some(bid.clone());
+    if let Some(bid) = bound_identity {
+        if verify_alive_and_policy(bid) {
+            *active_game_identity = Some(bid.clone());
+        } else {
+            *active_game_identity = None;
+        }
     }
 
-    let chosen_target = if let Some(ref aid) = *active_game_identity {
-        aid.try_to_audio_target()
-    } else if let Some(last_win) = last_seen_eligible {
-        let lid = last_win.identity();
-        if verify_alive_and_policy(&lid) {
-            let t = lid.try_to_audio_target();
-            *active_game_identity = Some(lid);
-            t
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let chosen_target = active_game_identity
+        .as_ref()
+        .and_then(|aid| aid.try_to_audio_target());
 
     ResolvedEpochAudioTarget {
         game_target: chosen_target,
@@ -698,6 +691,7 @@ pub fn reconcile_foreground_game_poll(
             ForegroundFocusSample::EligibleGame(w) => Some(w),
             ForegroundFocusSample::TransientShellOrSelf => None,
             ForegroundFocusSample::NonGameDesktopApp => {
+                game_tracker.clear_last_seen_eligible();
                 if active_pipeline_monitor.is_none() {
                     *active_game_identity = None;
                 }
@@ -756,6 +750,7 @@ pub fn reconcile_foreground_game_poll(
             // Ignore tray menu / taskbar click completely!
         }
         ForegroundFocusSample::NonGameDesktopApp => {
+            game_tracker.clear_last_seen_eligible();
             let had_active_game = active_game_identity.take().is_some();
             if active_pipeline_monitor.is_some() {
                 let mut rb = ring_buffer.lock();
@@ -889,6 +884,71 @@ pub fn apply_privacy_boundary_epoch_reset(
     if let Some(w) = wake {
         w.wake();
     }
+}
+
+/// Drains `TrimWindow` close/cancel/request events strictly BEFORE `UiEvent::SaveCompleted` outcomes are processed
+/// in the STA turn, synchronously recording any cancelled `job_id` in `cancelled_jobs` and forwarding `CancelJob`.
+pub fn drain_trim_ui_events<FCancel, FSubmit>(
+    trim_ev_rx: &Receiver<crate::trim::TrimUiEvent>,
+    trim_win: &mut Option<crate::trim::TrimWindow>,
+    cancelled_jobs: &CancelledJobTracker,
+    ui_locked_or_suspended: bool,
+    mut on_cancel_job: FCancel,
+    mut on_submit_trim: FSubmit,
+) where
+    FCancel: FnMut(u64),
+    FSubmit: FnMut(u64, PathBuf, i64, i64),
+{
+    while let Ok(tev) = trim_ev_rx.try_recv() {
+        match tev {
+            crate::trim::TrimUiEvent::WindowClosed { cancelled_job_id } => {
+                if let Some(job_id) = cancelled_job_id {
+                    cancelled_jobs.record_cancelled(job_id);
+                    on_cancel_job(job_id);
+                }
+                *trim_win = None;
+            }
+            crate::trim::TrimUiEvent::CancelTrim { job_id } => {
+                cancelled_jobs.record_cancelled(job_id);
+                on_cancel_job(job_id);
+            }
+            crate::trim::TrimUiEvent::RequestTrim {
+                job_id,
+                source_path,
+                in_hns,
+                out_hns,
+            } => {
+                if ui_locked_or_suspended {
+                    if let Some(tw) = trim_win.as_ref() {
+                        let _ = tw.notify_job_finished(
+                            job_id,
+                            "Trim rejected while workstation is locked or suspended.",
+                        );
+                    }
+                    continue;
+                }
+                on_submit_trim(job_id, source_path, in_hns, out_hns);
+            }
+        }
+    }
+}
+
+/// Certifies whether a completed `QuickDiscord` or `TrimDiscord` export is permitted to auto-copy to the clipboard.
+/// Rejects any outcome whose `job_id` was cancelled (including a close/cancel processed in the exact same STA turn!),
+/// any outcome arriving while locked or suspended, or any outcome whose `privacy_revision` is stale.
+#[inline]
+pub fn admits_outcome_auto_clipboard_copy(
+    outcome: &SaveOutcome,
+    cancelled_jobs: &CancelledJobTracker,
+    privacy_gate: &PrivacyClipboardGate,
+    ui_session_locked: bool,
+    ui_system_suspended: bool,
+) -> bool {
+    matches!(outcome.kind, SaveKind::QuickDiscord | SaveKind::TrimDiscord)
+        && !ui_session_locked
+        && !ui_system_suspended
+        && !cancelled_jobs.is_cancelled(outcome.job_id)
+        && privacy_gate.admits_clipboard_copy(outcome.privacy_revision)
 }
 
 /// Computes the explicit idle/waiting audio route label when no capture pipeline is active.
@@ -1802,6 +1862,7 @@ fn run_supervisor_loop(
                                 let id = fg.identity();
                                 (id.game_name.clone(), Some(id))
                             } else {
+                                active_game_identity = None;
                                 ("Desktop".to_string(), None)
                             }
                         } else if crate::config::is_transient_shell_or_self_foreground() {
@@ -1832,6 +1893,10 @@ fn run_supervisor_loop(
                             };
                             (label, fallback_id)
                         } else {
+                            // Non-game desktop app is in the foreground: clear stale game identity so
+                            // `GameOnly` stays fail-closed without 250ms rebuild thrashing!
+                            game_tracker.clear_last_seen_eligible();
+                            active_game_identity = None;
                             ("Desktop".to_string(), None)
                         };
 

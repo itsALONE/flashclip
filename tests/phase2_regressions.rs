@@ -20,24 +20,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::HSTRING;
 
 use flashclip::audio::{
-    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd, MicSessionSpec,
-    should_admit_mic_open_for_token,
+    AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
+    MicSessionSpec, apply_focus_grace_pause_transition, should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_MIC_MUTE, MonitorMode,
     is_persistent_monitor_device_path,
 };
-use flashclip::control_window::{ControlWindow, HotkeyBindings};
+use flashclip::control_window::{
+    ControlWindow, HotkeyBindings, WM_APP_TEST_REENTRANT_DESTROY,
+};
 use flashclip::display::{ActiveGameTracker, DisplayCandidate, EligibleGameWindow, GameIdentity};
 use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
 };
 use flashclip::runtime::{
-    EffectiveMicStatus, PauseReason, PrivacyClipboardGate, RuntimePhase, SaveKind, SupervisorCmd,
-    UiEvent, active_mf_guard_count, next_export_job_id,
+    CancelledJobTracker, ClipboardStatus, EffectiveMicStatus, PauseReason, PrivacyClipboardGate,
+    RuntimePhase, SaveKind, SaveOutcome, SupervisorCmd, UiEvent, active_mf_guard_count,
+    next_export_job_id,
 };
-use flashclip::save::SaveWorker;
+use flashclip::save::{SaveWorker, TempFileGuard, publish_guarded_partial_with_limit};
 use flashclip::settings::{
     SettingsChangeImpact, SettingsDirtyFields, SettingsUiEvent, SettingsWindow,
     classify_settings_change_impact, evaluate_settings_draft, live_settings_userdata_count,
@@ -51,9 +54,10 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    CaptureEngine, ForegroundFocusSample, apply_privacy_boundary_epoch_reset,
-    is_eligible_game_vetoing_idle, reconcile_foreground_game_poll, reset_phase_for_retry,
-    schedule_pipeline_recovery,
+    CaptureEngine, ForegroundFocusSample, admits_outcome_auto_clipboard_copy,
+    apply_privacy_boundary_epoch_reset, drain_trim_ui_events, is_eligible_game_vetoing_idle,
+    reconcile_foreground_game_poll, reset_phase_for_retry,
+    resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -1744,4 +1748,778 @@ fn regression_p2_12_manual_pause_clears_private_history_bumps_privacy_and_reject
 
     engine.stop_and_join();
     let _ = fs::remove_dir_all(&out_dir);
+}
+
+// ============================================================================
+// Phase 2 Static Sign-Off Review Regressions (cd1c84b..a4af0c6 Fixes 1 ..= 8)
+// ============================================================================
+
+/// Sign-Off Fix #1 (P0): Re-entrant `DestroyWindow` / `WM_NCDESTROY` inside an active `wndproc` frame
+/// keeps the `Rc<UserData>` alive until the outer handler exits with zero UAF, zero leak, and zero double-free.
+#[test]
+fn regression_p2_signoff_01_reentrant_destroy_window_inside_wndproc_preserves_rc_userdata_without_uaf()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. ControlWindow re-entrant `DestroyWindow` inside `control_wnd_proc`:
+    let (cw_re_tx, cw_re_rx) = bounded(16);
+    let cw_re = ControlWindow::create(cw_re_tx).unwrap();
+    let cw_re_hwnd = cw_re.hwnd();
+    let rc_after_cw = unsafe {
+        SendMessageW(
+            cw_re_hwnd,
+            WM_APP_TEST_REENTRANT_DESTROY,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0
+    };
+    assert_eq!(
+        rc_after_cw, 1,
+        "Outer control_wnd_proc must retain strong_count == 1 after WM_NCDESTROY dropped window Rc"
+    );
+    assert!(!unsafe { IsWindow(Some(cw_re_hwnd)).as_bool() });
+    assert!(cw_re_rx.try_recv().is_ok());
+    drop(cw_re);
+
+    // 2. SettingsWindow & TrimWindow re-entrant `DestroyWindow` inside `wndproc` while holding `SuppressNotificationsGuard`:
+    let (cw_tx, _cw_rx) = bounded(16);
+    let cw = ControlWindow::create(cw_tx).unwrap();
+    let wake = cw.wake_handle();
+
+    let set_base = live_settings_userdata_count();
+    let cfg = FlashClipConfig {
+        fps: 60,
+        ..Default::default()
+    };
+    let (set_tx, set_rx) = bounded::<SettingsUiEvent>(8);
+    let sw = SettingsWindow::open(&cfg, &[], &[], 0, set_tx, wake, false).unwrap();
+    assert_eq!(live_settings_userdata_count(), set_base + 1);
+    let sw_hwnd = sw.hwnd();
+
+    let sw_res = unsafe {
+        SendMessageW(
+            sw_hwnd,
+            WM_APP_TEST_REENTRANT_DESTROY,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0
+    };
+    let sw_strong_during_outer = (sw_res >> 16) & 0xFFFF;
+    let sw_fps_after_ncdestroy = sw_res & 0xFFFF;
+    assert_eq!(
+        sw_strong_during_outer, 1,
+        "SettingsWindow outer wndproc must hold strong_count == 1 after re-entrant WM_NCDESTROY"
+    );
+    assert_eq!(
+        sw_fps_after_ncdestroy, 60,
+        "SettingsWindow state must remain readable in outer wndproc after WM_NCDESTROY"
+    );
+    assert!(!sw.is_alive());
+    assert_eq!(
+        live_settings_userdata_count(),
+        set_base,
+        "SettingsWindow Rc userdata must drop cleanly once outer wndproc exits"
+    );
+    assert!(matches!(
+        set_rx.try_recv(),
+        Ok(SettingsUiEvent::WindowClosed)
+    ));
+    drop(sw);
+
+    let trim_base = live_trim_userdata_count();
+    let empty_dir = std::env::temp_dir().join(format!("fc_signoff_fix1_{}", std::process::id()));
+    let _ = fs::create_dir_all(&empty_dir);
+    let (trim_tx, trim_rx) = bounded::<TrimUiEvent>(8);
+    let tw = TrimWindow::open(empty_dir.clone(), None, trim_tx, wake, false).unwrap();
+    assert_eq!(live_trim_userdata_count(), trim_base + 1);
+    let tw_hwnd = tw.hwnd();
+
+    let tw_res = unsafe {
+        SendMessageW(
+            tw_hwnd,
+            WM_APP_TEST_REENTRANT_DESTROY,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0
+    };
+    let tw_strong_during_outer = (tw_res >> 16) & 0xFFFF;
+    let tw_root_ok_after_ncdestroy = tw_res & 0xFFFF;
+    assert_eq!(
+        tw_strong_during_outer, 1,
+        "TrimWindow outer wndproc must hold strong_count == 1 after re-entrant WM_NCDESTROY"
+    );
+    assert_eq!(tw_root_ok_after_ncdestroy, 1);
+    assert!(!tw.is_alive());
+    assert_eq!(
+        live_trim_userdata_count(),
+        trim_base,
+        "TrimWindow Rc userdata must drop cleanly once outer wndproc exits"
+    );
+    assert!(matches!(
+        trim_rx.try_recv(),
+        Ok(TrimUiEvent::WindowClosed {
+            cancelled_job_id: None
+        })
+    ));
+    drop(tw);
+
+    let _ = fs::remove_dir_all(&empty_dir);
+    drop(cw);
+}
+
+/// Sign-Off Fix #2 (P1): Multiple sequential `SetFocusGracePaused` transitions queued before drain
+/// are all preserved in strict FIFO order with zero lost pause duration.
+#[test]
+fn regression_p2_signoff_02_sequential_focus_grace_paused_transitions_preserved_in_order() {
+    let mailbox = AudioCommandMailbox::new();
+    mailbox.push(AudioWorkerCmd::StartEpoch {
+        epoch: 7,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+    });
+
+    // Queue 5 sequential focus-grace pause/unpause transitions BEFORE draining:
+    let seq = [
+        (true, 0_i64),
+        (false, 4_200_000_i64), // +420 ms pause interval #1
+        (true, 0_i64),
+        (false, 2_800_000_i64), // +280 ms pause interval #2
+        (true, 0_i64),
+    ];
+    for &(paused, delta) in &seq {
+        mailbox.push(AudioWorkerCmd::SetFocusGracePaused {
+            epoch: 7,
+            paused,
+            added_paused_delta_hns: delta,
+        });
+    }
+
+    let drained = mailbox.drain_commands_for_test();
+    assert_eq!(
+        drained.len(),
+        1 + seq.len(),
+        "AudioCommandMailbox lossily coalesced SetFocusGracePaused commands!"
+    );
+
+    let mut focus_paused = false;
+    let mut paused_accum_hns = 0_i64;
+    let mut observed_seq = Vec::new();
+    for (_gen, cmd) in drained.into_iter().skip(1) {
+        match cmd {
+            AudioWorkerCmd::SetFocusGracePaused {
+                epoch,
+                paused,
+                added_paused_delta_hns,
+            } => {
+                assert_eq!(epoch, 7);
+                observed_seq.push((paused, added_paused_delta_hns));
+                apply_focus_grace_pause_transition(
+                    &mut focus_paused,
+                    &mut paused_accum_hns,
+                    paused,
+                    added_paused_delta_hns,
+                );
+            }
+            other => panic!("Expected SetFocusGracePaused, got {other:?}"),
+        }
+    }
+
+    assert_eq!(observed_seq.as_slice(), &seq);
+    assert!(focus_paused);
+    assert_eq!(
+        paused_accum_hns, 7_000_000,
+        "Expected exact sum 420ms + 280ms = 700ms (7,000,000 hns), got {paused_accum_hns}"
+    );
+}
+
+/// Sign-Off Fix #3 (P1): Simultaneous output device change + default microphone change
+/// still delivers `AudioControlEvent::PrivacyRouteChanged` and bumps `privacy_revision`.
+#[test]
+fn regression_p2_signoff_03_simultaneous_output_and_mic_change_delivers_privacy_route_changed() {
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 1,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: true,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+        epoch: 1,
+        origin_qpc_hns: flashclip::timeline::qpc_now_hns(),
+    });
+
+    // Wait for initial EpochFormat on epoch 1:
+    let init_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = false;
+    while Instant::now() < init_deadline && !started {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 1, .. }) {
+                started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(started);
+
+    // Fire BOTH `render_endpoint_changed = true` AND `capture_endpoint_changed = true` in the same cycle!
+    audio_ctrl.send(AudioWorkerCmd::SimulateSimultaneousRenderAndMicChange {
+        epoch: 1,
+        new_default_mic_id: "new_usb_headset_capture_endpoint".to_string(),
+    });
+
+    let mut saw_privacy_route_changed = false;
+    let ev_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ev_deadline && !saw_privacy_route_changed {
+        for ev in audio_ctrl.drain_control_events() {
+            if let AudioControlEvent::PrivacyRouteChanged { epoch: 1, .. } = ev {
+                saw_privacy_route_changed = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_privacy_route_changed,
+        "Simultaneous render + capture device change masked PrivacyRouteChanged!"
+    );
+
+    // Verify supervisor privacy reset bumps `privacy_revision` and purges old-mic history:
+    let gate = PrivacyClipboardGate::new();
+    let mut sup_epoch = 1u64;
+    let mut sup_priv = gate.current_revision();
+    let old_priv = sup_priv;
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(8);
+    apply_privacy_boundary_epoch_reset(
+        &mut sup_epoch,
+        &mut sup_priv,
+        &gate,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert_eq!(sup_epoch, 2);
+    assert!(sup_priv > old_priv);
+    assert!(!gate.admits_clipboard_copy(old_priv));
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Sign-Off Fix #4 (P1): Default microphone present in Windows but repeatedly failing to open
+/// across periodic retry ticks causes ZERO `PrivacyRouteChanged` storms, ZERO pipeline rebuilds, and ZERO ring-buffer wipes.
+#[test]
+fn regression_p2_signoff_04_default_mic_open_failures_never_storm_privacy_or_wipe_ring_buffer() {
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(128);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 1,
+        mode: AudioMode::GameOnly, // Synthesizes 48 kHz silence packets continuously without speakers
+        bitrate_bps: 128_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: true,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+        epoch: 1,
+        origin_qpc_hns: flashclip::timeline::qpc_now_hns() - 2_000_000,
+    });
+
+    // Configure default mic `"present_but_denied_mic"` to fail every open attempt across accelerated 35ms retry ticks:
+    audio_ctrl.send(AudioWorkerCmd::SimulatePersistentMicOpenFailure {
+        epoch: 1,
+        default_mic_id: "present_but_denied_mic".to_string(),
+        retry_interval_ms: 35,
+    });
+
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(
+            1,
+            1,
+            Some(sample_video_cfg()),
+            Some(sample_audio_cfg()),
+            "Apex",
+        );
+        assert!(g.push_video_packet_epoch(
+            1,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 1, 2, 3, 4][..]),
+                pts_hns: 0,
+                duration_hns: 1_000_000,
+                is_keyframe: true,
+            }
+        ));
+    }
+
+    // Drain events across ~320 ms (~9 consecutive retry ticks!):
+    let run_until = Instant::now() + Duration::from_millis(320);
+    let mut privacy_events = 0usize;
+    let mut invalidated_events = 0usize;
+    let mut ingested_aac = 0usize;
+
+    while Instant::now() < run_until {
+        for ev in audio_ctrl.drain_control_events() {
+            match ev {
+                AudioControlEvent::PrivacyRouteChanged { .. } => privacy_events += 1,
+                AudioControlEvent::RouteInvalidated { .. } => invalidated_events += 1,
+                _ => {}
+            }
+        }
+        while let Ok(msg) = pkt_rx.try_recv() {
+            if rb.lock().push_audio_packet_epoch(msg.epoch, msg.packet) {
+                ingested_aac += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        privacy_events, 0,
+        "Repeated failed mic open emitted PrivacyRouteChanged storm!"
+    );
+    assert_eq!(
+        invalidated_events, 0,
+        "Repeated failed mic open emitted RouteInvalidated rebuild storm!"
+    );
+    assert!(
+        ingested_aac > 0,
+        "System/game AAC stream should continue running uninterrupted during failed mic opens"
+    );
+    assert_eq!(
+        rb.lock().gop_count(),
+        1,
+        "Ring buffer GOP history must remain untouched across repeated mic open failures"
+    );
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Sign-Off Fix #5 (P1): Pre-queued `UiEvent::SaveCompleted` for a `trim_job_id` cancelled/closed
+/// in the same STA loop turn is strictly suppressed and NEVER copied to the clipboard.
+#[test]
+fn regression_p2_signoff_05_same_turn_trim_close_suppresses_already_queued_save_completed() {
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (cw_tx, _cw_rx) = bounded(16);
+    let cw = ControlWindow::create(cw_tx).unwrap();
+    let wake = cw.wake_handle();
+
+    let empty_dir = std::env::temp_dir().join(format!("fc_signoff_fix5_{}", std::process::id()));
+    let _ = fs::create_dir_all(&empty_dir);
+
+    let cancelled_jobs = CancelledJobTracker::new();
+    let privacy_gate = PrivacyClipboardGate::new();
+    let live_rev = privacy_gate.current_revision();
+
+    let (trim_tx, trim_rx) = bounded::<TrimUiEvent>(16);
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(16);
+
+    let mut trim_win = Some(
+        TrimWindow::open_with_cancel_tracker(
+            empty_dir.clone(),
+            None,
+            trim_tx,
+            wake,
+            cancelled_jobs.clone(),
+            false,
+        )
+        .unwrap(),
+    );
+
+    let trim_job_id = trim_win
+        .as_ref()
+        .unwrap()
+        .begin_trim_job_for_test(empty_dir.join("src.mp4"), 0, 10 * HNS_PER_SEC)
+        .unwrap();
+    // Drain initial RequestTrim submission event:
+    assert!(matches!(
+        trim_rx.try_recv(),
+        Ok(TrimUiEvent::RequestTrim { job_id, .. }) if job_id == trim_job_id
+    ));
+
+    // Simulate race: background SaveWorker finishes `trim_job_id` and queues `SaveCompleted(Ok)` into `ui_rx`
+    // BEFORE the user closes `TrimWindow` in the same STA turn!
+    let fake_share = empty_dir.join("clip_trim_discord.mp4");
+    ui_tx
+        .send(UiEvent::SaveCompleted(Ok(Box::new(SaveOutcome {
+            job_id: trim_job_id,
+            kind: SaveKind::TrimDiscord,
+            privacy_revision: live_rev,
+            game_name: "Apex".to_string(),
+            master_path: None,
+            master_bytes: None,
+            share_path: Some(fake_share.clone()),
+            share_bytes: Some(500_000),
+            share_plan: None,
+            duration_secs: 10.0,
+            elapsed_ms: 120,
+            clipboard: ClipboardStatus::ReadyToCopy {
+                path: fake_share,
+                press_seq: 1,
+            },
+            play_chime: false,
+            warning: None,
+        }))))
+        .unwrap();
+
+    // User closes TrimWindow (`WM_CLOSE`):
+    unsafe {
+        let _ = SendMessageW(
+            trim_win.as_ref().unwrap().hwnd(),
+            WM_CLOSE,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        );
+    }
+
+    // 1. Synchronous wndproc check: `cancelled_jobs` ALREADY recorded `trim_job_id` during `WM_NCDESTROY`!
+    assert!(
+        cancelled_jobs.is_cancelled(trim_job_id),
+        "TrimWindow close must synchronously mark trim_job_id cancelled in wndproc!"
+    );
+
+    // 2. Run STA turn in production order (`drain_trim_ui_events` BEFORE `ui_rx`):
+    let mut cancel_cmds = Vec::new();
+    drain_trim_ui_events(
+        &trim_rx,
+        &mut trim_win,
+        &cancelled_jobs,
+        false,
+        |jid| cancel_cmds.push(jid),
+        |_, _, _, _| panic!("Unexpected RequestTrim"),
+    );
+    assert!(trim_win.is_none());
+    assert_eq!(cancel_cmds, vec![trim_job_id]);
+
+    let mut clipboard_copies_performed = 0usize;
+    while let Ok(uev) = ui_rx.try_recv() {
+        if let UiEvent::SaveCompleted(Ok(outcome)) = uev
+            && admits_outcome_auto_clipboard_copy(
+                &outcome,
+                &cancelled_jobs,
+                &privacy_gate,
+                false,
+                false,
+            )
+        {
+            clipboard_copies_performed += 1;
+        }
+    }
+    assert_eq!(
+        clipboard_copies_performed, 0,
+        "Pre-queued SaveCompleted for cancelled trim_job_id leaked to clipboard!"
+    );
+
+    let _ = fs::remove_dir_all(&empty_dir);
+    drop(cw);
+}
+
+/// Sign-Off Fix #6 (P1): Final cancellation check immediately before atomic publish AND `TempFileGuard`
+/// temp-file cleanup on both late cancellation and publish failure (zero orphaned `.partial.mp4` files).
+#[test]
+fn regression_p2_signoff_06_late_cancel_and_publish_failure_remove_temp_file_with_zero_orphans() {
+    use std::sync::atomic::AtomicBool;
+
+    let work_dir = std::env::temp_dir().join(format!("fc_signoff_fix6_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // Case A: Late cancellation flag becomes `true` right before atomic publish:
+    let partial_a = work_dir.join(".clip_late_cancel.partial.mp4");
+    fs::write(&partial_a, b"synthetic mp4 bytes A").unwrap();
+    assert!(partial_a.exists());
+
+    let cancel_flag = AtomicBool::new(true);
+    let res_a = publish_guarded_partial_with_limit(
+        TempFileGuard::new(partial_a.clone()),
+        &work_dir,
+        "clip_20261227_130000_001",
+        "_trim_discord",
+        Some(&cancel_flag),
+        1000,
+    );
+    assert!(res_a.is_err(), "Late cancellation right before publish must abort publish");
+    assert!(
+        !partial_a.exists(),
+        "TempFileGuard failed to delete .partial.mp4 on late cancellation!"
+    );
+    assert!(
+        !work_dir.join("clip_20261227_130000_001_trim_discord.mp4").exists(),
+        "Cancelled export must not publish final .mp4"
+    );
+
+    // Case B1: Publish failure due to missing target directory (`MoveFileExW` error):
+    let partial_b1 = work_dir.join(".clip_pub_fail_dir.partial.mp4");
+    fs::write(&partial_b1, b"synthetic mp4 bytes B1").unwrap();
+    let missing_target_dir = work_dir.join("nonexistent_subdir_for_movefile");
+    let not_cancelled = AtomicBool::new(false);
+    let res_b1 = publish_guarded_partial_with_limit(
+        TempFileGuard::new(partial_b1.clone()),
+        &missing_target_dir,
+        "clip_20261227_130000_002",
+        "_trim_discord",
+        Some(&not_cancelled),
+        10,
+    );
+    assert!(res_b1.is_err(), "Publish into nonexistent directory must fail");
+    assert!(
+        !partial_b1.exists(),
+        "Orphaned .partial.mp4 left on disk after MoveFileExW publish failure!"
+    );
+
+    // Case B2: Publish failure due to disambiguator exhaustion (`max_attempts = 1` when target exists):
+    let existing_final = work_dir.join("clip_20261227_130000_003_trim_discord.mp4");
+    fs::write(&existing_final, b"pre-existing clip").unwrap();
+    let partial_b2 = work_dir.join(".clip_pub_fail_exhaust.partial.mp4");
+    fs::write(&partial_b2, b"synthetic mp4 bytes B2").unwrap();
+    let res_b2 = publish_guarded_partial_with_limit(
+        TempFileGuard::new(partial_b2.clone()),
+        &work_dir,
+        "clip_20261227_130000_003",
+        "_trim_discord",
+        Some(&not_cancelled),
+        1,
+    );
+    assert!(res_b2.is_err());
+    assert!(
+        !partial_b2.exists(),
+        "Orphaned .partial.mp4 left on disk after disambiguator exhaustion!"
+    );
+    assert_eq!(
+        fs::read(&existing_final).unwrap(),
+        b"pre-existing clip",
+        "Pre-existing MP4 must remain untouched"
+    );
+
+    // Case C: Successful publish disarms `TempFileGuard` cleanly:
+    let partial_c = work_dir.join(".clip_pub_ok.partial.mp4");
+    fs::write(&partial_c, b"valid final payload").unwrap();
+    let final_c = publish_guarded_partial_with_limit(
+        TempFileGuard::new(partial_c.clone()),
+        &work_dir,
+        "clip_20261227_130000_004",
+        "_trim_discord",
+        Some(&not_cancelled),
+        10,
+    )
+    .unwrap();
+    assert!(!partial_c.exists());
+    assert_eq!(fs::read(&final_c).unwrap(), b"valid final payload");
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+/// Sign-Off Fix #7 (P1): Leaving a game in `AudioMode::GameOnly` (while the game stays alive in the background)
+/// transitions cleanly ONCE and does NOT resurrect `active_game_identity` or thrash/wipe the ring buffer across 15+ 250ms polls.
+#[test]
+fn regression_p2_signoff_07_leaving_game_in_game_only_never_resurrects_identity_or_thrashes() {
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let mut tracker = ActiveGameTracker::new();
+    let mut frozen_unfocused: Option<String> = None;
+    let mut active_id: Option<GameIdentity> = None;
+    let t0 = Instant::now();
+
+    let bg_alive_game = EligibleGameWindow {
+        hwnd_raw: 0x7777_0001,
+        pid: 9100,
+        create_time_100ns: 133_999_000_000_000_000,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 0x1001,
+    };
+
+    // 1. User is playing `eldenring` on Primary monitor in `AudioMode::GameOnly`:
+    let d_enter = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0,
+        ForegroundFocusSample::EligibleGame(bg_alive_game.clone()),
+        Some(0x1001),
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_enter.rebuild_epoch);
+    assert_eq!(active_id, Some(bg_alive_game.identity()));
+
+    // 2. User Alt-Tabs to Chrome/Desktop (`NonGameDesktopApp`) while `eldenring` stays ALIVE in background:
+    let d_leave = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &[],
+        t0 + Duration::from_millis(250),
+        ForegroundFocusSample::NonGameDesktopApp,
+        Some(0x1001),
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(
+        d_leave.rebuild_epoch,
+        "First poll leaving game in GameOnly must rotate epoch once to stop capturing departed game audio"
+    );
+    assert!(active_id.is_none());
+    assert!(
+        tracker.last_seen_eligible().is_none(),
+        "Leaving game to NonGameDesktopApp must clear stale last_seen_eligible"
+    );
+
+    // Simulate supervisor epoch rebuild (`bound_identity_opt == None`, `eldenring` process STILL alive!):
+    let resolved = resolve_epoch_game_audio_target_for_policy(
+        tracker.pinned_exe_stem(),
+        &[],
+        &mut active_id,
+        None,
+        tracker.last_seen_eligible(),
+        |_pid, _ct| true, // Background game is still alive!
+    );
+    assert!(
+        resolved.game_target.is_none(),
+        "GameOnly must stay fail-closed (no audio target) after leaving game!"
+    );
+    assert!(
+        active_id.is_none(),
+        "resolve_epoch_game_audio_target_for_policy must NEVER resurrect departed game identity!"
+    );
+
+    // Seed 3 GOPs into the new desktop epoch:
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(2, 1, Some(sample_video_cfg()), None, "Desktop");
+        for idx in 0..3 {
+            assert!(g.push_video_packet_epoch(
+                2,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, idx as u8][..]),
+                    pts_hns: (idx as i64) * HNS_PER_SEC,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+        }
+        assert_eq!(g.gop_count(), 3);
+    }
+
+    // 3. Run 16 consecutive 250 ms polls on Desktop (`NonGameDesktopApp`) while `eldenring` remains alive:
+    for step in 0..16u64 {
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::Primary,
+            AudioMode::GameOnly,
+            &[],
+            t0 + Duration::from_millis(500 + step * 250),
+            ForegroundFocusSample::NonGameDesktopApp,
+            Some(0x1001),
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec.rebuild_epoch && !dec.request_keyframe,
+            "Poll #{step} thrashed after leaving game in GameOnly: {dec:?}"
+        );
+        assert!(active_id.is_none());
+        assert!(!is_eligible_game_vetoing_idle(
+            &mut active_id,
+            tracker.accepted_game(),
+            &frozen_unfocused,
+            false,
+            |_, _| true
+        ));
+    }
+    assert_eq!(
+        rb.lock().gop_count(),
+        3,
+        "Ring buffer was wiped during post-game desktop polls!"
+    );
+}
+
+/// Sign-Off Fix #8 (P1): Switching `Specific` (holding `gdi://DISPLAY1`) -> `Primary` or `ActiveGame`
+/// and saving `config.toml` writes ZERO `gdi://` strings to disk under every mode transition.
+#[test]
+fn regression_p2_signoff_08_switching_specific_gdi_to_primary_or_active_game_writes_zero_gdi_strings()
+{
+    let tmp_dir = std::env::temp_dir().join(format!("fc_signoff_fix8_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut cfg = FlashClipConfig {
+        monitor_mode: MonitorMode::Specific,
+        monitor_device_path: r"gdi://\\.\DISPLAY1".to_string(),
+        ..Default::default()
+    };
+
+    // 1. Transition `Specific(gdi://...) -> Primary` WITHOUT manually clearing `monitor_device_path` first:
+    cfg.monitor_mode = MonitorMode::Primary;
+    let p_primary_direct = tmp_dir.join("primary_direct.toml");
+    cfg.save_to_atomic(&p_primary_direct).unwrap();
+    let raw_pri_direct = fs::read_to_string(&p_primary_direct).unwrap();
+    assert!(
+        !raw_pri_direct.to_ascii_lowercase().contains("gdi://"),
+        "gdi:// leaked into TOML after Specific -> Primary!\n{raw_pri_direct}"
+    );
+    assert!(raw_pri_direct.contains(r#"mode = "primary""#));
+    assert!(raw_pri_direct.contains(r#"device_path = """#));
+
+    // 2. Transition `Specific(gdi://...) -> ActiveGame` WITHOUT manually clearing `monitor_device_path` first,
+    // saving via `save_to_atomic_with_fallback`:
+    let mut cfg_ag = FlashClipConfig {
+        monitor_mode: MonitorMode::ActiveGame,
+        monitor_device_path: "gdi://DISPLAY1".to_string(),
+        ..Default::default()
+    };
+    let prev_disk = FlashClipConfig::default();
+    let p_ag_fb = tmp_dir.join("active_game_fb.toml");
+    let notice = cfg_ag
+        .save_to_atomic_with_fallback(&p_ag_fb, Some(&prev_disk))
+        .unwrap();
+    assert!(notice.is_none());
+    let raw_ag = fs::read_to_string(&p_ag_fb).unwrap();
+    assert!(
+        !raw_ag.to_ascii_lowercase().contains("gdi://"),
+        "gdi:// leaked into TOML after Specific -> ActiveGame!\n{raw_ag}"
+    );
+    assert!(raw_ag.contains(r#"mode = "active_game""#));
+    assert!(raw_ag.contains(r#"device_path = """#));
+
+    // 3. `validate_and_normalize` also scrubs stale `gdi://` under `Primary` / `ActiveGame` in memory:
+    cfg_ag.validate_and_normalize().unwrap();
+    assert!(
+        cfg_ag.monitor_device_path.is_empty(),
+        "validate_and_normalize must scrub stale gdi:// path when monitor_mode != Specific"
+    );
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

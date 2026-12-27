@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
-    GWLP_USERDATA, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK,
+    GWLP_USERDATA, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK,
     IsWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY,
@@ -37,7 +38,10 @@ use crate::config::{
     AudioMode, FlashClipConfig, MonitorMode, OutputPreset, RamMode,
     is_persistent_monitor_device_path,
 };
-use crate::control_window::{UiWakeHandle, WindowCreationGuard, attach_userdata_on_nccreate};
+use crate::control_window::{
+    UiWakeHandle, WM_APP_TEST_REENTRANT_DESTROY, WindowCreationGuard,
+    attach_rc_userdata_on_nccreate, clone_rc_userdata_from_hwnd, take_rc_userdata_on_ncdestroy,
+};
 use crate::display::DisplayCandidate;
 
 const BST_CHECKED_U: usize = 1;
@@ -556,9 +560,9 @@ impl SettingsWindowUserData {
         mic_options: Vec<MicOption>,
         event_tx: Sender<SettingsUiEvent>,
         wake: UiWakeHandle,
-    ) -> Box<Self> {
+    ) -> Rc<Self> {
         LIVE_SETTINGS_USERDATA_COUNT.fetch_add(1, Ordering::AcqRel);
-        Box::new(Self {
+        Rc::new(Self {
             suppress_notifications: Cell::new(false),
             fully_initialized: Cell::new(false),
             event_tx,
@@ -1476,6 +1480,8 @@ impl SettingsWindowUserData {
                 draft.monitor_mode = opt.mode;
                 if opt.mode == MonitorMode::Specific {
                     draft.monitor_device_path = opt.device_path.clone();
+                } else if !is_persistent_monitor_device_path(&draft.monitor_device_path) {
+                    draft.monitor_device_path.clear();
                 }
             }
 
@@ -1736,9 +1742,9 @@ unsafe extern "system" fn settings_wnd_proc(
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const CREATESTRUCTW;
             if !cs.is_null() {
-                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<SettingsWindowUserData>>;
+                let slot_ptr = (*cs).lpCreateParams as *mut Option<Rc<SettingsWindowUserData>>;
                 if !slot_ptr.is_null() {
-                    let attached = attach_userdata_on_nccreate(&mut *slot_ptr, |val| {
+                    let attached = attach_rc_userdata_on_nccreate(&mut *slot_ptr, |val| {
                         SetLastError(WIN32_ERROR(0));
                         let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
                         let err = GetLastError().0;
@@ -1752,23 +1758,32 @@ unsafe extern "system" fn settings_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowUserData;
         if msg == WM_NCDESTROY {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !ud_ptr.is_null() {
-                let boxed = Box::from_raw(ud_ptr);
-                if boxed.fully_initialized.get() {
-                    let _ = boxed.event_tx.try_send(SettingsUiEvent::WindowClosed);
-                    boxed.wake.wake();
-                }
+            if let Some(ud) = take_rc_userdata_on_ncdestroy::<SettingsWindowUserData>(hwnd)
+                && ud.fully_initialized.replace(false)
+            {
+                let _ = ud.event_tx.try_send(SettingsUiEvent::WindowClosed);
+                ud.wake.wake();
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        if ud_ptr.is_null() {
+        let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(hwnd) else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        if msg == WM_APP_TEST_REENTRANT_DESTROY {
+            let _sup = SuppressNotificationsGuard::enter(&ud.suppress_notifications);
+            let _ = DestroyWindow(hwnd);
+            // `WM_NCDESTROY` already dropped the window's stored `Rc`; verify `ud` stays valid across `_sup` drop and state read:
+            let fps = ud
+                .state
+                .try_borrow()
+                .map(|st| st.active_cfg.fps as isize)
+                .unwrap_or(0);
+            let strong = Rc::strong_count(&ud) as isize;
+            return LRESULT((strong << 16) | fps);
         }
-        let ud = &*ud_ptr;
 
         match msg {
             WM_DPICHANGED => {
@@ -2113,7 +2128,7 @@ impl SettingsWindow {
                     fps_options.sort_unstable();
                 }
 
-                let mut init_slot: Option<Box<SettingsWindowUserData>> =
+                let mut init_slot: Option<Rc<SettingsWindowUserData>> =
                     Some(SettingsWindowUserData::new(
                         active_cfg.clone(),
                         sys_mem,
@@ -2124,7 +2139,7 @@ impl SettingsWindow {
                         event_tx,
                         wake,
                     ));
-                let slot_ptr: *mut Option<Box<SettingsWindowUserData>> = &mut init_slot;
+                let slot_ptr: *mut Option<Rc<SettingsWindowUserData>> = &mut init_slot;
 
                 let style =
                     WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
@@ -2155,11 +2170,9 @@ impl SettingsWindow {
                 // and synchronously triggers `WM_NCDESTROY`, freeing `GWLP_USERDATA` with zero leak!
                 let hwnd_guard = WindowCreationGuard::new(hwnd);
 
-                let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsWindowUserData;
-                if ud_ptr.is_null() {
+                let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(hwnd) else {
                     bail!("SettingsWindow missing GWLP_USERDATA");
-                }
-                let ud = &*ud_ptr;
+                };
 
                 let dpi = GetDpiForWindow(hwnd).max(96);
                 let _ = SetWindowPos(
@@ -2414,16 +2427,8 @@ impl SettingsWindow {
             return None;
         }
         unsafe {
-            let ud_ptr =
-                GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const SettingsWindowUserData;
-            if ud_ptr.is_null() {
-                return None;
-            }
-            (*ud_ptr)
-                .state
-                .try_borrow()
-                .ok()
-                .map(|st| st.ctrls.edt_buf_secs)
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.edt_buf_secs)
         }
     }
 
@@ -2432,16 +2437,8 @@ impl SettingsWindow {
             return None;
         }
         unsafe {
-            let ud_ptr =
-                GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const SettingsWindowUserData;
-            if ud_ptr.is_null() {
-                return None;
-            }
-            (*ud_ptr)
-                .state
-                .try_borrow()
-                .ok()
-                .map(|st| st.ctrls.cmb_monitor)
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.cmb_monitor)
         }
     }
 
@@ -2466,12 +2463,9 @@ impl SettingsWindow {
             return;
         }
         unsafe {
-            let ud_ptr =
-                GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const SettingsWindowUserData;
-            if ud_ptr.is_null() {
+            let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd) else {
                 return;
-            }
-            let ud = &*ud_ptr;
+            };
             let dirty = {
                 let Ok(mut st) = ud.state.try_borrow_mut() else {
                     return;
@@ -2499,10 +2493,7 @@ impl SettingsWindow {
                 let _ = DestroyWindow(self.hwnd);
                 return;
             }
-            let ud_ptr =
-                GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const SettingsWindowUserData;
-            if !ud_ptr.is_null() {
-                let ud = &*ud_ptr;
+            if let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd) {
                 let lbl_val = {
                     let Ok(mut st) = ud.state.try_borrow_mut() else {
                         return;

@@ -720,6 +720,10 @@ impl ActiveGameTracker {
         self.last_seen_eligible.as_ref()
     }
 
+    pub fn clear_last_seen_eligible(&mut self) {
+        self.last_seen_eligible = None;
+    }
+
     pub fn accepted_game(&self) -> Option<&EligibleGameWindow> {
         self.accepted_game.as_ref()
     }

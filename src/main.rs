@@ -1,6 +1,5 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
-use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -22,7 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{HSTRING, w};
 
-use flashclip::CaptureEngine;
+use flashclip::{
+    CaptureEngine, admits_outcome_auto_clipboard_copy, drain_trim_ui_events,
+};
 use flashclip::audio::enumerate_mic_endpoints;
 use flashclip::budget::MIB;
 use flashclip::clipboard::{
@@ -31,14 +32,14 @@ use flashclip::clipboard::{
 };
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_MIC_MUTE,
-    HOTKEY_ID_QUICK, MonitorMode, OutputPreset, RamMode,
+    HOTKEY_ID_QUICK, MonitorMode, OutputPreset, RamMode, is_persistent_monitor_device_path,
 };
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
 use flashclip::ring_buffer::HNS_PER_SEC;
 use flashclip::runtime::{
-    AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase, SaveKind,
-    SupervisorCmd, UiEvent, next_export_job_id,
+    AppMfGuard, CancelledJobTracker, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase,
+    SaveKind, SupervisorCmd, UiEvent, next_export_job_id,
 };
 use flashclip::save::{SaveJob, TrimExportJob, execute_save_job, execute_trim_job};
 use flashclip::settings::{SettingsUiEvent, SettingsWindow, merge_dirty_settings_onto_live};
@@ -662,7 +663,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let mut persisted_disk_cfg = cfg.sanitized_for_toml_persistence(None).0;
     let mut ui_session_locked = false;
     let mut ui_system_suspended = false;
-    let mut cancelled_job_ids: VecDeque<u64> = VecDeque::with_capacity(64);
+    let cancelled_jobs = CancelledJobTracker::new();
     let mut last_discord_clip: Option<PathBuf> = None;
     let mut latest_master_clip: Option<PathBuf> = None;
     let mut transient_notice: Option<(String, Instant)> = load_report
@@ -671,15 +672,6 @@ fn run_desktop_tray_app() -> Result<()> {
         .cloned()
         .or_else(|| hk_warnings.first().cloned())
         .map(|n| (n, Instant::now() + Duration::from_secs(12)));
-
-    let record_cancelled_job = |queue: &mut VecDeque<u64>, job_id: u64| {
-        if !queue.contains(&job_id) {
-            if queue.len() >= 64 {
-                queue.pop_front();
-            }
-            queue.push_back(job_id);
-        }
-    };
 
     tray.apply_runtime_status(
         &engine.status(),
@@ -794,173 +786,29 @@ fn run_desktop_tray_app() -> Result<()> {
             }
         }
 
-        // 2. Drain background supervisor & save worker notifications:
-        while let Ok(uev) = ui_ev_rx.try_recv() {
-            match uev {
-                UiEvent::StateUpdated => {}
-                UiEvent::PrivacyBoundaryReset => {
-                    last_discord_clip = None;
-                    tray.set_last_clip_available(None);
-                }
-                UiEvent::DisplaysUpdated(list) => {
-                    known_displays = list;
-                    tray.sync_display_list(&known_displays, &cfg);
-                    tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
-                }
-                UiEvent::SaveRejectedBusy { job_id, kind } => {
-                    if kind == SaveKind::TrimDiscord
-                        && let Some(ref tw) = trim_win
-                    {
-                        let _ = tw.notify_job_finished(
-                            job_id,
-                            "Another save/trim is already running.",
-                        );
-                    }
-                    transient_notice = Some((
-                        "Saving already in progress".to_string(),
-                        Instant::now() + Duration::from_secs(4),
-                    ));
-                }
-                UiEvent::SaveRejectedEmpty {
+        // 1b. Drain native TrimWindow close/cancel/submit events BEFORE processing `ui_ev_rx` `SaveCompleted` outcomes
+        // so closing/cancelling a trim window in the same loop turn ALWAYS suppresses any queued completion & clipboard copy!
+        drain_trim_ui_events(
+            &trim_ev_rx,
+            &mut trim_win,
+            &cancelled_jobs,
+            ui_session_locked || ui_system_suspended,
+            |job_id| {
+                engine.send_cmd(SupervisorCmd::CancelJob { job_id });
+            },
+            |job_id, source_path, in_hns, out_hns| {
+                engine.send_cmd(SupervisorCmd::SubmitTrim {
                     job_id,
-                    kind: _,
-                    reason,
-                } => {
-                    if let Some(ref tw) = trim_win {
-                        let _ = tw.notify_job_finished(job_id, &reason);
-                    }
-                    transient_notice =
-                        Some((reason, Instant::now() + Duration::from_secs(5)));
-                }
-                UiEvent::SaveCompleted(Ok(outcome)) => {
-                    match outcome.kind {
-                        SaveKind::FullReplay => {
-                            if outcome.play_chime {
-                                play_confirmation_chime();
-                            }
-                            if let Some(ref mp) = outcome.master_path {
-                                latest_master_clip = Some(mp.clone());
-                            }
-                            let name = outcome
-                                .master_path
-                                .as_ref()
-                                .and_then(|p| p.file_name())
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("clip.mp4");
-                            transient_notice = Some((
-                                format!("Saved Full Replay ({name}) — Trim ready in menu"),
-                                Instant::now() + Duration::from_secs(6),
-                            ));
-                        }
-                        SaveKind::QuickDiscord | SaveKind::TrimDiscord => {
-                            let is_trim = outcome.kind == SaveKind::TrimDiscord;
-                            let label_kind = if is_trim {
-                                "trimmed Discord clip"
-                            } else {
-                                "Discord clip"
-                            };
-                            let was_cancelled = cancelled_job_ids.contains(&outcome.job_id);
-                            let blocked_by_lock = ui_session_locked || ui_system_suspended;
-                            let blocked_by_privacy =
-                                !privacy_gate.admits_clipboard_copy(outcome.privacy_revision);
+                    source_path,
+                    trim_start_hns: in_hns,
+                    trim_end_hns: out_hns,
+                    clipboard_seq: capture_clipboard_sequence(),
+                    privacy_revision: privacy_gate.current_revision(),
+                });
+            },
+        );
 
-                            if was_cancelled || blocked_by_lock || blocked_by_privacy {
-                                let msg_txt = if was_cancelled {
-                                    format!("Cancelled {label_kind} · Auto-copy suppressed")
-                                } else {
-                                    format!(
-                                        "Saved {label_kind} · Auto-copy suppressed after privacy change"
-                                    )
-                                };
-                                if is_trim
-                                    && let Some(ref tw) = trim_win
-                                {
-                                    let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
-                                }
-                                transient_notice =
-                                    Some((msg_txt, Instant::now() + Duration::from_secs(8)));
-                            } else if let ClipboardStatus::ReadyToCopy {
-                                ref path,
-                                press_seq,
-                            } = outcome.clipboard
-                            {
-                                last_discord_clip = Some(path.clone());
-                                tray.set_last_clip_available(Some(path));
-
-                                match copy_file_to_clipboard_hdrop_guarded(
-                                    Some(control_win.hwnd()),
-                                    path,
-                                    Some(press_seq),
-                                ) {
-                                    Ok(ClipboardCopyOutcome::Copied) => {
-                                        if outcome.play_chime {
-                                            play_confirmation_chime();
-                                        }
-                                        let mb = (outcome.share_bytes.unwrap_or(0) as f64)
-                                            / 1_000_000.0;
-                                        let msg_txt = format!(
-                                            "Copied {label_kind} ({mb:.2} MB, Ctrl+V ready)"
-                                        );
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
-                                            let _ =
-                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
-                                        }
-                                        transient_notice = Some((
-                                            msg_txt,
-                                            Instant::now() + Duration::from_secs(6),
-                                        ));
-                                    }
-                                    Ok(ClipboardCopyOutcome::SkippedSequenceChanged { .. }) => {
-                                        let msg_txt = format!(
-                                            "Saved {label_kind} · Clipboard changed (use Copy Last Clip)"
-                                        );
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
-                                            let _ =
-                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
-                                        }
-                                        transient_notice = Some((
-                                            msg_txt,
-                                            Instant::now() + Duration::from_secs(8),
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        let msg_txt = format!("Saved · Copy failed ({e})");
-                                        if is_trim
-                                            && let Some(ref tw) = trim_win
-                                        {
-                                            let _ =
-                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
-                                        }
-                                        transient_notice = Some((
-                                            msg_txt,
-                                            Instant::now() + Duration::from_secs(8),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                UiEvent::SaveCompleted(Err(rep)) => {
-                    if let Some(ref tw) = trim_win {
-                        let _ = tw.notify_job_finished(
-                            rep.job_id,
-                            &format!("Export failed: {}", rep.error),
-                        );
-                    }
-                    transient_notice = Some((
-                        format!("Save failed: {}", rep.error),
-                        Instant::now() + Duration::from_secs(10),
-                    ));
-                }
-            }
-        }
-
-        // 2b. Drain native SettingsWindow events:
+        // 1c. Drain native SettingsWindow events BEFORE `ui_ev_rx` so privacy-tightening settings apply immediately:
         while let Ok(sev) = settings_ev_rx.try_recv() {
             match sev {
                 SettingsUiEvent::WindowClosed => {
@@ -1053,43 +901,185 @@ fn run_desktop_tray_app() -> Result<()> {
             }
         }
 
-        // 2c. Drain native TrimWindow events:
-        while let Ok(tev) = trim_ev_rx.try_recv() {
-            match tev {
-                TrimUiEvent::WindowClosed { cancelled_job_id } => {
-                    if let Some(job_id) = cancelled_job_id {
-                        record_cancelled_job(&mut cancelled_job_ids, job_id);
-                        engine.send_cmd(SupervisorCmd::CancelJob { job_id });
+        // 2. Drain background supervisor & save worker notifications:
+        while let Ok(uev) = ui_ev_rx.try_recv() {
+            match uev {
+                UiEvent::StateUpdated => {}
+                UiEvent::PrivacyBoundaryReset => {
+                    last_discord_clip = None;
+                    tray.set_last_clip_available(None);
+                }
+                UiEvent::DisplaysUpdated(list) => {
+                    known_displays = list;
+                    tray.sync_display_list(&known_displays, &cfg);
+                    tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                }
+                UiEvent::SaveRejectedBusy { job_id, kind } => {
+                    if kind == SaveKind::TrimDiscord
+                        && let Some(ref tw) = trim_win
+                    {
+                        let _ = tw.notify_job_finished(
+                            job_id,
+                            "Another save/trim is already running.",
+                        );
                     }
-                    trim_win = None;
+                    transient_notice = Some((
+                        "Saving already in progress".to_string(),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
                 }
-                TrimUiEvent::CancelTrim { job_id } => {
-                    record_cancelled_job(&mut cancelled_job_ids, job_id);
-                    engine.send_cmd(SupervisorCmd::CancelJob { job_id });
-                }
-                TrimUiEvent::RequestTrim {
+                UiEvent::SaveRejectedEmpty {
                     job_id,
-                    source_path,
-                    in_hns,
-                    out_hns,
+                    kind: _,
+                    reason,
                 } => {
-                    if ui_session_locked || ui_system_suspended {
-                        if let Some(ref tw) = trim_win {
-                            let _ = tw.notify_job_finished(
-                                job_id,
-                                "Trim rejected while workstation is locked or suspended.",
-                            );
+                    if let Some(ref tw) = trim_win {
+                        let _ = tw.notify_job_finished(job_id, &reason);
+                    }
+                    transient_notice =
+                        Some((reason, Instant::now() + Duration::from_secs(5)));
+                }
+                UiEvent::SaveCompleted(Ok(outcome)) => {
+                    if cancelled_jobs.is_cancelled(outcome.job_id) {
+                        let label_kind = if outcome.kind == SaveKind::TrimDiscord {
+                            "trimmed Discord clip"
+                        } else {
+                            "clip"
+                        };
+                        let msg_txt = format!("Cancelled {label_kind} · Auto-copy suppressed");
+                        if outcome.kind == SaveKind::TrimDiscord
+                            && let Some(ref tw) = trim_win
+                        {
+                            let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
                         }
+                        transient_notice =
+                            Some((msg_txt, Instant::now() + Duration::from_secs(6)));
                         continue;
                     }
-                    engine.send_cmd(SupervisorCmd::SubmitTrim {
-                        job_id,
-                        source_path,
-                        trim_start_hns: in_hns,
-                        trim_end_hns: out_hns,
-                        clipboard_seq: capture_clipboard_sequence(),
-                        privacy_revision: privacy_gate.current_revision(),
-                    });
+
+                    match outcome.kind {
+                        SaveKind::FullReplay => {
+                            if outcome.play_chime {
+                                play_confirmation_chime();
+                            }
+                            if let Some(ref mp) = outcome.master_path {
+                                latest_master_clip = Some(mp.clone());
+                            }
+                            let name = outcome
+                                .master_path
+                                .as_ref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("clip.mp4");
+                            transient_notice = Some((
+                                format!("Saved Full Replay ({name}) — Trim ready in menu"),
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        SaveKind::QuickDiscord | SaveKind::TrimDiscord => {
+                            let is_trim = outcome.kind == SaveKind::TrimDiscord;
+                            let label_kind = if is_trim {
+                                "trimmed Discord clip"
+                            } else {
+                                "Discord clip"
+                            };
+
+                            if !admits_outcome_auto_clipboard_copy(
+                                &outcome,
+                                &cancelled_jobs,
+                                &privacy_gate,
+                                ui_session_locked,
+                                ui_system_suspended,
+                            ) {
+                                let msg_txt = format!(
+                                    "Saved {label_kind} · Auto-copy suppressed after privacy change"
+                                );
+                                if is_trim
+                                    && let Some(ref tw) = trim_win
+                                {
+                                    let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
+                                }
+                                transient_notice =
+                                    Some((msg_txt, Instant::now() + Duration::from_secs(8)));
+                            } else if let ClipboardStatus::ReadyToCopy {
+                                ref path,
+                                press_seq,
+                            } = outcome.clipboard
+                            {
+                                last_discord_clip = Some(path.clone());
+                                tray.set_last_clip_available(Some(path));
+
+                                match copy_file_to_clipboard_hdrop_guarded(
+                                    Some(control_win.hwnd()),
+                                    path,
+                                    Some(press_seq),
+                                ) {
+                                    Ok(ClipboardCopyOutcome::Copied) => {
+                                        if outcome.play_chime {
+                                            play_confirmation_chime();
+                                        }
+                                        let mb = (outcome.share_bytes.unwrap_or(0) as f64)
+                                            / 1_000_000.0;
+                                        let msg_txt = format!(
+                                            "Copied {label_kind} ({mb:.2} MB, Ctrl+V ready)"
+                                        );
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
+                                        }
+                                        transient_notice = Some((
+                                            msg_txt,
+                                            Instant::now() + Duration::from_secs(6),
+                                        ));
+                                    }
+                                    Ok(ClipboardCopyOutcome::SkippedSequenceChanged { .. }) => {
+                                        let msg_txt = format!(
+                                            "Saved {label_kind} · Clipboard changed (use Copy Last Clip)"
+                                        );
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
+                                        }
+                                        transient_notice = Some((
+                                            msg_txt,
+                                            Instant::now() + Duration::from_secs(8),
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        let msg_txt = format!("Saved · Copy failed ({e})");
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
+                                        }
+                                        transient_notice = Some((
+                                            msg_txt,
+                                            Instant::now() + Duration::from_secs(8),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                UiEvent::SaveCompleted(Err(rep)) => {
+                    if !cancelled_jobs.is_cancelled(rep.job_id) {
+                        if let Some(ref tw) = trim_win {
+                            let _ = tw.notify_job_finished(
+                                rep.job_id,
+                                &format!("Export failed: {}", rep.error),
+                            );
+                        }
+                        transient_notice = Some((
+                            format!("Save failed: {}", rep.error),
+                            Instant::now() + Duration::from_secs(10),
+                        ));
+                    }
                 }
             }
         }
@@ -1126,11 +1116,12 @@ fn run_desktop_tray_app() -> Result<()> {
                     {
                         tw.focus();
                     } else {
-                        match TrimWindow::open(
+                        match TrimWindow::open_with_cancel_tracker(
                             cfg.output_dir.clone(),
                             latest_master_clip.as_deref(),
                             trim_ev_tx.clone(),
                             wake_handle,
+                            cancelled_jobs.clone(),
                             true,
                         ) {
                             Ok(win) => trim_win = Some(win),
@@ -1184,10 +1175,16 @@ fn run_desktop_tray_app() -> Result<()> {
                 }
                 TrayCommand::SelectMonitorPrimary => {
                     cfg.monitor_mode = MonitorMode::Primary;
+                    if !is_persistent_monitor_device_path(&cfg.monitor_device_path) {
+                        cfg.monitor_device_path.clear();
+                    }
                     config_mutated = true;
                 }
                 TrayCommand::SelectMonitorActiveGame => {
                     cfg.monitor_mode = MonitorMode::ActiveGame;
+                    if !is_persistent_monitor_device_path(&cfg.monitor_device_path) {
+                        cfg.monitor_device_path.clear();
+                    }
                     config_mutated = true;
                 }
                 TrayCommand::PinCurrentGame => {

@@ -489,6 +489,15 @@ impl FlashClipConfig {
         self.mic_mute_hotkey = self.mic_mute_hotkey.trim().to_string();
         self.mic_endpoint_id = self.mic_endpoint_id.trim().to_string();
 
+        // Scrub any leftover session-transient GDI identifier (`gdi://...`, `\\.\DISPLAY...`) whenever
+        // `monitor_mode` is `Primary` or `ActiveGame` so it can never linger in memory or on disk.
+        if self.monitor_mode != MonitorMode::Specific
+            && !self.monitor_device_path.trim().is_empty()
+            && !is_persistent_monitor_device_path(&self.monitor_device_path)
+        {
+            self.monitor_device_path.clear();
+        }
+
         // Validate non-empty hotkey syntax and ensure no duplicate bindings across actions.
         let hk_quick = if self.quick_hotkey.is_empty() {
             None
@@ -627,14 +636,19 @@ impl FlashClipConfig {
     }
 
     /// Produces a persistence-safe clone guaranteed never to write session-transient `gdi://DISPLAY...`
-    /// identifiers into `config.toml` (falling back to ` fallback_persistent` if it had a valid persistent monitor,
-    /// or `MonitorMode::Primary`).
+    /// (or `\\.\DISPLAY...`) identifiers into `config.toml` under ANY `MonitorMode` (`Specific`, `Primary`, or `ActiveGame`).
     pub fn sanitized_for_toml_persistence(
         &self,
         fallback_persistent: Option<&Self>,
     ) -> (Self, Option<String>) {
         if !self.has_non_persistent_specific_monitor() {
-            return (self.clone(), None);
+            let mut clean = self.clone();
+            if !clean.monitor_device_path.trim().is_empty()
+                && !is_persistent_monitor_device_path(&clean.monitor_device_path)
+            {
+                clean.monitor_device_path.clear();
+            }
+            return (clean, None);
         }
 
         let mut clean = self.clone();
@@ -642,7 +656,9 @@ impl FlashClipConfig {
             && !prev.has_non_persistent_specific_monitor()
         {
             clean.monitor_mode = prev.monitor_mode;
-            clean.monitor_device_path = if prev.monitor_mode == MonitorMode::Specific {
+            clean.monitor_device_path = if prev.monitor_mode == MonitorMode::Specific
+                && is_persistent_monitor_device_path(&prev.monitor_device_path)
+            {
                 prev.monitor_device_path.trim().to_string()
             } else {
                 String::new()
@@ -650,6 +666,16 @@ impl FlashClipConfig {
         } else {
             clean.monitor_mode = MonitorMode::Primary;
             clean.monitor_device_path.clear();
+        }
+
+        // Belt-and-suspenders post-condition: non-persistent monitor strings never survive into TOML.
+        if !clean.monitor_device_path.trim().is_empty()
+            && !is_persistent_monitor_device_path(&clean.monitor_device_path)
+        {
+            clean.monitor_device_path.clear();
+            if clean.monitor_mode == MonitorMode::Specific {
+                clean.monitor_mode = MonitorMode::Primary;
+            }
         }
 
         let warning = "Selected display lacks a stable hardware device path; applied for this session only (not persisted to config.toml).".to_string();

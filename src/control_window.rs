@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{
@@ -23,6 +25,8 @@ use crate::config::{
 };
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Test-only message exercising synchronous re-entrant `DestroyWindow(hwnd)` while an outer `wndproc` holds `Rc<UserData>`.
+pub const WM_APP_TEST_REENTRANT_DESTROY: u32 = WM_APP + 0x77;
 pub const UI_REFRESH_TIMER_ID: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +68,66 @@ where
         return false;
     }
     true
+}
+
+/// Attaches reference-counted `Rc<T>` userdata to `GWLP_USERDATA` during `WM_NCCREATE` using the Win32
+/// `SetLastError(0)` contract. Paired with `clone_rc_userdata_from_hwnd` and `take_rc_userdata_on_ncdestroy`,
+/// this prevents Use-After-Free when a re-entrant `DestroyWindow` triggers `WM_NCDESTROY` inside an active `wndproc`.
+pub fn attach_rc_userdata_on_nccreate<T, F>(
+    init_slot: &mut Option<Rc<T>>,
+    set_window_long_ptr: F,
+) -> bool
+where
+    F: FnOnce(isize) -> (isize, u32),
+{
+    let Some(rc_val) = init_slot.take() else {
+        return true;
+    };
+    let raw_ptr = Rc::into_raw(rc_val);
+    let (prev, last_err) = set_window_long_ptr(raw_ptr as isize);
+    if prev == 0 && last_err != 0 {
+        unsafe {
+            drop(Rc::from_raw(raw_ptr));
+        }
+        return false;
+    }
+    true
+}
+
+/// Clones a temporary strong `Rc<T>` from `GWLP_USERDATA` without taking ownership of the window's stored reference,
+/// keeping the `T` allocation alive across the entire outer `wndproc` call stack even if `WM_NCDESTROY` runs re-entrantly.
+///
+/// # Safety
+/// `hwnd`'s `GWLP_USERDATA` must either be `0` or a pointer installed by `attach_rc_userdata_on_nccreate::<T, _>` on the same thread.
+#[inline]
+pub unsafe fn clone_rc_userdata_from_hwnd<T>(hwnd: HWND) -> Option<Rc<T>> {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const T;
+        if ptr.is_null() {
+            None
+        } else {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+}
+
+/// Clears `GWLP_USERDATA` to `0` and returns the window's stored strong `Rc<T>` during `WM_NCDESTROY`
+/// so the window's reference is released at most once.
+///
+/// # Safety
+/// `hwnd`'s `GWLP_USERDATA` must either be `0` or a pointer installed by `attach_rc_userdata_on_nccreate::<T, _>` on the same thread.
+#[inline]
+pub unsafe fn take_rc_userdata_on_ncdestroy<T>(hwnd: HWND) -> Option<Rc<T>> {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const T;
+        if ptr.is_null() {
+            None
+        } else {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            Some(Rc::from_raw(ptr))
+        }
+    }
 }
 
 /// RAII drop guard wrapping a newly created Win32 parent `HWND` during child control construction.
@@ -116,9 +180,9 @@ unsafe extern "system" fn control_wnd_proc(
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const CREATESTRUCTW;
             if !cs.is_null() {
-                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<ControlWindowUserData>>;
+                let slot_ptr = (*cs).lpCreateParams as *mut Option<Rc<ControlWindowUserData>>;
                 if !slot_ptr.is_null() {
-                    let attached = attach_userdata_on_nccreate(&mut *slot_ptr, |val| {
+                    let attached = attach_rc_userdata_on_nccreate(&mut *slot_ptr, |val| {
                         SetLastError(WIN32_ERROR(0));
                         let prev = SetWindowLongPtrW(hwnd, GWLP_USERDATA, val);
                         let err = GetLastError().0;
@@ -132,14 +196,22 @@ unsafe extern "system" fn control_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ControlWindowUserData;
-
         if msg == WM_NCDESTROY {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !user_ptr.is_null() {
-                drop(Box::from_raw(user_ptr));
-            }
+            drop(take_rc_userdata_on_ncdestroy::<ControlWindowUserData>(hwnd));
             return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+
+        let ud_opt = clone_rc_userdata_from_hwnd::<ControlWindowUserData>(hwnd);
+
+        if msg == WM_APP_TEST_REENTRANT_DESTROY {
+            let Some(ud) = ud_opt else {
+                return LRESULT(0);
+            };
+            let _ = DestroyWindow(hwnd);
+            // `WM_NCDESTROY` already cleared `GWLP_USERDATA` and dropped the window's `Rc`;
+            // verify our stack `ud` is still alive (`strong_count >= 1`) and usable without UAF!
+            let _ = ud.event_tx.try_send(ControlWindowEvent::Wake);
+            return LRESULT(Rc::strong_count(&ud) as isize);
         }
 
         let ev_opt = match msg {
@@ -160,10 +232,8 @@ unsafe extern "system" fn control_wnd_proc(
             _ => None,
         };
 
-        if let Some(ev) = ev_opt
-            && !user_ptr.is_null()
-        {
-            let _ = (*user_ptr).event_tx.try_send(ev);
+        if let (Some(ev), Some(ud)) = (ev_opt, ud_opt) {
+            let _ = ud.event_tx.try_send(ev);
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -213,9 +283,9 @@ impl ControlWindow {
             };
             let _ = RegisterClassW(&wc);
 
-            let mut init_slot: Option<Box<ControlWindowUserData>> =
-                Some(Box::new(ControlWindowUserData { event_tx }));
-            let init_ptr: *mut Option<Box<ControlWindowUserData>> = &mut init_slot;
+            let mut init_slot: Option<Rc<ControlWindowUserData>> =
+                Some(Rc::new(ControlWindowUserData { event_tx }));
+            let init_ptr: *mut Option<Rc<ControlWindowUserData>> = &mut init_slot;
 
             let hwnd_res = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
