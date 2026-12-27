@@ -1,9 +1,10 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
@@ -127,10 +128,71 @@ impl TempFileGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempCleanupOutcome {
+    Removed,
+    AlreadyAbsent,
+    RemovedAfterRetry { attempts: u32 },
+    Failed { last_error: String },
+}
+
+/// Deletes a temporary export file with brief bounded retries for transient Win32 sharing contention.
+/// Ignores ONLY `io::ErrorKind::NotFound`; logs a clear diagnostic warning and returns `TempCleanupOutcome::Failed`
+/// on any persistent non-`NotFound` deletion failure so failed cleanup is never silently hidden.
+pub fn remove_temp_file_with_retry_using<F>(
+    path: &Path,
+    max_attempts: u32,
+    retry_delay: Duration,
+    mut remove_fn: F,
+) -> TempCleanupOutcome
+where
+    F: FnMut(&Path) -> io::Result<()>,
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err_msg = String::new();
+    for attempt in 1..=attempts {
+        match remove_fn(path) {
+            Ok(()) => {
+                return if attempt == 1 {
+                    TempCleanupOutcome::Removed
+                } else {
+                    TempCleanupOutcome::RemovedAfterRetry { attempts: attempt }
+                };
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return TempCleanupOutcome::AlreadyAbsent;
+            }
+            Err(e) => {
+                last_err_msg = format!(
+                    "{e} (kind={:?}, os_error={:?})",
+                    e.kind(),
+                    e.raw_os_error()
+                );
+                if attempt < attempts && !retry_delay.is_zero() {
+                    thread::sleep(retry_delay);
+                }
+            }
+        }
+    }
+    log::warn!(
+        "Failed deleting temporary export file '{}' after {} attempt(s): {}",
+        path.display(),
+        attempts,
+        last_err_msg
+    );
+    TempCleanupOutcome::Failed {
+        last_error: last_err_msg,
+    }
+}
+
+pub fn cleanup_temp_export_file(path: &Path) -> TempCleanupOutcome {
+    remove_temp_file_with_retry_using(path, 3, Duration::from_millis(8), |p| fs::remove_file(p))
+}
+
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed && !self.path.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.path);
+            let _ = cleanup_temp_export_file(&self.path);
         }
     }
 }
@@ -150,19 +212,37 @@ pub fn publish_partial_without_overwrite(
     stem_base: &str,
     suffix: &str,
 ) -> Result<PathBuf> {
-    publish_partial_without_overwrite_with_limit(partial_path, dir, stem_base, suffix, 1000)
+    publish_partial_without_overwrite_with_limit(
+        partial_path,
+        dir,
+        stem_base,
+        suffix,
+        None,
+        1000,
+        |_| {},
+    )
 }
 
-fn publish_partial_without_overwrite_with_limit(
+fn publish_partial_without_overwrite_with_limit<F>(
     partial_path: &Path,
     dir: &Path,
     stem_base: &str,
     suffix: &str,
+    cancel_flag: Option<&AtomicBool>,
     max_attempts: u32,
-) -> Result<PathBuf> {
+    mut on_before_attempt: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u32),
+{
+    ensure_export_not_cancelled(cancel_flag)?;
     unsafe {
         let src_h = HSTRING::from(partial_path.as_os_str());
         for disambig in 0..max_attempts {
+            on_before_attempt(disambig);
+            // Re-check cancellation inside the retry loop immediately before EVERY candidate check & MoveFileExW!
+            ensure_export_not_cancelled(cancel_flag)?;
+
             let file_name = if disambig == 0 {
                 format!("{stem_base}{suffix}.mp4")
             } else {
@@ -172,6 +252,8 @@ fn publish_partial_without_overwrite_with_limit(
             if dst.exists() {
                 continue;
             }
+
+            ensure_export_not_cancelled(cancel_flag)?;
             let dst_h = HSTRING::from(dst.as_os_str());
             // Notice: NO MOVEFILE_REPLACE_EXISTING flag — Win32 guarantees existing files are never overwritten!
             match MoveFileExW(&src_h, &dst_h, MOVEFILE_WRITE_THROUGH) {
@@ -192,23 +274,47 @@ fn publish_partial_without_overwrite_with_limit(
     bail!("Exhausted filename disambiguators in {}", dir.display())
 }
 
-/// Re-checks `cancel_flag` immediately before atomic `MoveFileExW` publish and publishes `temp_guard`
-/// into `dir`. On late cancellation or any publish error, `temp_guard` drops armed and deletes the temp file!
+/// Re-checks `cancel_flag` before AND inside every retry iteration of atomic `MoveFileExW` publish.
+/// On late/between-retry cancellation or any publish error, `temp_guard` drops armed and cleans up the temp file!
 pub fn publish_guarded_partial_with_limit(
-    mut temp_guard: TempFileGuard,
+    temp_guard: TempFileGuard,
     dir: &Path,
     stem_base: &str,
     suffix: &str,
     cancel_flag: Option<&AtomicBool>,
     max_attempts: u32,
 ) -> Result<PathBuf> {
-    ensure_export_not_cancelled(cancel_flag)?;
+    publish_guarded_partial_with_hook(
+        temp_guard,
+        dir,
+        stem_base,
+        suffix,
+        cancel_flag,
+        max_attempts,
+        |_| {},
+    )
+}
+
+pub fn publish_guarded_partial_with_hook<F>(
+    mut temp_guard: TempFileGuard,
+    dir: &Path,
+    stem_base: &str,
+    suffix: &str,
+    cancel_flag: Option<&AtomicBool>,
+    max_attempts: u32,
+    on_before_attempt: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(u32),
+{
     let dst = publish_partial_without_overwrite_with_limit(
         temp_guard.path(),
         dir,
         stem_base,
         suffix,
+        cancel_flag,
         max_attempts,
+        on_before_attempt,
     )?;
     temp_guard.disarm();
     Ok(dst)

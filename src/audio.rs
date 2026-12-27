@@ -1181,6 +1181,12 @@ pub enum AudioWorkerCmd {
         epoch: u64,
         new_default_mic_id: String,
     },
+    /// Test hook simulating a default-mic change notification arriving in the race window AFTER the initial mic poll
+    /// and RIGHT BEFORE the render-output endpoint invalidation/rebuild check runs in the same cycle.
+    SimulateMicChangeRightBeforeRenderRebuild {
+        epoch: u64,
+        new_default_mic_id: String,
+    },
     /// Test hook simulating a default microphone present in Windows (`default_mic_id`) that repeatedly fails
     /// to open (`unavailable/denied`) across accelerated `retry_interval_ms` retry ticks.
     SimulatePersistentMicOpenFailure {
@@ -1681,6 +1687,8 @@ struct EpochAudioSession {
     last_mic_retry: Instant,
     mic_retry_interval: Duration,
     simulated_default_mic_id: Option<String>,
+    /// Test-only pending mic switch armed to fire right before the render-output check in `1b`.
+    pending_race_mic_id_before_render: Option<String>,
     force_mic_open_failure: bool,
     aac_encoder: Option<AudioAacEncoder>,
     mixer: RealTimeAudioMixer,
@@ -1707,6 +1715,79 @@ pub fn apply_focus_grace_pause_transition(
     *focus_paused = paused;
     if added_paused_delta_hns > 0 {
         *paused_accum_hns = paused_accum_hns.saturating_add(added_paused_delta_hns);
+    }
+}
+
+/// Atomically checks whether an active default microphone switched underneath `sess` (consuming `capture_endpoint_changed`,
+/// and optionally re-verifying the live default endpoint ID right before any render/output rebuild commits).
+/// When an active default mic changed, immediately tears down streams and emits `AudioControlEvent::PrivacyRouteChanged`
+/// so an output-device rebuild can NEVER race ahead of or mask a concurrent/late microphone privacy change!
+fn check_and_emit_active_default_mic_privacy_change(
+    sess: &mut EpochAudioSession,
+    capture_endpoint_changed: &AtomicBool,
+    control_mailbox: &AudioControlMailbox,
+    cmd_mailbox: &AudioCommandMailbox,
+    force_live_verify_before_rebuild: bool,
+    reason: &str,
+) -> bool {
+    if !sess.mic_spec.enabled
+        || !cmd_mailbox.is_mic_enabled()
+        || sess.privacy_route_changed_sent
+        || !sess.mic_spec.endpoint_id.trim().is_empty()
+    {
+        return false;
+    }
+
+    let cap_changed = capture_endpoint_changed.swap(false, Ordering::AcqRel);
+    if !cap_changed && !force_live_verify_before_rebuild {
+        return false;
+    }
+
+    let prev_active_id = sess
+        .mic_stream
+        .as_ref()
+        .filter(|s| s.uses_default_endpoint)
+        .and_then(|s| s.opened_endpoint_id.as_ref())
+        .or(sess.last_active_mic_endpoint_id.as_ref());
+
+    let uses_default_active = sess
+        .mic_stream
+        .as_ref()
+        .is_some_and(|s| s.uses_default_endpoint)
+        || prev_active_id.is_some();
+
+    if !uses_default_active {
+        return false;
+    }
+
+    let cur_default_id = sess
+        .simulated_default_mic_id
+        .clone()
+        .or_else(query_default_mic_endpoint_id);
+
+    let actually_switched = match (prev_active_id, &cur_default_id) {
+        (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
+        (None, Some(_)) | (Some(_), None) => true,
+        (None, None) => false,
+    };
+
+    if actually_switched {
+        sess.privacy_route_changed_sent = true;
+        sess.route_invalidated_sent = true;
+        sess.mic_stream = None;
+        sess.stream = None;
+        emit_control_event(
+            control_mailbox,
+            cmd_mailbox,
+            sess.epoch,
+            AudioControlEvent::PrivacyRouteChanged {
+                epoch: sess.epoch,
+                reason: reason.to_string(),
+            },
+        );
+        true
+    } else {
+        false
     }
 }
 
@@ -1879,6 +1960,7 @@ fn start_new_audio_epoch_session(
         last_mic_retry: Instant::now(),
         mic_retry_interval: Duration::from_secs(2),
         simulated_default_mic_id: None,
+        pending_race_mic_id_before_render: None,
         force_mic_open_failure: false,
         aac_encoder: Some(aac_encoder),
         mixer,
@@ -2234,6 +2316,36 @@ fn run_audio_worker(
                         capture_endpoint_changed.store(true, Ordering::Release);
                     }
                 }
+                AudioWorkerCmd::SimulateMicChangeRightBeforeRenderRebuild {
+                    epoch,
+                    new_default_mic_id,
+                } => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                    {
+                        if sess.last_active_mic_endpoint_id.is_none() {
+                            sess.last_active_mic_endpoint_id =
+                                Some("simulated_active_default_mic_old".to_string());
+                        }
+                        if let Some(ref mut st) = sess.stream {
+                            st.uses_default_endpoint = true;
+                        }
+                        if let Some(ref mut ms) = sess.mic_stream {
+                            ms.uses_default_endpoint = true;
+                            if ms.opened_endpoint_id.is_none() {
+                                ms.opened_endpoint_id =
+                                    Some("simulated_active_default_mic_old".to_string());
+                            }
+                        }
+                        // Intentionally keep `capture_endpoint_changed == false` and old mic ID during `1a`,
+                        // then flip `simulated_default_mic_id` + `capture_endpoint_changed = true` right before `1b`!
+                        sess.simulated_default_mic_id =
+                            Some("simulated_active_default_mic_old".to_string());
+                        sess.pending_race_mic_id_before_render = Some(new_default_mic_id);
+                        capture_endpoint_changed.store(false, Ordering::Release);
+                        render_endpoint_changed.store(true, Ordering::Release);
+                    }
+                }
                 AudioWorkerCmd::SimulatePersistentMicOpenFailure {
                     epoch,
                     default_mic_id,
@@ -2320,194 +2432,167 @@ fn run_audio_worker(
             }
         }
 
-        // 1a. Check microphone default-device privacy isolation FIRST (strictly independent of output-device
-        // `render_endpoint_changed` / `route_invalidated_sent`, so simultaneous output + mic changes NEVER mask `PrivacyRouteChanged`!):
+        // 1a. Check microphone default-device privacy isolation FIRST:
+        if check_and_emit_active_default_mic_privacy_change(
+            sess,
+            &capture_endpoint_changed,
+            &control_mailbox,
+            &cmd_mailbox,
+            false,
+            "Default microphone device changed",
+        ) {
+            continue;
+        }
+
+        // Quiet periodic retry when mic is unavailable/unplugged:
+        // NEVER emit `PrivacyRouteChanged` or rebuild/wipe the replay ring buffer when opening the mic fails
+        // (`unavailable/denied -> unavailable/denied`)! Only rotate privacy if a newly opened mic differs from
+        // an earlier active mic that already recorded in this epoch.
         if sess.mic_spec.enabled
             && cmd_mailbox.is_mic_enabled()
             && !sess.privacy_route_changed_sent
+            && sess.mic_stream.is_none()
+            && !sess.route_invalidated_sent
+            && sess.last_mic_retry.elapsed() >= sess.mic_retry_interval
         {
-            let cap_changed = capture_endpoint_changed.swap(false, Ordering::AcqRel);
-            let query_cur_default = |sim_override: &Option<String>| -> Option<String> {
-                sim_override
-                    .clone()
-                    .or_else(query_default_mic_endpoint_id)
+            sess.last_mic_retry = Instant::now();
+            let snap_gen = cmd_mailbox.current_generation();
+            let (new_mic, new_status) = if sess.force_mic_open_failure {
+                (
+                    None,
+                    EffectiveMicStatus::Unavailable {
+                        reason: "Microphone access denied".to_string(),
+                    },
+                )
+            } else {
+                open_mic_stream_guarded(&sess.mic_spec, &cmd_mailbox, sess.epoch, snap_gen)
             };
 
-            if let Some(ref m_stream) = sess.mic_stream {
-                if m_stream.uses_default_endpoint && cap_changed {
-                    let cur_default_id = query_cur_default(&sess.simulated_default_mic_id);
-                    let prev_id = m_stream
-                        .opened_endpoint_id
-                        .as_ref()
-                        .or(sess.last_active_mic_endpoint_id.as_ref());
-                    let actually_switched = match (prev_id, &cur_default_id) {
+            if let Some(opened_mic) = new_mic {
+                let switched_active_device = sess.mic_spec.endpoint_id.trim().is_empty()
+                    && match (
+                        &sess.last_active_mic_endpoint_id,
+                        &opened_mic.opened_endpoint_id,
+                    ) {
                         (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
-                        (None, Some(_)) | (Some(_), None) => true,
-                        (None, None) => false,
-                    };
-                    if actually_switched {
-                        sess.privacy_route_changed_sent = true;
-                        sess.route_invalidated_sent = true;
-                        sess.mic_stream = None;
-                        sess.stream = None;
-                        emit_control_event(
-                            &control_mailbox,
-                            &cmd_mailbox,
-                            sess.epoch,
-                            AudioControlEvent::PrivacyRouteChanged {
-                                epoch: sess.epoch,
-                                reason: "Default microphone device changed".to_string(),
-                            },
-                        );
-                        continue;
-                    }
-                }
-            } else {
-                // `sess.mic_stream` is `None`:
-                // First, if an active default mic HAD recorded earlier in this epoch (`last_active_mic_endpoint_id == Some(prev)`),
-                // and Windows switched the default capture device to a different ID (`cap_changed`), isolate the prior mic recording immediately!
-                if sess.mic_spec.endpoint_id.trim().is_empty()
-                    && cap_changed
-                    && let Some(ref prev_active_id) = sess.last_active_mic_endpoint_id
-                {
-                    let cur_default_id = query_cur_default(&sess.simulated_default_mic_id);
-                    let switched_from_active = match &cur_default_id {
-                        Some(now) => !prev_active_id.eq_ignore_ascii_case(now),
-                        None => true,
-                    };
-                    if switched_from_active {
-                        sess.privacy_route_changed_sent = true;
-                        sess.route_invalidated_sent = true;
-                        sess.stream = None;
-                        emit_control_event(
-                            &control_mailbox,
-                            &cmd_mailbox,
-                            sess.epoch,
-                            AudioControlEvent::PrivacyRouteChanged {
-                                epoch: sess.epoch,
-                                reason: "Default microphone device changed".to_string(),
-                            },
-                        );
-                        continue;
-                    }
-                }
-
-                // Quiet periodic retry when mic is unavailable/unplugged:
-                // NEVER emit `PrivacyRouteChanged` or rebuild/wipe the replay ring buffer when opening the mic fails
-                // (`unavailable/denied -> unavailable/denied`)! Only rotate privacy if a newly opened mic differs from
-                // an earlier active mic that already recorded in this epoch.
-                if !sess.route_invalidated_sent
-                    && (cap_changed || sess.last_mic_retry.elapsed() >= sess.mic_retry_interval)
-                {
-                    sess.last_mic_retry = Instant::now();
-                    let snap_gen = cmd_mailbox.current_generation();
-                    let (new_mic, new_status) = if sess.force_mic_open_failure {
-                        (
-                            None,
-                            EffectiveMicStatus::Unavailable {
-                                reason: "Microphone access denied".to_string(),
-                            },
-                        )
-                    } else {
-                        open_mic_stream_guarded(&sess.mic_spec, &cmd_mailbox, sess.epoch, snap_gen)
+                        (Some(_), None) => true,
+                        (None, _) => false,
                     };
 
-                    if let Some(opened_mic) = new_mic {
-                        let switched_active_device = sess.mic_spec.endpoint_id.trim().is_empty()
-                            && match (
-                                &sess.last_active_mic_endpoint_id,
-                                &opened_mic.opened_endpoint_id,
-                            ) {
-                                (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
-                                (Some(_), None) => true,
-                                (None, _) => false,
-                            };
-
-                        if switched_active_device {
-                            drop(opened_mic);
-                            sess.privacy_route_changed_sent = true;
-                            sess.route_invalidated_sent = true;
-                            sess.stream = None;
-                            emit_control_event(
-                                &control_mailbox,
-                                &cmd_mailbox,
-                                sess.epoch,
-                                AudioControlEvent::PrivacyRouteChanged {
-                                    epoch: sess.epoch,
-                                    reason: "Default microphone switched to a different device"
-                                        .to_string(),
-                                },
-                            );
-                            continue;
-                        }
-
-                        if opened_mic.opened_endpoint_id.is_some() {
-                            sess.last_active_mic_endpoint_id =
-                                opened_mic.opened_endpoint_id.clone();
-                        }
-                        sess.mixer.reset_mic_track(opened_mic.fmt.sample_rate);
-                        sess.mic_stream = Some(opened_mic);
-                        sess.mic_status = new_status.clone();
-                        emit_control_event(
-                            &control_mailbox,
-                            &cmd_mailbox,
-                            sess.epoch,
-                            AudioControlEvent::MicStatusChanged {
-                                epoch: sess.epoch,
-                                status: new_status,
-                            },
-                        );
-                    } else if new_status != sess.mic_status {
-                        sess.mic_status = new_status.clone();
-                        emit_control_event(
-                            &control_mailbox,
-                            &cmd_mailbox,
-                            sess.epoch,
-                            AudioControlEvent::MicStatusChanged {
-                                epoch: sess.epoch,
-                                status: new_status,
-                            },
-                        );
-                    }
+                if switched_active_device {
+                    drop(opened_mic);
+                    sess.privacy_route_changed_sent = true;
+                    sess.route_invalidated_sent = true;
+                    sess.stream = None;
+                    emit_control_event(
+                        &control_mailbox,
+                        &cmd_mailbox,
+                        sess.epoch,
+                        AudioControlEvent::PrivacyRouteChanged {
+                            epoch: sess.epoch,
+                            reason: "Default microphone switched to a different device".to_string(),
+                        },
+                    );
+                    continue;
                 }
+
+                if opened_mic.opened_endpoint_id.is_some() {
+                    sess.last_active_mic_endpoint_id = opened_mic.opened_endpoint_id.clone();
+                }
+                sess.mixer.reset_mic_track(opened_mic.fmt.sample_rate);
+                sess.mic_stream = Some(opened_mic);
+                sess.mic_status = new_status.clone();
+                emit_control_event(
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    sess.epoch,
+                    AudioControlEvent::MicStatusChanged {
+                        epoch: sess.epoch,
+                        status: new_status,
+                    },
+                );
+            } else if new_status != sess.mic_status {
+                sess.mic_status = new_status.clone();
+                emit_control_event(
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    sess.epoch,
+                    AudioControlEvent::MicStatusChanged {
+                        epoch: sess.epoch,
+                        status: new_status,
+                    },
+                );
             }
         }
 
-        // 1b. Check watched PID exit/restart, render endpoint changes, & rescan Discord every 2 seconds:
+        // Inject late mic-notification race right between `1a` and `1b` when armed by regression tests:
+        if let Some(late_mic_id) = sess.pending_race_mic_id_before_render.take() {
+            sess.simulated_default_mic_id = Some(late_mic_id);
+            capture_endpoint_changed.store(true, Ordering::Release);
+        }
+
+        // 1b. Check watched PID exit/restart, render endpoint changes, & rescan Discord every 2 seconds.
+        // Immediately before committing ANY output/route rebuild, atomically re-verify the active default mic
+        // (`force_live_verify_before_rebuild = true`) so a mic change arriving after `1a` ALWAYS emits `PrivacyRouteChanged`!
         if !sess.route_invalidated_sent {
-            if let Some(ref stream) = sess.stream {
-                if let Some((pid, ct)) = stream.watched_pid
-                    && !is_process_still_alive_with_creation_time(pid, ct)
-                {
-                    sess.route_invalidated_sent = true;
-                    sess.stream = None;
-                    emit_control_event(
-                        &control_mailbox,
-                        &cmd_mailbox,
-                        sess.epoch,
-                        AudioControlEvent::RouteInvalidated {
-                            epoch: sess.epoch,
-                            reason: format!("Watched audio target PID {pid} exited"),
-                        },
-                    );
+            let watched_exited = sess.stream.as_ref().and_then(|s| {
+                s.watched_pid.and_then(|(pid, ct)| {
+                    (!is_process_still_alive_with_creation_time(pid, ct)).then_some(pid)
+                })
+            });
+            if let Some(pid) = watched_exited {
+                if check_and_emit_active_default_mic_privacy_change(
+                    sess,
+                    &capture_endpoint_changed,
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    true,
+                    "Default microphone changed during watched-process exit",
+                ) {
                     continue;
                 }
-                if stream.uses_default_endpoint
-                    && render_endpoint_changed.swap(false, Ordering::AcqRel)
-                {
-                    sess.route_invalidated_sent = true;
-                    sess.stream = None;
-                    emit_control_event(
-                        &control_mailbox,
-                        &cmd_mailbox,
-                        sess.epoch,
-                        AudioControlEvent::RouteInvalidated {
-                            epoch: sess.epoch,
-                            reason: "Default render audio endpoint changed".to_string(),
-                        },
-                    );
+                sess.route_invalidated_sent = true;
+                sess.stream = None;
+                emit_control_event(
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    sess.epoch,
+                    AudioControlEvent::RouteInvalidated {
+                        epoch: sess.epoch,
+                        reason: format!("Watched audio target PID {pid} exited"),
+                    },
+                );
+                continue;
+            }
+
+            let render_switched = sess
+                .stream
+                .as_ref()
+                .is_some_and(|s| s.uses_default_endpoint)
+                && render_endpoint_changed.swap(false, Ordering::AcqRel);
+            if render_switched {
+                if check_and_emit_active_default_mic_privacy_change(
+                    sess,
+                    &capture_endpoint_changed,
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    true,
+                    "Default microphone and render output changed",
+                ) {
                     continue;
                 }
+                sess.route_invalidated_sent = true;
+                sess.stream = None;
+                emit_control_event(
+                    &control_mailbox,
+                    &cmd_mailbox,
+                    sess.epoch,
+                    AudioControlEvent::RouteInvalidated {
+                        epoch: sess.epoch,
+                        reason: "Default render audio endpoint changed".to_string(),
+                    },
+                );
+                continue;
             }
 
             if sess.mode == AudioMode::ExcludeDiscord
@@ -2524,6 +2609,16 @@ fn run_audio_worker(
                         EffectiveAudioRoute::MutedExclusionUnavailable { .. },
                         DiscordRootResolution::SingleRoot { pid: new_pid, .. },
                     ) => {
+                        if check_and_emit_active_default_mic_privacy_change(
+                            sess,
+                            &capture_endpoint_changed,
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            true,
+                            "Default microphone changed alongside Discord launch",
+                        ) {
+                            continue;
+                        }
                         sess.route_invalidated_sent = true;
                         emit_control_event(
                             &control_mailbox,
@@ -2539,6 +2634,16 @@ fn run_audio_worker(
                         continue;
                     }
                     (EffectiveAudioRoute::ExcludingDiscord { .. }, _other) => {
+                        if check_and_emit_active_default_mic_privacy_change(
+                            sess,
+                            &capture_endpoint_changed,
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            true,
+                            "Default microphone changed alongside Discord tree change",
+                        ) {
+                            continue;
+                        }
                         sess.route_invalidated_sent = true;
                         sess.stream = None;
                         emit_control_event(
@@ -2641,39 +2746,15 @@ fn run_audio_worker(
         }
 
         if render_invalidated && !sess.route_invalidated_sent {
-            // Before short-circuiting on `render_invalidated`, verify whether the default microphone ALSO changed
-            // during the 10ms wait (`capture_endpoint_changed`), so simultaneous USB/headset disconnects still emit `PrivacyRouteChanged`!
-            if sess.mic_spec.enabled
-                && cmd_mailbox.is_mic_enabled()
-                && !sess.privacy_route_changed_sent
-                && sess.mic_spec.endpoint_id.trim().is_empty()
-                && capture_endpoint_changed.swap(false, Ordering::AcqRel)
-                && let Some(ref prev_id) = sess.last_active_mic_endpoint_id
-            {
-                let cur_default = sess
-                    .simulated_default_mic_id
-                    .clone()
-                    .or_else(query_default_mic_endpoint_id);
-                let switched = match &cur_default {
-                    Some(now) => !prev_id.eq_ignore_ascii_case(now),
-                    None => true,
-                };
-                if switched {
-                    sess.privacy_route_changed_sent = true;
-                    sess.route_invalidated_sent = true;
-                    sess.mic_stream = None;
-                    sess.stream = None;
-                    emit_control_event(
-                        &control_mailbox,
-                        &cmd_mailbox,
-                        sess.epoch,
-                        AudioControlEvent::PrivacyRouteChanged {
-                            epoch: sess.epoch,
-                            reason: "Default microphone and output devices changed".to_string(),
-                        },
-                    );
-                    continue;
-                }
+            if check_and_emit_active_default_mic_privacy_change(
+                sess,
+                &capture_endpoint_changed,
+                &control_mailbox,
+                &cmd_mailbox,
+                true,
+                "Default microphone and output devices changed",
+            ) {
+                continue;
             }
 
             sess.route_invalidated_sent = true;

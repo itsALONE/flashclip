@@ -688,7 +688,18 @@ pub fn reconcile_foreground_game_poll(
             *active_game_identity = None;
         }
         let cand_opt = match sample {
-            ForegroundFocusSample::EligibleGame(w) => Some(w),
+            ForegroundFocusSample::EligibleGame(w) => {
+                if active_pipeline_monitor.is_none()
+                    && !is_exe_eligible_for_policy(
+                        &w.exe_stem,
+                        game_tracker.pinned_exe_stem(),
+                        configured_game_exes,
+                    )
+                {
+                    *active_game_identity = None;
+                }
+                Some(w)
+            }
             ForegroundFocusSample::TransientShellOrSelf => None,
             ForegroundFocusSample::NonGameDesktopApp => {
                 game_tracker.clear_last_seen_eligible();
@@ -806,7 +817,9 @@ pub fn reconcile_foreground_game_poll(
                     }
                 }
             } else {
-                // Unpinned, and foreground app is excluded by non-empty `configured_game_exes`:
+                // Unpinned, and foreground app is outside `configured_game_exes`:
+                // transition attribution to "Desktop" and clear previous `active_game_identity` ONCE
+                // so neither previous game audio (`GameOnly`) nor Idle Gamepad Veto lingers on non-`game_exes` apps!
                 if active_pipeline_monitor.is_some() {
                     let mut rb = ring_buffer.lock();
                     if !rb.current_game_name().eq_ignore_ascii_case("Desktop") {
@@ -814,13 +827,11 @@ pub fn reconcile_foreground_game_poll(
                         decision.request_keyframe = true;
                     }
                 }
-                if active_game_identity.as_ref().is_some_and(|cur| {
-                    !is_exe_eligible_for_policy(&cur.exe_stem, None, configured_game_exes)
-                }) {
-                    *active_game_identity = None;
-                    if audio_mode == AudioMode::GameOnly && !is_hard_paused {
-                        decision.rebuild_epoch = true;
-                    }
+                if active_game_identity.take().is_some()
+                    && audio_mode == AudioMode::GameOnly
+                    && !is_hard_paused
+                {
+                    decision.rebuild_epoch = true;
                 }
             }
         }
@@ -884,6 +895,136 @@ pub fn apply_privacy_boundary_epoch_reset(
     if let Some(w) = wake {
         w.wake();
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioControlBatchOutcome {
+    pub retire_pipeline: bool,
+    pub stop_audio_stream: bool,
+    pub cancel_active_save: bool,
+    pub force_rebuild: bool,
+}
+
+/// Evaluates all drained `AudioControlEvent`s against a single snapshotted `batch_epoch = *epoch`
+/// so a `PrivacyRouteChanged` advancing `*epoch` can NEVER swallow a concurrent same-epoch `EncoderFailed`
+/// (preserving both mandatory privacy flushing AND monotonic `recovery_attempt` escalation to `RuntimePhase::Faulted`).
+#[allow(clippy::too_many_arguments)]
+pub fn process_drained_audio_control_batch(
+    drained_events: Vec<AudioControlEvent>,
+    epoch: &mut u64,
+    active_privacy_revision: &mut u64,
+    privacy_gate: &PrivacyClipboardGate,
+    epoch_health_opt: &mut Option<EpochHealthGate>,
+    effective_audio_route: &mut EffectiveAudioRoute,
+    effective_mic_status: &mut EffectiveMicStatus,
+    recovery_attempt: &mut u32,
+    retry_after: &mut Option<Instant>,
+    current_phase: &mut RuntimePhase,
+    last_error: &mut Option<String>,
+    ring_buffer: &Mutex<ReplayRingBuffer>,
+    audio_pkt_rx: &Receiver<AudioPacketMsg>,
+    ui_tx: &Sender<UiEvent>,
+    wake: Option<&UiWakeHandle>,
+) -> AudioControlBatchOutcome {
+    let batch_epoch = *epoch;
+    let mut outcome = AudioControlBatchOutcome::default();
+    let mut privacy_change_reason: Option<String> = None;
+    let mut route_invalidated_reason: Option<String> = None;
+    let mut encoder_failed_error: Option<String> = None;
+
+    for ctrl_ev in drained_events {
+        match ctrl_ev {
+            AudioControlEvent::EpochFormat {
+                epoch: ev_ep,
+                config,
+                route,
+            } => {
+                if ev_ep == batch_epoch {
+                    if let Some(h) = epoch_health_opt.as_mut() {
+                        h.on_audio_epoch_format(ev_ep, route.clone(), Instant::now());
+                    }
+                    *effective_audio_route = route;
+                    ring_buffer.lock().set_audio_config(config);
+                }
+            }
+            AudioControlEvent::MicStatusChanged {
+                epoch: ev_ep,
+                status,
+            } => {
+                if ev_ep == batch_epoch {
+                    *effective_mic_status = status;
+                }
+            }
+            AudioControlEvent::PrivacyRouteChanged {
+                epoch: ev_ep,
+                reason,
+            } => {
+                if ev_ep == batch_epoch && privacy_change_reason.is_none() {
+                    privacy_change_reason = Some(reason);
+                }
+            }
+            AudioControlEvent::RouteInvalidated {
+                epoch: ev_ep,
+                reason,
+            } => {
+                if ev_ep == batch_epoch && route_invalidated_reason.is_none() {
+                    route_invalidated_reason = Some(reason);
+                }
+            }
+            AudioControlEvent::EncoderFailed {
+                epoch: ev_ep,
+                error,
+            } => {
+                if ev_ep == batch_epoch && encoder_failed_error.is_none() {
+                    encoder_failed_error = Some(error);
+                }
+            }
+        }
+    }
+
+    if let Some(ref reason) = privacy_change_reason {
+        log::info!(
+            "Audio privacy boundary changed ({reason}); bumping privacy revision and rotating epoch"
+        );
+        outcome.retire_pipeline = true;
+        outcome.stop_audio_stream = true;
+        outcome.cancel_active_save = true;
+        apply_privacy_boundary_epoch_reset(
+            epoch,
+            active_privacy_revision,
+            privacy_gate,
+            ring_buffer,
+            audio_pkt_rx,
+            ui_tx,
+            wake,
+        );
+    }
+
+    if let Some(err) = encoder_failed_error {
+        if let Some(h) = epoch_health_opt.as_mut() {
+            h.on_error(batch_epoch);
+        }
+        *epoch_health_opt = None;
+        outcome.retire_pipeline = true;
+        outcome.stop_audio_stream = true;
+        schedule_pipeline_recovery(
+            format!("Audio encoder failure: {err}"),
+            recovery_attempt,
+            retry_after,
+            current_phase,
+            last_error,
+        );
+        // Respect `retry_after` backoff / `RuntimePhase::Faulted` instead of immediate unthrottled rebuild:
+        outcome.force_rebuild = false;
+    } else if privacy_change_reason.is_some() {
+        *epoch_health_opt = None;
+        outcome.force_rebuild = true;
+    } else if let Some(reason) = route_invalidated_reason {
+        log::info!("Audio route invalidated ({reason}); resetting replay epoch");
+        outcome.force_rebuild = true;
+    }
+
+    outcome
 }
 
 /// Drains `TrimWindow` close/cancel/request events strictly BEFORE `UiEvent::SaveCompleted` outcomes are processed
@@ -1543,88 +1684,38 @@ fn run_supervisor_loop(
             }
         }
 
-        // 3a. Drain lossless decoupled audio control/status transitions FIRST (never blocked or dropped by packet saturation):
-        for ctrl_ev in audio_ctrl.drain_control_events() {
-            match ctrl_ev {
-                AudioControlEvent::EpochFormat {
-                    epoch: ev_ep,
-                    config,
-                    route,
-                } => {
-                    if ev_ep == epoch {
-                        if let Some(ref mut h) = epoch_health_opt {
-                            h.on_audio_epoch_format(ev_ep, route.clone(), Instant::now());
-                        }
-                        effective_audio_route = route;
-                        ring_buffer.lock().set_audio_config(config);
-                    }
-                }
-                AudioControlEvent::MicStatusChanged {
-                    epoch: ev_ep,
-                    status,
-                } => {
-                    if ev_ep == epoch {
-                        effective_mic_status = status;
-                    }
-                }
-                AudioControlEvent::PrivacyRouteChanged {
-                    epoch: ev_ep,
-                    reason,
-                } => {
-                    if ev_ep == epoch {
-                        log::info!(
-                            "Audio privacy boundary changed ({reason}); bumping privacy revision and rotating epoch"
-                        );
-                        if let Some(p) = pipeline_opt.take() {
-                            p.retire();
-                        }
-                        epoch_health_opt = None;
-                        audio_ctrl.send(AudioWorkerCmd::StopStream);
-                        save_worker.request_cancel_active();
-                        apply_privacy_boundary_epoch_reset(
-                            &mut epoch,
-                            &mut active_privacy_revision,
-                            &privacy_gate,
-                            &ring_buffer,
-                            &audio_pkt_rx,
-                            &ui_tx,
-                            wake.as_ref(),
-                        );
-                        force_rebuild = true;
-                    }
-                }
-                AudioControlEvent::RouteInvalidated {
-                    epoch: ev_ep,
-                    reason,
-                } => {
-                    if ev_ep == epoch {
-                        log::info!("Audio route invalidated ({reason}); resetting replay epoch");
-                        force_rebuild = true;
-                    }
-                }
-                AudioControlEvent::EncoderFailed {
-                    epoch: ev_ep,
-                    error,
-                } => {
-                    if ev_ep == epoch {
-                        if let Some(ref mut h) = epoch_health_opt {
-                            h.on_error(ev_ep);
-                        }
-                        epoch_health_opt = None;
-                        if let Some(p) = pipeline_opt.take() {
-                            p.retire();
-                        }
-                        audio_ctrl.send(AudioWorkerCmd::StopStream);
-                        schedule_pipeline_recovery(
-                            format!("Audio encoder failure: {error}"),
-                            &mut recovery_attempt,
-                            &mut retry_after,
-                            &mut current_phase,
-                            &mut last_error,
-                        );
-                    }
-                }
-            }
+        // 3a. Drain lossless decoupled audio control/status transitions FIRST against a snapshotted `batch_epoch`
+        // so concurrent `PrivacyRouteChanged` + `EncoderFailed` BOTH flush privacy AND escalate `recovery_attempt`:
+        let batch_out = process_drained_audio_control_batch(
+            audio_ctrl.drain_control_events(),
+            &mut epoch,
+            &mut active_privacy_revision,
+            &privacy_gate,
+            &mut epoch_health_opt,
+            &mut effective_audio_route,
+            &mut effective_mic_status,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &ring_buffer,
+            &audio_pkt_rx,
+            &ui_tx,
+            wake.as_ref(),
+        );
+        if batch_out.retire_pipeline
+            && let Some(p) = pipeline_opt.take()
+        {
+            p.retire();
+        }
+        if batch_out.stop_audio_stream {
+            audio_ctrl.send(AudioWorkerCmd::StopStream);
+        }
+        if batch_out.cancel_active_save {
+            save_worker.request_cancel_active();
+        }
+        if batch_out.force_rebuild {
+            force_rebuild = true;
         }
 
         // 3b. Drain compressed AAC data packets from the bounded packet queue (filtering strictly by active `epoch`):

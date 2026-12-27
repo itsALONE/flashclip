@@ -20,8 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::HSTRING;
 
 use flashclip::audio::{
-    AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
-    MicSessionSpec, apply_focus_grace_pause_transition, should_admit_mic_open_for_token,
+    AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioControlMailbox,
+    AudioPacketMsg, AudioWorkerCmd, MicSessionSpec, apply_focus_grace_pause_transition,
+    should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
 use flashclip::config::{
@@ -36,11 +37,15 @@ use flashclip::ring_buffer::{
     AudioCodecConfig, EncodedPacket, HNS_PER_SEC, ReplayRingBuffer, VideoCodecConfig,
 };
 use flashclip::runtime::{
-    CancelledJobTracker, ClipboardStatus, EffectiveMicStatus, PauseReason, PrivacyClipboardGate,
-    RuntimePhase, SaveKind, SaveOutcome, SupervisorCmd, UiEvent, active_mf_guard_count,
-    next_export_job_id,
+    CancelledJobTracker, ClipboardStatus, EffectiveAudioRoute, EffectiveMicStatus, EpochHealthGate,
+    PauseReason, PrivacyClipboardGate, RuntimePhase, SaveKind, SaveOutcome, SupervisorCmd, UiEvent,
+    active_mf_guard_count, next_export_job_id,
 };
-use flashclip::save::{SaveWorker, TempFileGuard, publish_guarded_partial_with_limit};
+use flashclip::save::{
+    SaveWorker, TempCleanupOutcome, TempFileGuard, cleanup_temp_export_file,
+    publish_guarded_partial_with_hook, publish_guarded_partial_with_limit,
+    remove_temp_file_with_retry_using,
+};
 use flashclip::settings::{
     SettingsChangeImpact, SettingsDirtyFields, SettingsUiEvent, SettingsWindow,
     classify_settings_change_impact, evaluate_settings_draft, live_settings_userdata_count,
@@ -56,7 +61,7 @@ use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
     CaptureEngine, ForegroundFocusSample, admits_outcome_auto_clipboard_copy,
     apply_privacy_boundary_epoch_reset, drain_trim_ui_events, is_eligible_game_vetoing_idle,
-    reconcile_foreground_game_poll, reset_phase_for_retry,
+    process_drained_audio_control_batch, reconcile_foreground_game_poll, reset_phase_for_retry,
     resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
 };
 
@@ -2522,4 +2527,577 @@ fn regression_p2_signoff_08_switching_specific_gdi_to_primary_or_active_game_wri
     );
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+// ============================================================================
+// Final Static Sign-Off Regressions (`a4af0c6..6ff3ea5` Fixes 1 ..= 4)
+// ============================================================================
+
+/// Final Sign-Off Fix #1 (P1): Concurrent `PrivacyRouteChanged` + `EncoderFailed` in the same epoch
+/// BOTH bump `privacy_revision` / flush buffered history AND monotonically escalate `recovery_attempt`
+/// all the way to `RuntimePhase::Faulted` (regardless of arrival order).
+#[test]
+fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_both_flush_and_escalate_to_faulted()
+{
+    let mailbox = AudioControlMailbox::new(None);
+
+    // 1. Verify `AudioControlMailbox::publish` preserves BOTH events in either publish order:
+    mailbox.publish(AudioControlEvent::EncoderFailed {
+        epoch: 1,
+        error: "MFT ProcessOutput E_FAIL".to_string(),
+    });
+    mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+        epoch: 1,
+        reason: "Default mic switched".to_string(),
+    });
+    let batch1 = mailbox.drain();
+    assert!(
+        batch1
+            .iter()
+            .any(|e| matches!(e, AudioControlEvent::PrivacyRouteChanged { epoch: 1, .. }))
+            && batch1
+                .iter()
+                .any(|e| matches!(e, AudioControlEvent::EncoderFailed { epoch: 1, .. })),
+        "AudioControlMailbox dropped either PrivacyRouteChanged or EncoderFailed: {batch1:?}"
+    );
+
+    // 2. Drive 8 consecutive concurrent (PrivacyRouteChanged + EncoderFailed) batches (alternating publish order)
+    // through `process_drained_audio_control_batch` and verify BOTH privacy flush AND escalation to `Faulted`:
+    let privacy_gate = PrivacyClipboardGate::new();
+    let mut epoch = 10u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Active {
+        device_label: "Default Mic".to_string(),
+        muted: false,
+    };
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
+
+    for step in 1..=8u32 {
+        let cur_ep = epoch;
+        let pre_batch_rev = active_privacy_rev;
+        let mut epoch_health = Some(EpochHealthGate::new(
+            cur_ep,
+            AudioMode::IncludeAll,
+            Instant::now(),
+        ));
+
+        // Seed buffered video + audio in the ring AND a pending packet in `pkt_rx` for `cur_ep`:
+        {
+            let mut g = rb.lock();
+            g.start_new_epoch_with_privacy(
+                cur_ep,
+                pre_batch_rev,
+                Some(sample_video_cfg()),
+                Some(sample_audio_cfg()),
+                "Apex",
+            );
+            assert!(g.push_video_packet_epoch(
+                cur_ep,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, step as u8][..]),
+                    pts_hns: 0,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+            assert!(g.push_audio_packet_epoch(
+                cur_ep,
+                EncodedPacket {
+                    data: Arc::from(&[0x11, 0x22, 0x33][..]),
+                    pts_hns: 0,
+                    duration_hns: 213_333,
+                    is_keyframe: true,
+                }
+            ));
+        }
+        pkt_tx
+            .send(AudioPacketMsg {
+                epoch: cur_ep,
+                packet: EncodedPacket {
+                    data: Arc::from(&[0xAA, 0xBB][..]),
+                    pts_hns: 213_333,
+                    duration_hns: 213_333,
+                    is_keyframe: true,
+                },
+            })
+            .unwrap();
+
+        if step % 2 == 1 {
+            mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+                epoch: cur_ep,
+                reason: "Default mic switched".to_string(),
+            });
+            mailbox.publish(AudioControlEvent::EncoderFailed {
+                epoch: cur_ep,
+                error: format!("AAC MFT error #{step}"),
+            });
+        } else {
+            mailbox.publish(AudioControlEvent::EncoderFailed {
+                epoch: cur_ep,
+                error: format!("AAC MFT error #{step}"),
+            });
+            mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+                epoch: cur_ep,
+                reason: "Default mic switched".to_string(),
+            });
+        }
+
+        let out = process_drained_audio_control_batch(
+            mailbox.drain(),
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+
+        // A) Privacy flush invariant MUST have executed:
+        assert_eq!(epoch, cur_ep + 1, "Epoch must advance on privacy change");
+        assert!(active_privacy_rev > pre_batch_rev);
+        assert!(
+            !privacy_gate.admits_clipboard_copy(pre_batch_rev),
+            "Pre-change privacy_revision must be invalidated"
+        );
+        assert_eq!(rb.lock().gop_count(), 0, "Ring buffer must be flushed");
+        assert_eq!(rb.lock().total_bytes(), 0);
+        assert!(pkt_rx.is_empty(), "Queued pre-change audio packets must be drained");
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+        // B) EncoderFailed escalation MUST ALSO have executed (never swallowed as stale-epoch!):
+        assert_eq!(
+            recovery_attempt, step,
+            "PrivacyRouteChanged swallowed concurrent EncoderFailed at step #{step}!"
+        );
+        assert!(epoch_health.is_none());
+        assert!(out.retire_pipeline && out.stop_audio_stream && out.cancel_active_save);
+        assert!(
+            !out.force_rebuild,
+            "EncoderFailed backoff / Faulted must not be bypassed by immediate force_rebuild"
+        );
+
+        if step < 8 {
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == step
+            ));
+        } else {
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("Audio encoder failure")),
+                "Expected escalation to RuntimePhase::Faulted on 8th concurrent failure, got {current_phase:?}"
+            );
+        }
+    }
+}
+
+/// Final Sign-Off Fix #2 (P1): Default-mic change notification arriving in the race window AFTER the
+/// initial mic poll (`1a`) and RIGHT BEFORE the render-output invalidation check (`1b`) still emits
+/// `AudioControlEvent::PrivacyRouteChanged` and bumps `privacy_revision` (never masked by `RouteInvalidated`).
+#[test]
+fn regression_p2_final_02_mic_change_arriving_right_before_render_rebuild_emits_privacy_route_changed()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 1,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: true,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    audio_ctrl.send(AudioWorkerCmd::SetVideoOrigin {
+        epoch: 1,
+        origin_qpc_hns: flashclip::timeline::qpc_now_hns(),
+    });
+
+    let init_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = false;
+    while Instant::now() < init_deadline && !started {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 1, .. }) {
+                started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(started);
+
+    // Trigger exact race: step `1a` sees `capture_endpoint_changed == false` and old mic ID,
+    // then mic switches to `"late_race_mic_before_render"` right before `1b` processes `render_endpoint_changed == true`!
+    audio_ctrl.send(AudioWorkerCmd::SimulateMicChangeRightBeforeRenderRebuild {
+        epoch: 1,
+        new_default_mic_id: "late_race_mic_before_render".to_string(),
+    });
+
+    let mut saw_privacy_route_changed = false;
+    let mut saw_plain_route_invalidated = false;
+    let ev_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ev_deadline && !saw_privacy_route_changed {
+        for ev in audio_ctrl.drain_control_events() {
+            match ev {
+                AudioControlEvent::PrivacyRouteChanged { epoch: 1, .. } => {
+                    saw_privacy_route_changed = true;
+                }
+                AudioControlEvent::RouteInvalidated { epoch: 1, .. } => {
+                    saw_plain_route_invalidated = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        saw_privacy_route_changed,
+        "Late mic notification right before render rebuild failed to emit PrivacyRouteChanged! (saw_plain_route_invalidated={saw_plain_route_invalidated})"
+    );
+    assert!(
+        !saw_plain_route_invalidated,
+        "Render rebuild raced ahead and emitted plain RouteInvalidated instead of PrivacyRouteChanged!"
+    );
+
+    // Verify supervisor batch handler bumps `privacy_revision`:
+    let gate = PrivacyClipboardGate::new();
+    let mut sup_epoch = 1u64;
+    let mut sup_priv = gate.current_revision();
+    let old_priv = sup_priv;
+    let mut health = None;
+    let mut route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_st = EffectiveMicStatus::Off;
+    let mut rec = 0;
+    let mut retry = None;
+    let mut phase = RuntimePhase::Ready;
+    let mut last_err = None;
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(8);
+
+    let out = process_drained_audio_control_batch(
+        vec![AudioControlEvent::PrivacyRouteChanged {
+            epoch: 1,
+            reason: "Default microphone and render output changed".to_string(),
+        }],
+        &mut sup_epoch,
+        &mut sup_priv,
+        &gate,
+        &mut health,
+        &mut route,
+        &mut mic_st,
+        &mut rec,
+        &mut retry,
+        &mut phase,
+        &mut last_err,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out.force_rebuild);
+    assert_eq!(sup_epoch, 2);
+    assert!(sup_priv > old_priv);
+    assert!(!gate.admits_clipboard_copy(old_priv));
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Final Sign-Off Fix #3 (P1): Cancellation triggered BETWEEN publish retry attempts aborts publish
+/// before the next attempt and deletes the temp file; also verifies `TempFileGuard` / cleanup handling
+/// for `ErrorKind::NotFound`, transient sharing failure recovery, and persistent non-`NotFound` errors.
+#[test]
+fn regression_p2_final_03_between_retry_cancellation_and_temp_cleanup_error_handling() {
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let work_dir = std::env::temp_dir().join(format!("fc_final_fix3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Pre-create `disambig == 0` target (`clip_retry_test_trim_discord.mp4`) so publish must iterate to `disambig == 1`:
+    let pre_existing_0 = work_dir.join("clip_retry_test_trim_discord.mp4");
+    fs::write(&pre_existing_0, b"existing_0").unwrap();
+
+    let partial = work_dir.join(".clip_between_retries.partial.mp4");
+    fs::write(&partial, b"candidate_payload").unwrap();
+    assert!(partial.exists());
+
+    // `cancel_flag` starts `false` before publish, and flips to `true` BETWEEN attempt 0 and attempt 1!
+    let cancel_flag = AtomicBool::new(false);
+    let mut attempts_seen = Vec::new();
+    let pub_res = publish_guarded_partial_with_hook(
+        TempFileGuard::new(partial.clone()),
+        &work_dir,
+        "clip_retry_test",
+        "_trim_discord",
+        Some(&cancel_flag),
+        10,
+        |disambig| {
+            attempts_seen.push(disambig);
+            if disambig == 1 {
+                cancel_flag.store(true, Ordering::Release);
+            }
+        },
+    );
+
+    assert!(
+        pub_res.is_err(),
+        "Cancellation triggered between publish retries must abort before publishing _1.mp4!"
+    );
+    assert_eq!(attempts_seen, vec![0, 1]);
+    assert!(
+        !partial.exists(),
+        "TempFileGuard must delete .partial.mp4 when cancelled between retries!"
+    );
+    assert!(
+        !work_dir.join("clip_retry_test_trim_discord_1.mp4").exists(),
+        "Disambiguated _1.mp4 must NOT be created after between-retry cancellation!"
+    );
+    assert_eq!(fs::read(&pre_existing_0).unwrap(), b"existing_0");
+
+    // 2. Cleanup error handling: `ErrorKind::NotFound` vs transient sharing failure vs persistent non-`NotFound`:
+    let dummy_path = work_dir.join("dummy.partial.mp4");
+
+    // 2a. `ErrorKind::NotFound` -> `AlreadyAbsent` immediately (1 call, no retries):
+    let mut calls_nf = 0u32;
+    let out_nf = remove_temp_file_with_retry_using(
+        &dummy_path,
+        3,
+        Duration::ZERO,
+        |_p| {
+            calls_nf += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "already gone"))
+        },
+    );
+    assert_eq!(out_nf, TempCleanupOutcome::AlreadyAbsent);
+    assert_eq!(calls_nf, 1);
+
+    // 2b. Transient sharing lock failing twice (`PermissionDenied`), succeeding on 3rd retry:
+    let mut calls_transient = 0u32;
+    let out_transient = remove_temp_file_with_retry_using(
+        &dummy_path,
+        3,
+        Duration::from_millis(1),
+        |_p| {
+            calls_transient += 1;
+            if calls_transient < 3 {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "transient sharing violation",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        out_transient,
+        TempCleanupOutcome::RemovedAfterRetry { attempts: 3 }
+    );
+    assert_eq!(calls_transient, 3);
+
+    // 2c. Persistent non-`NotFound` failure (real directory passed to `cleanup_temp_export_file` where `fs::remove_file` fails on Windows):
+    let dir_as_file = work_dir.join("locked_or_dir.partial.mp4");
+    fs::create_dir_all(&dir_as_file).unwrap();
+    let out_failed = cleanup_temp_export_file(&dir_as_file);
+    match out_failed {
+        TempCleanupOutcome::Failed { last_error } => {
+            assert!(
+                !last_error.is_empty(),
+                "Persistent non-NotFound cleanup failure must report diagnostic error details"
+            );
+        }
+        other => panic!("Expected TempCleanupOutcome::Failed for non-NotFound error, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&work_dir);
+}
+
+/// Final Sign-Off Fix #4 (P1): Switching focus from an active game listed in `game_exes` to a non-transient
+/// foreground app outside `game_exes` (and not pinned) clears `active_game_identity`, stops `GameOnly` targeting
+/// cleanly without 250ms thrashing, and unblocks desktop Idle Auto-Pause (no stale Gamepad Veto).
+#[test]
+fn regression_p2_final_04_switching_to_non_game_exes_app_clears_identity_stops_game_only_and_unblocks_idle()
+{
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let mut tracker = ActiveGameTracker::new();
+    let mut frozen_unfocused: Option<String> = None;
+    let mut active_id: Option<GameIdentity> = None;
+    let configured_game_exes = vec!["eldenring.exe".to_string()];
+    let t0 = Instant::now();
+
+    let listed_game = EligibleGameWindow {
+        hwnd_raw: 0x9001,
+        pid: 5150,
+        create_time_100ns: 133_777_000_000_000_000,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 0x1001,
+    };
+    // `blender` is a real non-transient app (NOT in `NON_GAME_PROCESS_STEMS` and NOT in `configured_game_exes`):
+    let non_listed_app = EligibleGameWindow {
+        hwnd_raw: 0x9002,
+        pid: 6260,
+        create_time_100ns: 133_888_000_000_000_000,
+        exe_stem: "blender".to_string(),
+        game_name: "blender".to_string(),
+        hmonitor_raw: 0x1001,
+    };
+
+    // 1. User focuses `eldenring` (listed in `game_exes`) in `Primary` + `GameOnly`:
+    let d1 = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0,
+        ForegroundFocusSample::EligibleGame(listed_game.clone()),
+        Some(0x1001),
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d1.rebuild_epoch);
+    assert_eq!(active_id, Some(listed_game.identity()));
+    assert_eq!(rb.lock().current_game_name(), "eldenring");
+    assert!(is_eligible_game_vetoing_idle(
+        &mut active_id,
+        tracker.accepted_game(),
+        &frozen_unfocused,
+        false,
+        |_, _| true
+    ));
+
+    // 2. Transient tray/taskbar click (`TransientShellOrSelf`) MUST still preserve `eldenring` attribution & identity:
+    let d_tray = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(250),
+        ForegroundFocusSample::TransientShellOrSelf,
+        Some(0x1001),
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!d_tray.rebuild_epoch && !d_tray.request_keyframe);
+    assert_eq!(active_id, Some(listed_game.identity()));
+    assert_eq!(rb.lock().current_game_name(), "eldenring");
+
+    // 3. User switches focus to `blender` (non-transient app outside `game_exes`, while `eldenring` stays alive in background):
+    let d_switch = reconcile_foreground_game_poll(
+        MonitorMode::Primary,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(500),
+        ForegroundFocusSample::EligibleGame(non_listed_app.clone()),
+        Some(0x1001),
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(
+        active_id.is_none(),
+        "Switching to non-game_exes app left previous game's active_game_identity active!"
+    );
+    assert_eq!(rb.lock().current_game_name(), "Desktop");
+    assert!(
+        d_switch.rebuild_epoch,
+        "Switching away from active game in GameOnly must rotate epoch once to stop recording game audio"
+    );
+
+    // Epoch rebuild resolves `game_target = None` (neither `eldenring` nor `blender` is targeted!):
+    let resolved = resolve_epoch_game_audio_target_for_policy(
+        tracker.pinned_exe_stem(),
+        &configured_game_exes,
+        &mut active_id,
+        None,
+        tracker.last_seen_eligible(),
+        |_pid, _ct| true,
+    );
+    assert!(resolved.game_target.is_none());
+    assert!(active_id.is_none());
+
+    // Verify Gamepad Veto is cleared so desktop `idle_minutes` Auto-Pause engages cleanly:
+    let veto_on_blender = is_eligible_game_vetoing_idle(
+        &mut active_id,
+        tracker.accepted_game(),
+        &frozen_unfocused,
+        false,
+        |_pid, _ct| true,
+    );
+    assert!(
+        !veto_on_blender,
+        "Stale Gamepad Veto remained active after switching to non-game_exes app!"
+    );
+    assert_eq!(
+        evaluate_idle_auto_pause_for_phase(5, 6 * 60_000, false, false, false, veto_on_blender),
+        IdleTransition::EnterIdlePause
+    );
+
+    // Seed 2 GOPs into the new desktop epoch and verify ZERO 250ms thrashing across 14 consecutive polls on `blender`:
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(2, 1, Some(sample_video_cfg()), None, "Desktop");
+        for idx in 0..2 {
+            assert!(g.push_video_packet_epoch(
+                2,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, idx as u8][..]),
+                    pts_hns: (idx as i64) * HNS_PER_SEC,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+        }
+    }
+
+    for step in 0..14u64 {
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::Primary,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            t0 + Duration::from_millis(750 + step * 250),
+            ForegroundFocusSample::EligibleGame(non_listed_app.clone()),
+            Some(0x1001),
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(
+            !dec.rebuild_epoch && !dec.request_keyframe,
+            "Poll #{step} on non-game_exes app thrashed: {dec:?}"
+        );
+        assert!(active_id.is_none());
+    }
+    assert_eq!(rb.lock().gop_count(), 2);
 }
