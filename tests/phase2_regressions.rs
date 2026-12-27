@@ -64,15 +64,17 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    ApplyConfigRecoveryDecision, CaptureEngine, ForegroundFocusSample, MAX_RECOVERY_ATTEMPTS,
-    RetiringAudioEpochTracker, RetiringEpochSpan, admits_outcome_auto_clipboard_copy,
-    apply_privacy_boundary_epoch_reset, drain_and_process_audio_control_with_stop_fence,
+    ApplyConfigRecoveryDecision, CaptureEngine, EPOCH_EXHAUSTED_FAULT_MSG, ForegroundFocusSample,
+    MAX_RECOVERY_ATTEMPTS, RetiringAudioEpochTracker, RetiringEpochSpan,
+    admits_outcome_auto_clipboard_copy, advance_epoch, apply_privacy_boundary_epoch_reset,
+    drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
     handle_supervisor_apply_config_audio_and_recovery, handle_supervisor_pause_command,
     handle_supervisor_resume_command, is_eligible_game_vetoing_idle,
-    process_drained_audio_control_batch, process_drained_audio_control_batch_with_tracker,
-    reconcile_foreground_game_poll, reset_phase_for_retry,
-    resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
+    prepare_pipeline_rebuild_epoch, process_drained_audio_control_batch,
+    process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
+    reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy,
+    retire_departing_audio_epoch_for_rebuild, schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -1943,7 +1945,8 @@ fn regression_p2_signoff_02_sequential_focus_grace_paused_transitions_preserved_
                     &mut paused_accum_hns,
                     paused,
                     added_paused_delta_hns,
-                );
+                )
+                .expect("valid non-overflowing focus-grace pause delta");
             }
             other => panic!("Expected SetFocusGracePaused, got {other:?}"),
         }
@@ -6361,6 +6364,668 @@ fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undra
     assert_eq!(recovery_attempt, 0);
     assert_eq!(current_phase, RuntimePhase::Starting);
     assert!(retry_after.is_none());
+
+    audio_ctrl.shutdown_and_join();
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 9 Regressions (db39ca4..a44b06e Fixes 1 ..= 3)
+// ============================================================================
+
+/// Round-9 Sign-Off Fix #1 (P1): Non-privacy pipeline rebuilds (`lib.rs:3166, 3220` path via
+/// `retire_departing_audio_epoch_for_rebuild` + `prepare_pipeline_rebuild_epoch`) stop the departing
+/// audio stream via `stop_stream_and_wait` and register `(prev_epoch, fence_seq)` in `RetiringAudioEpochTracker`.
+/// A late `EncoderFailed` emitted by `prev_epoch` AFTER the rebuild to `prev_epoch + 1` has already started
+/// is STILL honored, increments `recovery_attempt`, and escalates deterministically to `RuntimePhase::Faulted`
+/// with ZERO double-counting.
+#[test]
+fn regression_p2_r10_01_non_privacy_pipeline_rebuild_registers_departing_epoch_and_honors_late_encoder_failed_without_double_counting()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(64);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 200u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let initial_privacy_rev = active_privacy_rev;
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    let mic_off = MicSessionSpec {
+        enabled: false,
+        muted: false,
+        endpoint_id: String::new(),
+        system_gain: 1.0,
+        mic_gain: 1.0,
+    };
+
+    for expected_attempt in 1..=MAX_RECOVERY_ATTEMPTS {
+        let prev_epoch = epoch;
+        audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+            epoch: prev_epoch,
+            mode: AudioMode::IncludeAll,
+            bitrate_bps: 160_000,
+            game_target: None,
+            pinned_exe_stem: None,
+            mic: mic_off.clone(),
+        });
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        let mut started = false;
+        while Instant::now() < start_deadline && !started {
+            for ev in audio_ctrl.drain_control_events() {
+                if matches!(ev, AudioControlEvent::EpochFormat { epoch: e, .. } if e == prev_epoch)
+                {
+                    started = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started, "Expected EpochFormat for prev_epoch={prev_epoch}");
+
+        // Hold outgoing teardown so `stop_stream_and_wait` times out on rebuild, and trigger a PURE
+        // NON-PRIVACY `RouteInvalidated` with an `EncoderFailed(prev_epoch)` armed on teardown:
+        audio_ctrl.set_teardown_hold_for_test(true);
+        audio_ctrl.send(
+            AudioWorkerCmd::SimulateRouteInvalidatedWithLateStopEncodeFailure {
+                epoch: prev_epoch,
+                reason: format!("Default render endpoint switched #{expected_attempt}"),
+                encode_error: format!(
+                    "Late departing-epoch AAC failure #{expected_attempt} after non-privacy rebuild"
+                ),
+            },
+        );
+
+        let inv_deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_route_inv = false;
+        while Instant::now() < inv_deadline && !saw_route_inv {
+            let out = drain_and_process_audio_control_with_stop_fence_timeout(
+                &audio_ctrl,
+                &mut tracker,
+                &mut epoch,
+                &mut active_privacy_rev,
+                &privacy_gate,
+                &mut epoch_health,
+                &mut effective_route,
+                &mut effective_mic,
+                &mut recovery_attempt,
+                &mut retry_after,
+                &mut current_phase,
+                &mut last_error,
+                &rb,
+                &pkt_rx,
+                &ui_tx,
+                None,
+                Duration::from_millis(20),
+            );
+            if out.force_rebuild {
+                saw_route_inv = true;
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(saw_route_inv, "Expected non-privacy RouteInvalidated force_rebuild");
+        assert_eq!(
+            active_privacy_rev, initial_privacy_rev,
+            "Non-privacy rebuild must NOT bump privacy_revision"
+        );
+
+        // Execute the exact non-privacy pipeline rebuild sequence (`force_rebuild` stop + `prepare_pipeline_rebuild_epoch`):
+        let rebuild_stop_out = retire_departing_audio_epoch_for_rebuild(
+            prev_epoch,
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(20),
+        );
+        assert!(!rebuild_stop_out.encoder_failed_handled);
+        assert!(
+            tracker.is_tracking_retiring_epoch(prev_epoch),
+            "Non-privacy pipeline rebuild failed to register departing prev_epoch={prev_epoch} in RetiringAudioEpochTracker!"
+        );
+        assert!(
+            tracker
+                .retiring_spans()
+                .iter()
+                .any(|s| s.contains(prev_epoch) && s.fence_seq != 0),
+            "Departing prev_epoch={prev_epoch} must be bound to a non-zero stop fence_seq"
+        );
+
+        let mut cancel_save = false;
+        let rebuilt_epoch = prepare_pipeline_rebuild_epoch(
+            false,
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(20),
+            &mut cancel_save,
+        )
+        .expect("Expected rebuilt epoch prev_epoch + 1");
+        assert_eq!(rebuilt_epoch, prev_epoch + 1);
+        assert_eq!(epoch, prev_epoch + 1);
+        assert!(
+            tracker.is_tracking_retiring_epoch(prev_epoch),
+            "Departing prev_epoch must stay tracked after advancing to rebuilt_epoch!"
+        );
+
+        // Queue `StartEpochWithMix(rebuilt_epoch)` just like `DisplayResolution::Resolved` does:
+        audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+            epoch: rebuilt_epoch,
+            mode: AudioMode::IncludeAll,
+            bitrate_bps: 160_000,
+            game_target: None,
+            pinned_exe_stem: None,
+            mic: mic_off.clone(),
+        });
+
+        // Now — AFTER the rebuild to `rebuilt_epoch` has already started — release ONLY the departing
+        // `prev_epoch` worker's late `EncoderFailed(prev_epoch)` while keeping its stop fence unconfirmed:
+        audio_ctrl.allow_held_teardown_failure_emit_for_test();
+        std::thread::sleep(Duration::from_millis(25));
+
+        let late_out = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(20),
+        );
+        assert!(
+            late_out.encoder_failed_handled,
+            "Late EncoderFailed from departing prev_epoch={prev_epoch} after non-privacy rebuild was dropped as stale!"
+        );
+        assert_eq!(recovery_attempt, expected_attempt);
+
+        // Re-deliver duplicate `EncoderFailed(prev_epoch)` while fence is still unconfirmed -> ZERO double-counting:
+        audio_ctrl
+            .control_mailbox()
+            .publish(AudioControlEvent::EncoderFailed {
+                epoch: prev_epoch,
+                error: "Duplicate late teardown failure".to_string(),
+            });
+        let dup_out = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(20),
+        );
+        assert!(!dup_out.encoder_failed_handled);
+        assert_eq!(
+            recovery_attempt, expected_attempt,
+            "Duplicate EncoderFailed for departing prev_epoch double-counted!"
+        );
+
+        // Release the held teardown fence and perform one post-confirmation drain so `prev_epoch` (and `rebuilt_epoch`) prune cleanly:
+        audio_ctrl.set_teardown_hold_for_test(false);
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(100),
+        );
+        assert!(
+            !tracker.is_tracking_retiring_epoch(prev_epoch),
+            "Confirmed retiring prev_epoch must be pruned after post-confirmation drain"
+        );
+
+        if expected_attempt < MAX_RECOVERY_ATTEMPTS {
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == expected_attempt
+            ));
+            assert!(retry_after.is_some());
+            retry_after = None;
+            current_phase = RuntimePhase::Ready;
+            epoch += 1;
+        } else {
+            assert!(retry_after.is_none());
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("Late departing-epoch AAC failure #8")),
+                "8th late departing-epoch failure after non-privacy rebuild must escalate to RuntimePhase::Faulted, got {current_phase:?}"
+            );
+        }
+    }
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-9 Sign-Off Fix #2 (P1): `apply_focus_grace_pause_transition` returns an explicit `Err` when
+/// `paused_accum_hns + added_paused_delta_hns` overflows `i64` (never panicking and never silently
+/// clamping to `i64::MAX`), and the audio worker maps that `Err` cleanly to `AudioControlEvent::EncoderFailed`
+/// and faults/terminates the audio epoch.
+#[test]
+fn regression_p2_r10_02_focus_grace_pause_accumulation_overflow_returns_err_and_faults_audio_epoch_without_clamping_or_panic()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Direct unit checks on `apply_focus_grace_pause_transition`:
+    let mut focus_paused = true;
+    let mut paused_accum_hns = i64::MAX - 100;
+    assert_eq!(
+        apply_focus_grace_pause_transition(&mut focus_paused, &mut paused_accum_hns, false, 60),
+        Ok(i64::MAX - 40)
+    );
+    assert!(!focus_paused);
+    assert_eq!(paused_accum_hns, i64::MAX - 40);
+
+    // Overflow by 1 tick above `i64::MAX`: MUST return `Err(...)` without panicking and MUST NOT clamp to `i64::MAX`:
+    let overflow_res =
+        apply_focus_grace_pause_transition(&mut focus_paused, &mut paused_accum_hns, true, 41);
+    assert!(
+        overflow_res.is_err(),
+        "Overflowing i64 focus-grace pause duration must return Err(...)"
+    );
+    assert_ne!(
+        paused_accum_hns,
+        i64::MAX,
+        "paused_accum_hns must NEVER be silently clamped to i64::MAX on overflow!"
+    );
+    assert_eq!(paused_accum_hns, i64::MAX - 40);
+
+    // 2. End-to-end audio worker + supervisor escalation check:
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(16);
+
+    let test_epoch = 42u64;
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: test_epoch,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: false,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = false;
+    while Instant::now() < start_deadline && !started {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 42, .. }) {
+                started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started);
+
+    // Send a large valid delta (`i64::MAX - 10`), followed by `+25` which overflows `i64`:
+    audio_ctrl.send(AudioWorkerCmd::SetFocusGracePaused {
+        epoch: test_epoch,
+        paused: false,
+        added_paused_delta_hns: i64::MAX - 10,
+    });
+    audio_ctrl.send(AudioWorkerCmd::SetFocusGracePaused {
+        epoch: test_epoch,
+        paused: false,
+        added_paused_delta_hns: 25,
+    });
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = test_epoch;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = MAX_RECOVERY_ATTEMPTS - 1; // 7 -> 8th failure escalates to `Faulted`
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    let err_deadline = Instant::now() + Duration::from_secs(2);
+    let mut faulted_from_overflow = false;
+    while Instant::now() < err_deadline && !faulted_from_overflow {
+        let out = drain_and_process_audio_control_with_stop_fence(
+            &audio_ctrl,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+        if out.encoder_failed_handled {
+            faulted_from_overflow = true;
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(
+        faulted_from_overflow,
+        "Worker must emit AudioControlEvent::EncoderFailed when focus-grace pause accumulator overflows i64"
+    );
+    assert_eq!(recovery_attempt, MAX_RECOVERY_ATTEMPTS);
+    assert!(retry_after.is_none());
+    assert!(
+        matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("overflowed i64")),
+        "Expected RuntimePhase::Faulted reporting i64 overflow, got {current_phase:?}"
+    );
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-9 Sign-Off Fix #3 (P1): `advance_epoch` at `*epoch == u64::MAX` returns `Err(EPOCH_EXHAUSTED_FAULT_MSG)`
+/// with ZERO panic, stops active audio capture cleanly, and transitions the supervisor immediately into sticky
+/// `RuntimePhase::Faulted("Capture epoch counter exhausted; restart FlashClip")` (`retry_after = None`).
+#[test]
+fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_transitions_to_sticky_faulted()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Direct checked boundary test on `advance_epoch`:
+    let mut ep = u64::MAX - 1;
+    assert_eq!(advance_epoch(&mut ep), Ok(u64::MAX));
+    assert_eq!(ep, u64::MAX);
+    assert_eq!(advance_epoch(&mut ep), Err(EPOCH_EXHAUSTED_FAULT_MSG));
+    assert_eq!(ep, u64::MAX);
+
+    // 2. Pipeline rebuild / startup at `*epoch == u64::MAX` stops capture cleanly and enters sticky `Faulted`:
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
+
+    let mut epoch = u64::MAX;
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: false,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    assert_eq!(audio_ctrl.command_mailbox().active_epoch(), u64::MAX);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 2u32;
+    let mut retry_after = Some(Instant::now() + Duration::from_secs(5));
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+    let mut cancel_save = false;
+
+    let next_opt = prepare_pipeline_rebuild_epoch(
+        false,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+        &mut cancel_save,
+    );
+    assert_eq!(next_opt, None);
+    assert_eq!(epoch, u64::MAX);
+    assert_eq!(
+        audio_ctrl.command_mailbox().active_epoch(),
+        0,
+        "Active audio capture must be stopped cleanly on epoch counter exhaustion"
+    );
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+    assert_eq!(
+        last_error.as_deref(),
+        Some(EPOCH_EXHAUSTED_FAULT_MSG)
+    );
+
+    // Confirm `Faulted` at `u64::MAX` stays sticky across explicit `Resume(Manual)` and `ApplyConfig`:
+    let mut manual_paused = true;
+    let mut session_locked = false;
+    let mut system_suspended = false;
+    let mut idle_paused = false;
+    let mut frozen_unfocused = None;
+    let cfg = FlashClipConfig::default();
+
+    assert!(!handle_supervisor_resume_command(
+        PauseReason::Manual,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut idle_paused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    ));
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    let apply_dec = handle_supervisor_apply_config_audio_and_recovery(
+        true,
+        true,
+        true,
+        false,
+        false,
+        &cfg,
+        None,
+        false,
+        false,
+        false,
+        &mut idle_paused,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(!apply_dec.force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    // 3. Also confirm `Pause` and `PrivacyRouteChanged` at `*epoch == u64::MAX` do not panic, still bump
+    //    `privacy_revision` & clear history, and enter sticky `Faulted`:
+    let pre_pause_priv = active_privacy_rev;
+    current_phase = RuntimePhase::Ready;
+    handle_supervisor_pause_command(
+        PauseReason::Manual,
+        &cfg,
+        None,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(active_privacy_rev > pre_pause_priv);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    let pre_route_priv = active_privacy_rev;
+    current_phase = RuntimePhase::Ready;
+    let route_out = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::PrivacyRouteChanged {
+            epoch: u64::MAX,
+            privacy_event_seq: next_privacy_event_seq(),
+            reason: "Mic switch at u64::MAX".to_string(),
+        }],
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(active_privacy_rev > pre_route_priv);
+    assert!(!route_out.force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
 
     audio_ctrl.shutdown_and_join();
 }

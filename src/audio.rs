@@ -1237,6 +1237,13 @@ pub enum AudioWorkerCmd {
         reason: String,
         encode_error: String,
     },
+    /// Test hook emitting non-privacy `RouteInvalidated` for `epoch` while arming an `EncoderFailed` for `epoch`
+    /// to fire during outgoing session teardown (verifying non-privacy pipeline rebuild retiring-epoch tracking).
+    SimulateRouteInvalidatedWithLateStopEncodeFailure {
+        epoch: u64,
+        reason: String,
+        encode_error: String,
+    },
     /// Test hook simulating a default microphone present in Windows (`default_mic_id`) that repeatedly fails
     /// to open (`unavailable/denied`) across accelerated `retry_interval_ms` retry ticks.
     SimulatePersistentMicOpenFailure {
@@ -2127,19 +2134,28 @@ fn teardown_epoch_session(
 }
 
 /// Applies an ordered `SetFocusGracePaused` transition to an epoch's pause state and cumulative paused duration.
+/// Never panics and never silently clamps to `i64::MAX`: returns `Err` when `paused_accum_hns + added_paused_delta_hns`
+/// overflows `i64` so the audio worker can fault the epoch cleanly instead of corrupting A/V sync timestamps.
 #[inline]
 pub fn apply_focus_grace_pause_transition(
     focus_paused: &mut bool,
     paused_accum_hns: &mut i64,
     paused: bool,
     added_paused_delta_hns: i64,
-) {
-    *focus_paused = paused;
+) -> std::result::Result<i64, String> {
     if added_paused_delta_hns > 0 {
-        *paused_accum_hns = paused_accum_hns
+        let next_accum = paused_accum_hns
             .checked_add(added_paused_delta_hns)
-            .unwrap_or(i64::MAX);
+            .ok_or_else(|| {
+                format!(
+                    "Focus-grace pause duration accumulator overflowed i64 ({} + {} hns)",
+                    *paused_accum_hns, added_paused_delta_hns
+                )
+            })?;
+        *paused_accum_hns = next_accum;
     }
+    *focus_paused = paused;
+    Ok(*paused_accum_hns)
 }
 
 /// Atomically checks whether an active default microphone switched underneath `sess` using the monotonic
@@ -2754,7 +2770,7 @@ fn run_audio_worker(
                     paused,
                     added_paused_delta_hns,
                 } => {
-                    if let Some(ref mut sess) = session_opt
+                    let overflow_err = if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                     {
                         apply_focus_grace_pause_transition(
@@ -2762,6 +2778,19 @@ fn run_audio_worker(
                             &mut sess.paused_accum_hns,
                             paused,
                             added_paused_delta_hns,
+                        )
+                        .err()
+                    } else {
+                        None
+                    };
+                    if let Some(err) = overflow_err {
+                        // Terminate active audio epoch cleanly instead of silently clamping A/V sync offset:
+                        session_opt = None;
+                        emit_control_event(
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            epoch,
+                            AudioControlEvent::EncoderFailed { epoch, error: err },
                         );
                     }
                 }
@@ -2948,6 +2977,27 @@ fn run_audio_worker(
                                 privacy_event_seq: next_privacy_event_seq(),
                                 reason,
                             },
+                        );
+                    }
+                }
+                AudioWorkerCmd::SimulateRouteInvalidatedWithLateStopEncodeFailure {
+                    epoch,
+                    reason,
+                    encode_error,
+                } => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && !sess.route_invalidated_sent
+                    {
+                        sess.route_invalidated_sent = true;
+                        sess.mic_stream = None;
+                        sess.stream = None;
+                        sess.emit_encode_failure_on_teardown = Some(encode_error);
+                        emit_control_event(
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            epoch,
+                            AudioControlEvent::RouteInvalidated { epoch, reason },
                         );
                     }
                 }
