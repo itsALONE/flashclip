@@ -14,6 +14,12 @@ use crate::display::DisplayCandidate;
 use crate::transcoder::DiscordTranscodePlan;
 
 static MF_ACTIVE_GUARDS: AtomicUsize = AtomicUsize::new(0);
+static EXPORT_JOB_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a strictly monotonic non-zero export `job_id` distinguishing concurrent/sequential Quick, Full, and Trim requests.
+pub fn next_export_job_id() -> u64 {
+    EXPORT_JOB_ID_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Returns the number of currently active `AppMfGuard` instances (each backed 1-to-1 by `MFStartup`/`MFShutdown`).
 pub fn active_mf_guard_count() -> usize {
@@ -473,14 +479,14 @@ impl PrivacyClipboardGate {
         }
     }
 
-    /// Bumps the privacy revision whenever the full audio/microphone privacy route changes
-    /// (`audio_mode`, `mic_enabled`, or `mic_endpoint_id`).
+    /// Bumps the privacy revision whenever the audio/microphone privacy route changes
+    /// OR when an active unmuted microphone is muted (`mic_muted: false -> true`).
     pub fn on_audio_config_change(
         &self,
         old_cfg: &FlashClipConfig,
         new_cfg: &FlashClipConfig,
     ) -> bool {
-        if !old_cfg.audio_privacy_route_matches(new_cfg) {
+        if old_cfg.requires_audio_privacy_flush(new_cfg) {
             self.bump();
             true
         } else {
@@ -496,6 +502,7 @@ impl PrivacyClipboardGate {
 
 #[derive(Debug, Clone)]
 pub struct SaveOutcome {
+    pub job_id: u64,
     pub kind: SaveKind,
     pub privacy_revision: u64,
     pub game_name: String,
@@ -512,12 +519,28 @@ pub struct SaveOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct SaveErrorReport {
+    pub job_id: u64,
+    pub kind: SaveKind,
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum UiEvent {
     StateUpdated,
     DisplaysUpdated(Vec<DisplayCandidate>),
-    SaveRejectedBusy,
-    SaveRejectedEmpty(String),
-    SaveCompleted(Result<Box<SaveOutcome>, String>),
+    /// Fired when an asynchronous audio/privacy change (e.g. default microphone hot-switch) bumps `privacy_revision` and flushes history.
+    PrivacyBoundaryReset,
+    SaveRejectedBusy {
+        job_id: u64,
+        kind: SaveKind,
+    },
+    SaveRejectedEmpty {
+        job_id: u64,
+        kind: SaveKind,
+        reason: String,
+    },
+    SaveCompleted(Result<Box<SaveOutcome>, SaveErrorReport>),
 }
 
 #[derive(Debug, Clone)]
@@ -538,17 +561,22 @@ pub enum SupervisorCmd {
     ClearPinnedGame,
     SetMicMuted(bool),
     Save {
+        job_id: u64,
         kind: SaveKind,
         pressed_qpc_hns: i64,
         clipboard_seq: u32,
         privacy_revision: u64,
     },
     SubmitTrim {
+        job_id: u64,
         source_path: PathBuf,
         trim_start_hns: i64,
         trim_end_hns: i64,
         clipboard_seq: u32,
         privacy_revision: u64,
+    },
+    CancelJob {
+        job_id: u64,
     },
     CancelActiveSave,
     Stop,

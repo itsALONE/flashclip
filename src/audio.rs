@@ -1,13 +1,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use parking_lot::Mutex as ParkingMutex;
+use crossbeam_channel::Sender;
+use parking_lot::{Condvar as ParkingCondvar, Mutex as ParkingMutex};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -504,6 +504,7 @@ struct ActiveWasapiStream {
     event: OwnedHandle,
     watched_pid: Option<(u32, u64)>,
     uses_default_endpoint: bool,
+    opened_endpoint_id: Option<String>,
 }
 
 impl Drop for ActiveWasapiStream {
@@ -564,6 +565,7 @@ fn initialize_started_process_client(
             event,
             watched_pid,
             uses_default_endpoint: false,
+            opened_endpoint_id: None,
         })
     }
 }
@@ -615,6 +617,7 @@ fn initialize_default_endpoint_stream() -> Result<ActiveWasapiStream> {
                 event,
                 watched_pid: None,
                 uses_default_endpoint: true,
+                opened_endpoint_id: None,
             });
         }
 
@@ -645,6 +648,7 @@ fn initialize_default_endpoint_stream() -> Result<ActiveWasapiStream> {
             event,
             watched_pid: None,
             uses_default_endpoint: true,
+            opened_endpoint_id: None,
         })
     }
 }
@@ -954,6 +958,7 @@ fn open_mic_stream(spec: &MicSessionSpec) -> (Option<ActiveWasapiStream>, Effect
         };
 
         let friendly_label = read_imm_device_friendly_name(&endpoint);
+        let opened_endpoint_id = read_imm_device_id(&endpoint);
         let Ok(raw_ev) = CreateEventW(None, false, false, None) else {
             return (
                 None,
@@ -1011,6 +1016,7 @@ fn open_mic_stream(spec: &MicSessionSpec) -> (Option<ActiveWasapiStream>, Effect
                                 event,
                                 watched_pid: None,
                                 uses_default_endpoint: !is_explicit,
+                                opened_endpoint_id: opened_endpoint_id.clone(),
                             }),
                             EffectiveMicStatus::Active {
                                 device_label: friendly_label,
@@ -1064,6 +1070,7 @@ fn open_mic_stream(spec: &MicSessionSpec) -> (Option<ActiveWasapiStream>, Effect
                                 event,
                                 watched_pid: None,
                                 uses_default_endpoint: !is_explicit,
+                                opened_endpoint_id: opened_endpoint_id.clone(),
                             }),
                             EffectiveMicStatus::Active {
                                 device_label: friendly_label,
@@ -1090,6 +1097,39 @@ fn open_mic_stream(spec: &MicSessionSpec) -> (Option<ActiveWasapiStream>, Effect
             },
         )
     }
+}
+
+fn query_default_mic_endpoint_id() -> Option<String> {
+    unsafe {
+        let enumerator =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .ok()?;
+        let dev = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()?;
+        read_imm_device_id(&dev)
+    }
+}
+
+/// Pure generation/epoch guard certifying whether a microphone capture stream is still permitted to open or remain attached.
+/// Prevents a slow `IMMDevice::Activate` / `IAudioClient::Initialize` from opening or keeping a microphone alive
+/// after the user disabled/stopped the stream or rotated to a new privacy epoch/generation!
+#[inline]
+pub fn should_admit_mic_open_for_token(
+    stop_flag: bool,
+    stream_enabled: bool,
+    live_epoch: u64,
+    expected_epoch: u64,
+    live_generation: u64,
+    expected_generation: u64,
+    live_mic_enabled: bool,
+) -> bool {
+    !stop_flag
+        && stream_enabled
+        && expected_epoch != 0
+        && live_epoch == expected_epoch
+        && live_generation == expected_generation
+        && live_mic_enabled
 }
 
 #[derive(Debug, Clone)]
@@ -1131,6 +1171,10 @@ pub enum AudioWorkerCmd {
         epoch: u64,
         reason: String,
     },
+    SimulateDefaultMicChanged {
+        epoch: u64,
+        reason: String,
+    },
     SimulateRuntimeEncodeFailure {
         epoch: u64,
         error: String,
@@ -1159,6 +1203,12 @@ pub enum AudioControlEvent {
         epoch: u64,
         status: EffectiveMicStatus,
     },
+    /// Emitted when an active default microphone device changes underneath an open session, requiring the supervisor
+    /// to bump `privacy_revision` and rotate/flush the replay epoch so prior mic recordings are isolated!
+    PrivacyRouteChanged {
+        epoch: u64,
+        reason: String,
+    },
     RouteInvalidated {
         epoch: u64,
         reason: String,
@@ -1174,6 +1224,7 @@ impl AudioControlEvent {
         match self {
             Self::EpochFormat { epoch, .. }
             | Self::MicStatusChanged { epoch, .. }
+            | Self::PrivacyRouteChanged { epoch, .. }
             | Self::RouteInvalidated { epoch, .. }
             | Self::EncoderFailed { epoch, .. } => *epoch,
         }
@@ -1224,6 +1275,15 @@ impl AudioControlMailbox {
                         q.push_back(ev);
                     }
                 }
+                AudioControlEvent::PrivacyRouteChanged { .. } => {
+                    let already_queued = q.iter().any(|e| {
+                        e.epoch() == ev_epoch
+                            && matches!(e, AudioControlEvent::PrivacyRouteChanged { .. })
+                    });
+                    if !already_queued {
+                        q.push_back(ev);
+                    }
+                }
                 AudioControlEvent::RouteInvalidated { .. } => {
                     let already_queued = q.iter().any(|e| {
                         e.epoch() == ev_epoch
@@ -1258,11 +1318,241 @@ impl AudioControlMailbox {
     }
 }
 
+/// Strictly lossless, non-blocking command mailbox + atomic token block driving the audio worker thread.
+/// Eliminates bounded-channel `try_send` command drops under storm/saturation while keeping `O(1)` memory
+/// via in-place per-epoch command coalescing and waking `WaitForMultipleObjects` immediately via Win32 event.
+pub struct AudioCommandMailbox {
+    stop_flag: AtomicBool,
+    stream_enabled: AtomicBool,
+    active_epoch: AtomicU64,
+    generation: AtomicU64,
+    mic_enabled: AtomicBool,
+    mic_muted: AtomicBool,
+    system_gain_bits: AtomicU32,
+    mic_gain_bits: AtomicU32,
+    queue: ParkingMutex<VecDeque<(u64, AudioWorkerCmd)>>,
+    cvar: ParkingCondvar,
+    worker_wake_event: Option<OwnedHandle>,
+}
+
+impl AudioCommandMailbox {
+    pub fn new() -> Arc<Self> {
+        let worker_wake_event = unsafe {
+            CreateEventW(None, false, false, None)
+                .ok()
+                .and_then(OwnedHandle::new)
+        };
+        Arc::new(Self {
+            stop_flag: AtomicBool::new(false),
+            stream_enabled: AtomicBool::new(false),
+            active_epoch: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+            mic_enabled: AtomicBool::new(false),
+            mic_muted: AtomicBool::new(false),
+            system_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            mic_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            queue: ParkingMutex::new(VecDeque::with_capacity(8)),
+            cvar: ParkingCondvar::new(),
+            worker_wake_event,
+        })
+    }
+
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn active_epoch(&self) -> u64 {
+        self.active_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_mic_enabled(&self) -> bool {
+        self.mic_enabled.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn system_gain(&self) -> f32 {
+        f32::from_bits(self.system_gain_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn mic_gain(&self) -> f32 {
+        f32::from_bits(self.mic_gain_bits.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn is_epoch_live(&self, epoch: u64) -> bool {
+        !self.is_stopped()
+            && self.stream_enabled.load(Ordering::Acquire)
+            && self.active_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    #[inline]
+    pub fn can_open_mic(&self, expected_epoch: u64, expected_generation: u64) -> bool {
+        should_admit_mic_open_for_token(
+            self.is_stopped(),
+            self.stream_enabled.load(Ordering::Acquire),
+            self.active_epoch(),
+            expected_epoch,
+            self.current_generation(),
+            expected_generation,
+            self.is_mic_enabled(),
+        )
+    }
+
+    pub fn push(&self, cmd: AudioWorkerCmd) {
+        if self.is_stopped() && !matches!(cmd, AudioWorkerCmd::Shutdown) {
+            return;
+        }
+        {
+            let mut q = self.queue.lock();
+            if self.is_stopped() && !matches!(cmd, AudioWorkerCmd::Shutdown) {
+                return;
+            }
+            match &cmd {
+                AudioWorkerCmd::Shutdown => {
+                    self.stop_flag.store(true, Ordering::Release);
+                    self.stream_enabled.store(false, Ordering::Release);
+                    self.mic_enabled.store(false, Ordering::Release);
+                    self.mic_muted.store(true, Ordering::Release);
+                    self.active_epoch.store(0, Ordering::Release);
+                    let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.clear();
+                    q.push_back((g, AudioWorkerCmd::Shutdown));
+                }
+                AudioWorkerCmd::StopStream => {
+                    self.stream_enabled.store(false, Ordering::Release);
+                    self.mic_enabled.store(false, Ordering::Release);
+                    self.mic_muted.store(true, Ordering::Release);
+                    self.active_epoch.store(0, Ordering::Release);
+                    let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.clear();
+                    q.push_back((g, AudioWorkerCmd::StopStream));
+                }
+                AudioWorkerCmd::StartEpoch { epoch, mode, .. } => {
+                    self.active_epoch.store(*epoch, Ordering::Release);
+                    self.stream_enabled
+                        .store(mode.has_audio(), Ordering::Release);
+                    self.mic_enabled.store(false, Ordering::Release);
+                    self.mic_muted.store(false, Ordering::Release);
+                    self.system_gain_bits
+                        .store(1.0_f32.to_bits(), Ordering::Release);
+                    self.mic_gain_bits
+                        .store(1.0_f32.to_bits(), Ordering::Release);
+                    let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.clear();
+                    q.push_back((g, cmd));
+                }
+                AudioWorkerCmd::StartEpochWithMix {
+                    epoch,
+                    mode,
+                    mic,
+                    ..
+                } => {
+                    self.active_epoch.store(*epoch, Ordering::Release);
+                    self.stream_enabled
+                        .store(mode.has_audio(), Ordering::Release);
+                    self.mic_enabled
+                        .store(mode.has_audio() && mic.enabled, Ordering::Release);
+                    self.mic_muted.store(mic.muted, Ordering::Release);
+                    self.system_gain_bits
+                        .store(mic.system_gain.to_bits(), Ordering::Release);
+                    self.mic_gain_bits
+                        .store(mic.mic_gain.to_bits(), Ordering::Release);
+                    let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.clear();
+                    q.push_back((g, cmd));
+                }
+                AudioWorkerCmd::UpdateMixParams {
+                    system_gain,
+                    mic_gain,
+                    mic_muted,
+                } => {
+                    self.mic_muted.store(*mic_muted, Ordering::Release);
+                    self.system_gain_bits
+                        .store(system_gain.to_bits(), Ordering::Release);
+                    self.mic_gain_bits
+                        .store(mic_gain.to_bits(), Ordering::Release);
+                    let g = if *mic_muted {
+                        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+                    } else {
+                        self.generation.load(Ordering::Acquire)
+                    };
+                    if let Some(slot) = q.iter_mut().find(|(_, existing)| {
+                        matches!(existing, AudioWorkerCmd::UpdateMixParams { .. })
+                    }) {
+                        *slot = (g, cmd);
+                    } else {
+                        q.push_back((g, cmd));
+                    }
+                }
+                AudioWorkerCmd::SetVideoOrigin { .. } => {
+                    let g = self.generation.load(Ordering::Acquire);
+                    if let Some(slot) = q.iter_mut().find(|(_, existing)| {
+                        matches!(existing, AudioWorkerCmd::SetVideoOrigin { .. })
+                    }) {
+                        *slot = (g, cmd);
+                    } else {
+                        q.push_back((g, cmd));
+                    }
+                }
+                AudioWorkerCmd::SetFocusGracePaused { .. } => {
+                    let g = self.generation.load(Ordering::Acquire);
+                    if let Some(slot) = q.iter_mut().find(|(_, existing)| {
+                        matches!(existing, AudioWorkerCmd::SetFocusGracePaused { .. })
+                    }) {
+                        *slot = (g, cmd);
+                    } else {
+                        q.push_back((g, cmd));
+                    }
+                }
+                _ => {
+                    let g = self.generation.load(Ordering::Acquire);
+                    q.push_back((g, cmd));
+                }
+            }
+        }
+
+        self.cvar.notify_all();
+        if let Some(ref ev) = self.worker_wake_event {
+            unsafe {
+                let _ = SetEvent(ev.raw());
+            }
+        }
+    }
+
+    fn pop_front(&self) -> Option<(u64, AudioWorkerCmd)> {
+        self.queue.lock().pop_front()
+    }
+
+    fn wait_for_cmd(&self, timeout: Duration) -> Option<(u64, AudioWorkerCmd)> {
+        let mut q = self.queue.lock();
+        if let Some(item) = q.pop_front() {
+            return Some(item);
+        }
+        if self.is_stopped() {
+            return Some((self.current_generation(), AudioWorkerCmd::Shutdown));
+        }
+        let _ = self.cvar.wait_for(&mut q, timeout);
+        q.pop_front()
+    }
+}
+
 pub struct AudioCaptureController {
-    cmd_tx: Sender<AudioWorkerCmd>,
+    cmd_mailbox: Arc<AudioCommandMailbox>,
     control_mailbox: Arc<AudioControlMailbox>,
-    stop_flag: Arc<AtomicBool>,
-    active_epoch: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1275,29 +1565,24 @@ impl AudioCaptureController {
         packet_tx: Sender<AudioPacketMsg>,
         wake_event: Option<Arc<OwnedHandle>>,
     ) -> Self {
-        let (cmd_tx, cmd_rx) = bounded::<AudioWorkerCmd>(64);
+        let cmd_mailbox = AudioCommandMailbox::new();
         let control_mailbox = AudioControlMailbox::new(wake_event);
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let active_epoch = Arc::new(AtomicU64::new(0));
 
-        let mailbox_clone = Arc::clone(&control_mailbox);
-        let stop_clone = Arc::clone(&stop_flag);
-        let epoch_clone = Arc::clone(&active_epoch);
+        let cmd_clone = Arc::clone(&cmd_mailbox);
+        let ctrl_clone = Arc::clone(&control_mailbox);
 
         let handle = thread::Builder::new()
             .name("flashclip-audio-worker".into())
             .spawn(move || {
                 let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
                 let _mf = AppMfGuard::acquire();
-                run_audio_worker(cmd_rx, packet_tx, mailbox_clone, stop_clone, epoch_clone);
+                run_audio_worker(cmd_clone, packet_tx, ctrl_clone);
             })
             .expect("Failed spawning audio worker thread");
 
         Self {
-            cmd_tx,
+            cmd_mailbox,
             control_mailbox,
-            stop_flag,
-            active_epoch,
             handle: Some(handle),
         }
     }
@@ -1310,48 +1595,18 @@ impl AudioCaptureController {
         &self.control_mailbox
     }
 
-    pub fn send(&self, cmd: AudioWorkerCmd) {
-        if self.stop_flag.load(Ordering::Acquire) {
-            return;
-        }
-        match &cmd {
-            AudioWorkerCmd::StartEpoch { epoch, .. }
-            | AudioWorkerCmd::StartEpochWithMix { epoch, .. } => {
-                // Immediately invalidate any older epoch so an audio thread waiting on `event_tx` aborts stale sends!
-                self.active_epoch.store(*epoch, Ordering::Release);
-            }
-            AudioWorkerCmd::StopStream => {
-                self.active_epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            AudioWorkerCmd::Shutdown => {
-                self.stop_flag.store(true, Ordering::Release);
-                self.active_epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            _ => {}
-        }
-        // Bounded wait loop checking `stop_flag` so `send` can never deadlock even if `cmd_tx` is momentarily full:
-        let mut pending = cmd;
-        for _ in 0..50 {
-            if self.stop_flag.load(Ordering::Acquire) && !matches!(pending, AudioWorkerCmd::Shutdown)
-            {
-                return;
-            }
-            match self.cmd_tx.try_send(pending) {
-                Ok(()) => return,
-                Err(TrySendError::Disconnected(_)) => return,
-                Err(TrySendError::Full(returned)) => {
-                    pending = returned;
-                    thread::sleep(Duration::from_millis(2));
-                }
-            }
-        }
+    pub fn command_mailbox(&self) -> &Arc<AudioCommandMailbox> {
+        &self.cmd_mailbox
     }
 
-    /// Signals atomic stop, invalidates active audio epoch, and joins the worker thread without ever blocking on a full `event_tx`.
+    /// Losslessly delivers `cmd` to the audio worker thread (never drops mute/stop/epoch commands and never blocks).
+    pub fn send(&self, cmd: AudioWorkerCmd) {
+        self.cmd_mailbox.push(cmd);
+    }
+
+    /// Signals atomic stop, invalidates active audio epoch/generation, and joins the worker thread cleanly.
     pub fn shutdown_and_join(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        self.active_epoch.fetch_add(1, Ordering::AcqRel);
-        let _ = self.cmd_tx.try_send(AudioWorkerCmd::Shutdown);
+        self.cmd_mailbox.push(AudioWorkerCmd::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1367,12 +1622,11 @@ impl Drop for AudioCaptureController {
 /// Publishes a control/status transition to the dedicated lossless `AudioControlMailbox` (never blocked or dropped by packet congestion).
 fn emit_control_event(
     mailbox: &AudioControlMailbox,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
     ev_epoch: u64,
     ev: AudioControlEvent,
 ) {
-    if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != ev_epoch {
+    if cmd_mailbox.is_stopped() || cmd_mailbox.active_epoch() != ev_epoch {
         return;
     }
     mailbox.publish(ev);
@@ -1381,12 +1635,11 @@ fn emit_control_event(
 /// Emits a compressed AAC packet over the bounded high-volume data channel using non-blocking `try_send`.
 fn emit_audio_packet(
     packet_tx: &Sender<AudioPacketMsg>,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
     ev_epoch: u64,
     packet: EncodedPacket,
 ) {
-    if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != ev_epoch {
+    if !cmd_mailbox.is_epoch_live(ev_epoch) {
         return;
     }
     let _ = packet_tx.try_send(AudioPacketMsg {
@@ -1417,20 +1670,48 @@ struct EpochAudioSession {
     route_invalidated_sent: bool,
 }
 
+/// Opens the microphone only if `(expected_epoch, expected_generation)` is STILL live both BEFORE and AFTER WASAPI activation!
+fn open_mic_stream_guarded(
+    spec: &MicSessionSpec,
+    cmd_mailbox: &AudioCommandMailbox,
+    expected_epoch: u64,
+    expected_generation: u64,
+) -> (Option<ActiveWasapiStream>, EffectiveMicStatus) {
+    if !spec.enabled || !cmd_mailbox.can_open_mic(expected_epoch, expected_generation) {
+        return (None, EffectiveMicStatus::Off);
+    }
+    let (stream_opt, mut status) = open_mic_stream(spec);
+    if !cmd_mailbox.can_open_mic(expected_epoch, expected_generation) {
+        drop(stream_opt);
+        return (None, EffectiveMicStatus::Off);
+    }
+    let live_muted = cmd_mailbox.is_mic_muted();
+    if let EffectiveMicStatus::Active {
+        ref device_label, ..
+    } = status
+    {
+        status = EffectiveMicStatus::Active {
+            device_label: device_label.clone(),
+            muted: live_muted,
+        };
+    }
+    (stream_opt, status)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_new_audio_epoch_session(
     epoch: u64,
+    cmd_generation: u64,
     mode: AudioMode,
     bitrate_bps: u32,
     game_target: Option<GameAudioTarget>,
     pinned_exe_stem: Option<String>,
-    mic: MicSessionSpec,
+    mut mic: MicSessionSpec,
     session_opt: &mut Option<EpochAudioSession>,
     render_endpoint_changed: &AtomicBool,
     capture_endpoint_changed: &AtomicBool,
     control_mailbox: &AudioControlMailbox,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
 ) {
     // Drop old streams BEFORE opening new routes!
     *session_opt = None;
@@ -1440,8 +1721,7 @@ fn start_new_audio_epoch_session(
     if mode == AudioMode::VideoOnly {
         emit_control_event(
             control_mailbox,
-            stop_flag,
-            active_epoch,
+            cmd_mailbox,
             epoch,
             AudioControlEvent::EpochFormat {
                 epoch,
@@ -1451,8 +1731,7 @@ fn start_new_audio_epoch_session(
         );
         emit_control_event(
             control_mailbox,
-            stop_flag,
-            active_epoch,
+            cmd_mailbox,
             epoch,
             AudioControlEvent::MicStatusChanged {
                 epoch,
@@ -1462,13 +1741,16 @@ fn start_new_audio_epoch_session(
         return;
     }
 
+    if !cmd_mailbox.is_epoch_live(epoch) {
+        return;
+    }
+
     let aac_encoder = match AudioAacEncoder::new(bitrate_bps) {
         Ok(enc) => enc,
         Err(e) => {
             emit_control_event(
                 control_mailbox,
-                stop_flag,
-                active_epoch,
+                cmd_mailbox,
                 epoch,
                 AudioControlEvent::EncoderFailed {
                     epoch,
@@ -1479,13 +1761,33 @@ fn start_new_audio_epoch_session(
         }
     };
 
+    if !cmd_mailbox.is_epoch_live(epoch) {
+        return;
+    }
+
     let (stream, route) = open_route(mode, game_target.as_ref(), pinned_exe_stem.as_deref());
+    if !cmd_mailbox.is_epoch_live(epoch) {
+        drop(stream);
+        return;
+    }
+
     let sys_rate = stream
         .as_ref()
         .map(|s| s.fmt.sample_rate)
         .unwrap_or(TARGET_SAMPLE_RATE);
 
-    let (mic_stream, mic_status) = open_mic_stream(&mic);
+    mic.muted = cmd_mailbox.is_mic_muted();
+    mic.system_gain = cmd_mailbox.system_gain();
+    mic.mic_gain = cmd_mailbox.mic_gain();
+
+    let (mic_stream, mic_status) =
+        open_mic_stream_guarded(&mic, cmd_mailbox, epoch, cmd_generation);
+    if !cmd_mailbox.is_epoch_live(epoch) {
+        drop(mic_stream);
+        drop(stream);
+        return;
+    }
+
     let mic_rate = mic_stream
         .as_ref()
         .map(|s| s.fmt.sample_rate)
@@ -1495,8 +1797,7 @@ fn start_new_audio_epoch_session(
 
     emit_control_event(
         control_mailbox,
-        stop_flag,
-        active_epoch,
+        cmd_mailbox,
         epoch,
         AudioControlEvent::EpochFormat {
             epoch,
@@ -1506,8 +1807,7 @@ fn start_new_audio_epoch_session(
     );
     emit_control_event(
         control_mailbox,
-        stop_flag,
-        active_epoch,
+        cmd_mailbox,
         epoch,
         AudioControlEvent::MicStatusChanged {
             epoch,
@@ -1624,11 +1924,9 @@ fn drain_wasapi_capture_packets(
 }
 
 fn run_audio_worker(
-    cmd_rx: Receiver<AudioWorkerCmd>,
+    cmd_mailbox: Arc<AudioCommandMailbox>,
     packet_tx: Sender<AudioPacketMsg>,
     control_mailbox: Arc<AudioControlMailbox>,
-    stop_flag: Arc<AtomicBool>,
-    active_epoch: Arc<AtomicU64>,
 ) {
     let render_endpoint_changed = Arc::new(AtomicBool::new(false));
     let capture_endpoint_changed = Arc::new(AtomicBool::new(false));
@@ -1650,29 +1948,30 @@ fn run_audio_worker(
 
     let mut session_opt: Option<EpochAudioSession> = None;
 
-    while !stop_flag.load(Ordering::Acquire) {
-        // Process all pending control messages first:
-        loop {
-            if stop_flag.load(Ordering::Acquire) {
+    while !cmd_mailbox.is_stopped() {
+        // Process all pending lossless commands first:
+        while let Some((cmd_gen, cmd)) = cmd_mailbox.pop_front() {
+            if cmd_mailbox.is_stopped() && !matches!(cmd, AudioWorkerCmd::Shutdown) {
                 break;
             }
-            match cmd_rx.try_recv() {
-                Ok(AudioWorkerCmd::Shutdown) => {
-                    stop_flag.store(true, Ordering::Release);
+            match cmd {
+                AudioWorkerCmd::Shutdown => {
+                    session_opt = None;
                     break;
                 }
-                Ok(AudioWorkerCmd::StopStream) => {
+                AudioWorkerCmd::StopStream => {
                     session_opt = None;
                 }
-                Ok(AudioWorkerCmd::StartEpoch {
+                AudioWorkerCmd::StartEpoch {
                     epoch,
                     mode,
                     bitrate_bps,
                     game_target,
                     pinned_exe_stem,
-                }) => {
+                } => {
                     start_new_audio_epoch_session(
                         epoch,
+                        cmd_gen,
                         mode,
                         bitrate_bps,
                         game_target,
@@ -1682,20 +1981,20 @@ fn run_audio_worker(
                         &render_endpoint_changed,
                         &capture_endpoint_changed,
                         &control_mailbox,
-                        &stop_flag,
-                        &active_epoch,
+                        &cmd_mailbox,
                     );
                 }
-                Ok(AudioWorkerCmd::StartEpochWithMix {
+                AudioWorkerCmd::StartEpochWithMix {
                     epoch,
                     mode,
                     bitrate_bps,
                     game_target,
                     pinned_exe_stem,
                     mic,
-                }) => {
+                } => {
                     start_new_audio_epoch_session(
                         epoch,
+                        cmd_gen,
                         mode,
                         bitrate_bps,
                         game_target,
@@ -1705,15 +2004,14 @@ fn run_audio_worker(
                         &render_endpoint_changed,
                         &capture_endpoint_changed,
                         &control_mailbox,
-                        &stop_flag,
-                        &active_epoch,
+                        &cmd_mailbox,
                     );
                 }
-                Ok(AudioWorkerCmd::UpdateMixParams {
+                AudioWorkerCmd::UpdateMixParams {
                     system_gain,
                     mic_gain,
                     mic_muted,
-                }) => {
+                } => {
                     if let Some(ref mut sess) = session_opt {
                         sess.mic_spec.system_gain = system_gain;
                         sess.mic_spec.mic_gain = mic_gain;
@@ -1735,8 +2033,7 @@ fn run_audio_worker(
                             sess.mic_status = updated.clone();
                             emit_control_event(
                                 &control_mailbox,
-                                &stop_flag,
-                                &active_epoch,
+                                &cmd_mailbox,
                                 sess.epoch,
                                 AudioControlEvent::MicStatusChanged {
                                     epoch: sess.epoch,
@@ -1746,15 +2043,27 @@ fn run_audio_worker(
                         }
                     }
                 }
-                Ok(AudioWorkerCmd::SetVideoOrigin {
+                AudioWorkerCmd::SetVideoOrigin {
                     epoch,
                     origin_qpc_hns,
-                }) => {
+                } => {
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                         && sess.origin_qpc_hns.is_none()
                     {
                         sess.origin_qpc_hns = Some(origin_qpc_hns);
+                        let live_muted = cmd_mailbox.is_mic_muted();
+                        if live_muted != sess.mixer.is_mic_muted() {
+                            sess.mixer.update_mix_params(
+                                cmd_mailbox.system_gain(),
+                                cmd_mailbox.mic_gain(),
+                                live_muted,
+                            );
+                        }
+                        if live_muted {
+                            sess.pre_origin_mic.clear();
+                            sess.pre_origin_mic_frames = 0;
+                        }
                         while let Some((stereo_f32, qpc_hns, discont)) =
                             sess.pre_origin_sys.pop_front()
                         {
@@ -1779,16 +2088,15 @@ fn run_audio_worker(
                             now_rel,
                             &packet_tx,
                             &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
+                            &cmd_mailbox,
                         );
                     }
                 }
-                Ok(AudioWorkerCmd::SetFocusGracePaused {
+                AudioWorkerCmd::SetFocusGracePaused {
                     epoch,
                     paused,
                     added_paused_delta_hns,
-                }) => {
+                } => {
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                     {
@@ -1799,7 +2107,7 @@ fn run_audio_worker(
                         }
                     }
                 }
-                Ok(AudioWorkerCmd::SimulateRouteInvalidated { epoch, reason }) => {
+                AudioWorkerCmd::SimulateRouteInvalidated { epoch, reason } => {
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                         && !sess.route_invalidated_sent
@@ -1808,14 +2116,13 @@ fn run_audio_worker(
                         sess.stream = None;
                         emit_control_event(
                             &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
+                            &cmd_mailbox,
                             epoch,
                             AudioControlEvent::RouteInvalidated { epoch, reason },
                         );
                     }
                 }
-                Ok(AudioWorkerCmd::SimulateMicDisconnected { epoch, reason }) => {
+                AudioWorkerCmd::SimulateMicDisconnected { epoch, reason } => {
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                     {
@@ -1826,14 +2133,29 @@ fn run_audio_worker(
                         sess.last_mic_retry = Instant::now();
                         emit_control_event(
                             &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
+                            &cmd_mailbox,
                             epoch,
                             AudioControlEvent::MicStatusChanged { epoch, status },
                         );
                     }
                 }
-                Ok(AudioWorkerCmd::SimulateRuntimeEncodeFailure { epoch, error }) => {
+                AudioWorkerCmd::SimulateDefaultMicChanged { epoch, reason } => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && !sess.route_invalidated_sent
+                    {
+                        sess.route_invalidated_sent = true;
+                        sess.mic_stream = None;
+                        sess.stream = None;
+                        emit_control_event(
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            epoch,
+                            AudioControlEvent::PrivacyRouteChanged { epoch, reason },
+                        );
+                    }
+                }
+                AudioWorkerCmd::SimulateRuntimeEncodeFailure { epoch, error } => {
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                         && let Some(ref mut aac) = sess.aac_encoder
@@ -1841,37 +2163,53 @@ fn run_audio_worker(
                         aac.inject_next_encode_error(error);
                     }
                 }
-                Err(_) => break,
             }
         }
 
-        if stop_flag.load(Ordering::Acquire) {
+        if cmd_mailbox.is_stopped() {
             break;
         }
 
+        // If stream was atomically disabled/superseded, drop stale session immediately before touching WASAPI:
+        if session_opt
+            .as_ref()
+            .is_some_and(|s| !cmd_mailbox.is_epoch_live(s.epoch))
+        {
+            session_opt = None;
+        }
+
         let Some(ref mut sess) = session_opt else {
-            // Idle when paused or VideoOnly: block up to 25 ms on channel while checking `stop_flag`!
-            if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(25)) {
-                match cmd {
-                    AudioWorkerCmd::Shutdown => {
-                        stop_flag.store(true, Ordering::Release);
-                        break;
-                    }
-                    other => {
-                        handle_deferred_idle_cmd(
-                            other,
-                            &mut session_opt,
-                            &render_endpoint_changed,
-                            &capture_endpoint_changed,
-                            &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
-                        );
-                    }
+            if let Some((cmd_gen, cmd)) = cmd_mailbox.wait_for_cmd(Duration::from_millis(25)) {
+                if matches!(cmd, AudioWorkerCmd::Shutdown) {
+                    break;
                 }
+                handle_deferred_idle_cmd(
+                    cmd_gen,
+                    cmd,
+                    &mut session_opt,
+                    &render_endpoint_changed,
+                    &capture_endpoint_changed,
+                    &control_mailbox,
+                    &cmd_mailbox,
+                );
             }
             continue;
         };
+
+        // Synchronize live atomic mute/gain state immediately before each WASAPI poll:
+        let live_muted = cmd_mailbox.is_mic_muted();
+        if live_muted != sess.mixer.is_mic_muted() {
+            sess.mic_spec.muted = live_muted;
+            sess.mixer.update_mix_params(
+                cmd_mailbox.system_gain(),
+                cmd_mailbox.mic_gain(),
+                live_muted,
+            );
+            if live_muted {
+                sess.pre_origin_mic.clear();
+                sess.pre_origin_mic_frames = 0;
+            }
+        }
 
         // 1. Check watched PID exit/restart immediately & rescan Discord every 2 seconds:
         if !sess.route_invalidated_sent {
@@ -1883,8 +2221,7 @@ fn run_audio_worker(
                     sess.stream = None;
                     emit_control_event(
                         &control_mailbox,
-                        &stop_flag,
-                        &active_epoch,
+                        &cmd_mailbox,
                         sess.epoch,
                         AudioControlEvent::RouteInvalidated {
                             epoch: sess.epoch,
@@ -1900,8 +2237,7 @@ fn run_audio_worker(
                     sess.stream = None;
                     emit_control_event(
                         &control_mailbox,
-                        &stop_flag,
-                        &active_epoch,
+                        &cmd_mailbox,
                         sess.epoch,
                         AudioControlEvent::RouteInvalidated {
                             epoch: sess.epoch,
@@ -1929,8 +2265,7 @@ fn run_audio_worker(
                         sess.route_invalidated_sent = true;
                         emit_control_event(
                             &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
+                            &cmd_mailbox,
                             sess.epoch,
                             AudioControlEvent::RouteInvalidated {
                                 epoch: sess.epoch,
@@ -1946,8 +2281,7 @@ fn run_audio_worker(
                         sess.stream = None;
                         emit_control_event(
                             &control_mailbox,
-                            &stop_flag,
-                            &active_epoch,
+                            &cmd_mailbox,
                             sess.epoch,
                             AudioControlEvent::RouteInvalidated {
                                 epoch: sess.epoch,
@@ -1962,39 +2296,63 @@ fn run_audio_worker(
             }
         }
 
-        // 1b. Non-stalling microphone hot-plug / default-switch / reconnect recovery:
-        if sess.mic_spec.enabled {
+        // 1b. Microphone default-device privacy isolation & explicit-device reconnect recovery:
+        if sess.mic_spec.enabled && cmd_mailbox.is_mic_enabled() && !sess.route_invalidated_sent {
             let cap_changed = capture_endpoint_changed.swap(false, Ordering::AcqRel);
             if let Some(ref m_stream) = sess.mic_stream
                 && m_stream.uses_default_endpoint
                 && cap_changed
             {
-                // Default microphone changed in Windows Sound Settings: hot-reopen default mic without dropping render/video!
-                sess.mic_stream = None;
-                let (new_mic, new_status) = open_mic_stream(&sess.mic_spec);
-                let new_rate = new_mic
-                    .as_ref()
-                    .map(|s| s.fmt.sample_rate)
-                    .unwrap_or(TARGET_SAMPLE_RATE);
-                sess.mixer.reset_mic_track(new_rate);
-                sess.mic_stream = new_mic;
-                sess.mic_status = new_status.clone();
-                sess.last_mic_retry = Instant::now();
-                emit_control_event(
-                    &control_mailbox,
-                    &stop_flag,
-                    &active_epoch,
-                    sess.epoch,
-                    AudioControlEvent::MicStatusChanged {
-                        epoch: sess.epoch,
-                        status: new_status,
-                    },
-                );
+                let cur_default_id = query_default_mic_endpoint_id();
+                let actually_switched = match (&m_stream.opened_endpoint_id, &cur_default_id) {
+                    (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (None, None) => false,
+                };
+                if actually_switched {
+                    // Default microphone switched to a different device: close streams immediately and request
+                    // a privacy-revision bump + clean epoch rotation so old-mic and new-mic recordings never mix!
+                    sess.route_invalidated_sent = true;
+                    sess.mic_stream = None;
+                    sess.stream = None;
+                    emit_control_event(
+                        &control_mailbox,
+                        &cmd_mailbox,
+                        sess.epoch,
+                        AudioControlEvent::PrivacyRouteChanged {
+                            epoch: sess.epoch,
+                            reason: "Default microphone device changed".to_string(),
+                        },
+                    );
+                    continue;
+                }
             } else if sess.mic_stream.is_none()
                 && (cap_changed || sess.last_mic_retry.elapsed() >= Duration::from_secs(2))
             {
                 sess.last_mic_retry = Instant::now();
-                let (new_mic, new_status) = open_mic_stream(&sess.mic_spec);
+                // Default-endpoint reconnect when a new default mic appears also isolates privacy if an active epoch already recorded:
+                if sess.mic_spec.endpoint_id.trim().is_empty()
+                    && sess.origin_qpc_hns.is_some()
+                    && query_default_mic_endpoint_id().is_some()
+                {
+                    sess.route_invalidated_sent = true;
+                    sess.stream = None;
+                    emit_control_event(
+                        &control_mailbox,
+                        &cmd_mailbox,
+                        sess.epoch,
+                        AudioControlEvent::PrivacyRouteChanged {
+                            epoch: sess.epoch,
+                            reason: "Default microphone connected; rotating privacy epoch"
+                                .to_string(),
+                        },
+                    );
+                    continue;
+                }
+
+                let snap_gen = cmd_mailbox.current_generation();
+                let (new_mic, new_status) =
+                    open_mic_stream_guarded(&sess.mic_spec, &cmd_mailbox, sess.epoch, snap_gen);
                 if new_mic.is_some() || new_status != sess.mic_status {
                     let new_rate = new_mic
                         .as_ref()
@@ -2005,8 +2363,7 @@ fn run_audio_worker(
                     sess.mic_status = new_status.clone();
                     emit_control_event(
                         &control_mailbox,
-                        &stop_flag,
-                        &active_epoch,
+                        &cmd_mailbox,
                         sess.epoch,
                         AudioControlEvent::MicStatusChanged {
                             epoch: sess.epoch,
@@ -2017,7 +2374,7 @@ fn run_audio_worker(
             }
         }
 
-        // 2. Wait up to 10 ms on whichever WASAPI event handles (render and/or mic) are currently active:
+        // 2. Wait up to 10 ms on active WASAPI handles PLUS the lossless command wake event:
         let render_handles = sess
             .stream
             .as_ref()
@@ -2026,43 +2383,74 @@ fn run_audio_worker(
             .mic_stream
             .as_ref()
             .map(|s| (s.capture.clone(), s.fmt, s.event.raw()));
+        let cmd_ev_opt = cmd_mailbox.worker_wake_event.as_ref().map(|h| h.raw());
 
-        match (render_handles.as_ref(), mic_handles.as_ref()) {
-            (Some((_, _, r_ev)), Some((_, _, m_ev))) => unsafe {
-                let wait_arr = [*r_ev, *m_ev];
-                let _ = WaitForMultipleObjects(&wait_arr, false, 10);
-            },
-            (Some((_, _, r_ev)), None) => unsafe {
-                let _ = WaitForSingleObject(*r_ev, 10);
-            },
-            (None, Some((_, _, m_ev))) => unsafe {
-                let _ = WaitForSingleObject(*m_ev, 10);
-            },
-            (None, None) => {
-                thread::sleep(Duration::from_millis(10));
+        let mut wait_handles = Vec::with_capacity(3);
+        if let Some((_, _, r_ev)) = render_handles.as_ref() {
+            wait_handles.push(*r_ev);
+        }
+        if let Some((_, _, m_ev)) = mic_handles.as_ref() {
+            wait_handles.push(*m_ev);
+        }
+        if let Some(c_ev) = cmd_ev_opt {
+            wait_handles.push(c_ev);
+        }
+
+        if !wait_handles.is_empty() {
+            unsafe {
+                let _ = WaitForMultipleObjects(&wait_handles, false, 10);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Immediately abort iteration if a lossless StopStream / Shutdown / epoch rotation arrived during wait!
+        if !cmd_mailbox.is_epoch_live(sess.epoch) {
+            session_opt = None;
+            continue;
+        }
+
+        // Re-check atomic mute right after wakeup BEFORE reading or pushing any mic packets:
+        let live_muted_now = cmd_mailbox.is_mic_muted();
+        if live_muted_now != sess.mixer.is_mic_muted() {
+            sess.mic_spec.muted = live_muted_now;
+            sess.mixer.update_mix_params(
+                cmd_mailbox.system_gain(),
+                cmd_mailbox.mic_gain(),
+                live_muted_now,
+            );
+            if live_muted_now {
+                sess.pre_origin_mic.clear();
+                sess.pre_origin_mic_frames = 0;
             }
         }
 
         // 2a. Drain render stream packets:
         let mut render_invalidated = false;
         if let Some((ref r_cap, r_fmt, _)) = render_handles {
-            let pkts =
-                drain_wasapi_capture_packets(r_cap, r_fmt, sess.focus_paused, &mut render_invalidated);
-            for (stereo_f32, pkt_qpc_hns, is_discont) in pkts {
-                if let Some(origin) = sess.origin_qpc_hns {
-                    let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
-                    sess.mixer
-                        .push_system_stereo_f32(&stereo_f32, rel_pts, is_discont);
-                } else {
-                    let f_count = stereo_f32.len() / 2;
-                    sess.pre_origin_sys
-                        .push_back((stereo_f32, pkt_qpc_hns, is_discont));
-                    sess.pre_origin_sys_frames += f_count;
-                    while sess.pre_origin_sys_frames > 4_800
-                        && let Some((old, _, _)) = sess.pre_origin_sys.pop_front()
-                    {
-                        sess.pre_origin_sys_frames =
-                            sess.pre_origin_sys_frames.saturating_sub(old.len() / 2);
+            let pkts = drain_wasapi_capture_packets(
+                r_cap,
+                r_fmt,
+                sess.focus_paused,
+                &mut render_invalidated,
+            );
+            if cmd_mailbox.is_epoch_live(sess.epoch) {
+                for (stereo_f32, pkt_qpc_hns, is_discont) in pkts {
+                    if let Some(origin) = sess.origin_qpc_hns {
+                        let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
+                        sess.mixer
+                            .push_system_stereo_f32(&stereo_f32, rel_pts, is_discont);
+                    } else {
+                        let f_count = stereo_f32.len() / 2;
+                        sess.pre_origin_sys
+                            .push_back((stereo_f32, pkt_qpc_hns, is_discont));
+                        sess.pre_origin_sys_frames += f_count;
+                        while sess.pre_origin_sys_frames > 4_800
+                            && let Some((old, _, _)) = sess.pre_origin_sys.pop_front()
+                        {
+                            sess.pre_origin_sys_frames =
+                                sess.pre_origin_sys_frames.saturating_sub(old.len() / 2);
+                        }
                     }
                 }
             }
@@ -2073,8 +2461,7 @@ fn run_audio_worker(
             sess.stream = None;
             emit_control_event(
                 &control_mailbox,
-                &stop_flag,
-                &active_epoch,
+                &cmd_mailbox,
                 sess.epoch,
                 AudioControlEvent::RouteInvalidated {
                     epoch: sess.epoch,
@@ -2084,28 +2471,51 @@ fn run_audio_worker(
             continue;
         }
 
-        // 2b. Drain microphone stream packets (never stalling or tearing down render/video on mic unplug!):
+        // 2b. Drain microphone stream packets (gated atomically by `is_mic_enabled` & `!is_mic_muted`!):
         let mut mic_invalidated = false;
         if let Some((ref m_cap, m_fmt, _)) = mic_handles {
             let pkts =
                 drain_wasapi_capture_packets(m_cap, m_fmt, sess.focus_paused, &mut mic_invalidated);
-            for (stereo_f32, pkt_qpc_hns, is_discont) in pkts {
-                if let Some(origin) = sess.origin_qpc_hns {
-                    let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
-                    sess.mixer
-                        .push_mic_stereo_f32(&stereo_f32, rel_pts, is_discont);
-                } else if !sess.mic_spec.muted {
-                    let f_count = stereo_f32.len() / 2;
-                    sess.pre_origin_mic
-                        .push_back((stereo_f32, pkt_qpc_hns, is_discont));
-                    sess.pre_origin_mic_frames += f_count;
-                    while sess.pre_origin_mic_frames > 4_800
-                        && let Some((old, _, _)) = sess.pre_origin_mic.pop_front()
-                    {
-                        sess.pre_origin_mic_frames =
-                            sess.pre_origin_mic_frames.saturating_sub(old.len() / 2);
+            if cmd_mailbox.is_epoch_live(sess.epoch)
+                && cmd_mailbox.is_mic_enabled()
+                && !cmd_mailbox.is_mic_muted()
+            {
+                for (stereo_f32, pkt_qpc_hns, is_discont) in pkts {
+                    if cmd_mailbox.is_mic_muted() {
+                        sess.mixer.update_mix_params(
+                            cmd_mailbox.system_gain(),
+                            cmd_mailbox.mic_gain(),
+                            true,
+                        );
+                        sess.pre_origin_mic.clear();
+                        sess.pre_origin_mic_frames = 0;
+                        break;
+                    }
+                    if let Some(origin) = sess.origin_qpc_hns {
+                        let rel_pts = pkt_qpc_hns - origin - sess.paused_accum_hns;
+                        sess.mixer
+                            .push_mic_stereo_f32(&stereo_f32, rel_pts, is_discont);
+                    } else {
+                        let f_count = stereo_f32.len() / 2;
+                        sess.pre_origin_mic
+                            .push_back((stereo_f32, pkt_qpc_hns, is_discont));
+                        sess.pre_origin_mic_frames += f_count;
+                        while sess.pre_origin_mic_frames > 4_800
+                            && let Some((old, _, _)) = sess.pre_origin_mic.pop_front()
+                        {
+                            sess.pre_origin_mic_frames =
+                                sess.pre_origin_mic_frames.saturating_sub(old.len() / 2);
+                        }
                     }
                 }
+            } else if cmd_mailbox.is_mic_muted() {
+                sess.mixer.update_mix_params(
+                    cmd_mailbox.system_gain(),
+                    cmd_mailbox.mic_gain(),
+                    true,
+                );
+                sess.pre_origin_mic.clear();
+                sess.pre_origin_mic_frames = 0;
             }
         }
 
@@ -2119,8 +2529,7 @@ fn run_audio_worker(
             sess.last_mic_retry = Instant::now();
             emit_control_event(
                 &control_mailbox,
-                &stop_flag,
-                &active_epoch,
+                &cmd_mailbox,
                 sess.epoch,
                 AudioControlEvent::MicStatusChanged {
                     epoch: sess.epoch,
@@ -2129,19 +2538,26 @@ fn run_audio_worker(
             );
         }
 
-        // 3. Mix & encode ready 48 kHz chunks (including non-stalling silence pad when either or both sources are idle/muted):
+        // 3. Mix & encode ready 48 kHz chunks (gated atomically by `is_epoch_live` & live atomic `is_mic_muted`):
         if !sess.focus_paused
             && sess.aac_encoder.is_some()
+            && cmd_mailbox.is_epoch_live(sess.epoch)
             && let Some(origin) = sess.origin_qpc_hns
         {
+            if cmd_mailbox.is_mic_muted() && !sess.mixer.is_mic_muted() {
+                sess.mixer.update_mix_params(
+                    cmd_mailbox.system_gain(),
+                    cmd_mailbox.mic_gain(),
+                    true,
+                );
+            }
             let now_rel = qpc_now_hns() - origin - sess.paused_accum_hns;
             let _ = drain_mixer_and_encode(
                 sess,
                 now_rel,
                 &packet_tx,
                 &control_mailbox,
-                &stop_flag,
-                &active_epoch,
+                &cmd_mailbox,
             );
         }
     }
@@ -2155,13 +2571,13 @@ fn run_audio_worker(
 }
 
 fn handle_deferred_idle_cmd(
+    cmd_gen: u64,
     cmd: AudioWorkerCmd,
     session_opt: &mut Option<EpochAudioSession>,
     render_endpoint_changed: &AtomicBool,
     capture_endpoint_changed: &AtomicBool,
     control_mailbox: &AudioControlMailbox,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
 ) {
     match cmd {
         AudioWorkerCmd::StartEpoch {
@@ -2173,6 +2589,7 @@ fn handle_deferred_idle_cmd(
         } => {
             start_new_audio_epoch_session(
                 epoch,
+                cmd_gen,
                 mode,
                 bitrate_bps,
                 game_target,
@@ -2182,8 +2599,7 @@ fn handle_deferred_idle_cmd(
                 render_endpoint_changed,
                 capture_endpoint_changed,
                 control_mailbox,
-                stop_flag,
-                active_epoch,
+                cmd_mailbox,
             );
         }
         AudioWorkerCmd::StartEpochWithMix {
@@ -2196,6 +2612,7 @@ fn handle_deferred_idle_cmd(
         } => {
             start_new_audio_epoch_session(
                 epoch,
+                cmd_gen,
                 mode,
                 bitrate_bps,
                 game_target,
@@ -2205,8 +2622,7 @@ fn handle_deferred_idle_cmd(
                 render_endpoint_changed,
                 capture_endpoint_changed,
                 control_mailbox,
-                stop_flag,
-                active_epoch,
+                cmd_mailbox,
             );
         }
         _ => {}
@@ -2218,16 +2634,15 @@ fn drain_mixer_and_encode(
     now_rel_pts_hns: i64,
     packet_tx: &Sender<AudioPacketMsg>,
     control_mailbox: &AudioControlMailbox,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
 ) -> bool {
     let chunks = sess.mixer.drain_ready_chunks(
         now_rel_pts_hns,
         sess.stream.is_some(),
-        sess.mic_stream.is_some(),
+        sess.mic_stream.is_some() && cmd_mailbox.is_mic_enabled() && !cmd_mailbox.is_mic_muted(),
     );
     for c in chunks {
-        if stop_flag.load(Ordering::Acquire) || active_epoch.load(Ordering::Acquire) != sess.epoch {
+        if !cmd_mailbox.is_epoch_live(sess.epoch) {
             break;
         }
         if !encode_and_send_grid_chunk(
@@ -2237,8 +2652,7 @@ fn drain_mixer_and_encode(
             c.duration_hns,
             packet_tx,
             control_mailbox,
-            stop_flag,
-            active_epoch,
+            cmd_mailbox,
         ) {
             return false;
         }
@@ -2254,8 +2668,7 @@ fn encode_and_send_grid_chunk(
     duration_hns: i64,
     packet_tx: &Sender<AudioPacketMsg>,
     control_mailbox: &AudioControlMailbox,
-    stop_flag: &AtomicBool,
-    active_epoch: &AtomicU64,
+    cmd_mailbox: &AudioCommandMailbox,
 ) -> bool {
     let Some(mut aac) = sess.aac_encoder.take() else {
         return false;
@@ -2264,12 +2677,10 @@ fn encode_and_send_grid_chunk(
         Ok(pkts) => {
             sess.aac_encoder = Some(aac);
             for pkt in pkts {
-                if stop_flag.load(Ordering::Acquire)
-                    || active_epoch.load(Ordering::Acquire) != sess.epoch
-                {
+                if !cmd_mailbox.is_epoch_live(sess.epoch) {
                     break;
                 }
-                emit_audio_packet(packet_tx, stop_flag, active_epoch, sess.epoch, pkt);
+                emit_audio_packet(packet_tx, cmd_mailbox, sess.epoch, pkt);
             }
             true
         }
@@ -2280,8 +2691,7 @@ fn encode_and_send_grid_chunk(
             sess.route_invalidated_sent = true;
             emit_control_event(
                 control_mailbox,
-                stop_flag,
-                active_epoch,
+                cmd_mailbox,
                 sess.epoch,
                 AudioControlEvent::EncoderFailed {
                     epoch: sess.epoch,

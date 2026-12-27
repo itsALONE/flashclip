@@ -17,7 +17,10 @@ use crate::config::sanitize_game_name;
 use crate::control_window::UiWakeHandle;
 use crate::muxer::mux_snapshot_streaming_to_mp4;
 use crate::ring_buffer::{HNS_PER_SEC, ReplaySnapshot};
-use crate::runtime::{AppMfGuard, ClipboardStatus, ComThreadGuard, SaveKind, SaveOutcome, UiEvent};
+use crate::runtime::{
+    AppMfGuard, ClipboardStatus, ComThreadGuard, SaveErrorReport, SaveKind, SaveOutcome, UiEvent,
+    next_export_job_id,
+};
 use crate::transcoder::{
     is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
 };
@@ -47,16 +50,26 @@ pub struct TrimExportJob {
 }
 
 enum WorkerMsg {
-    Run(Box<SaveJob>),
-    RunTrim(Box<TrimExportJob>),
+    Run {
+        job_id: u64,
+        job: Box<SaveJob>,
+    },
+    RunTrim {
+        job_id: u64,
+        job: Box<TrimExportJob>,
+    },
     Shutdown,
 }
 
-struct BusyFlagGuard(Arc<AtomicBool>);
+struct BusyFlagGuard {
+    busy: Arc<AtomicBool>,
+    active_job_id: Arc<AtomicU64>,
+}
 
 impl Drop for BusyFlagGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.active_job_id.store(0, Ordering::Release);
+        self.busy.store(false, Ordering::Release);
     }
 }
 
@@ -130,6 +143,14 @@ pub fn publish_partial_without_overwrite(
 
 /// Executes a `SaveJob` synchronously (used both by the joinable MTA `SaveWorker` and by CLI smoke tests).
 pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Result<SaveOutcome> {
+    execute_save_job_with_id(next_export_job_id(), job, cancel_flag)
+}
+
+pub fn execute_save_job_with_id(
+    job_id: u64,
+    job: SaveJob,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<SaveOutcome> {
     let t0 = Instant::now();
     let game_name = sanitize_game_name(&job.snapshot.game_name);
     let game_dir = job.output_root.join(&game_name);
@@ -161,6 +182,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
             let final_master = publish_partial_without_overwrite(&partial, &game_dir, &stem_base, "")?;
 
             Ok(SaveOutcome {
+                job_id,
                 kind: SaveKind::FullReplay,
                 privacy_revision: job.privacy_revision,
                 game_name,
@@ -212,6 +234,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
                     "_discord",
                 )?;
                 return Ok(SaveOutcome {
+                    job_id,
                     kind: SaveKind::QuickDiscord,
                     privacy_revision: job.privacy_revision,
                     game_name,
@@ -267,6 +290,7 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
                             let _ = fs::remove_file(&src_partial);
 
                             Ok(SaveOutcome {
+                                job_id,
                                 kind: SaveKind::QuickDiscord,
                                 privacy_revision: job.privacy_revision,
                                 game_name,
@@ -334,6 +358,14 @@ pub fn execute_save_job(job: SaveJob, cancel_flag: Option<&AtomicBool>) -> Resul
 /// Executes a local file-to-Discord range trim synchronously (`IMFSourceReader` seek + decode preroll + PCM clip -> `< 9,500,000` byte MP4).
 /// Strictly preserves `job.source_path` untouched on all success, cancellation, and failure paths.
 pub fn execute_trim_job(
+    job: TrimExportJob,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<SaveOutcome> {
+    execute_trim_job_with_id(next_export_job_id(), job, cancel_flag)
+}
+
+pub fn execute_trim_job_with_id(
+    job_id: u64,
     job: TrimExportJob,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<SaveOutcome> {
@@ -412,6 +444,7 @@ pub fn execute_trim_job(
         publish_partial_without_overwrite(&trim_partial, &target_dir, &stem_base, "_trim_discord")?;
 
     Ok(SaveOutcome {
+        job_id,
         kind: SaveKind::TrimDiscord,
         privacy_revision: job.privacy_revision,
         game_name,
@@ -431,10 +464,13 @@ pub fn execute_trim_job(
     })
 }
 
-/// Joinable single-flight MTA save worker admitting at most ONE export job at a time.
+/// Joinable single-flight MTA save worker admitting at most ONE export job at a time,
+/// tracking the exact active `job_id` so targeted `request_cancel_job(job_id)` cancels only that job.
 pub struct SaveWorker {
     tx: Sender<WorkerMsg>,
     busy_flag: Arc<AtomicBool>,
+    active_job_id: Arc<AtomicU64>,
+    pre_cancelled_job_id: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -443,9 +479,13 @@ impl SaveWorker {
     pub fn spawn(ui_tx: Sender<UiEvent>, wake: Option<UiWakeHandle>) -> Self {
         let (tx, rx) = bounded::<WorkerMsg>(2);
         let busy_flag = Arc::new(AtomicBool::new(false));
+        let active_job_id = Arc::new(AtomicU64::new(0));
+        let pre_cancelled_job_id = Arc::new(AtomicU64::new(0));
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
         let busy_clone = Arc::clone(&busy_flag);
+        let active_id_clone = Arc::clone(&active_job_id);
+        let pre_cancel_clone = Arc::clone(&pre_cancelled_job_id);
         let cancel_clone = Arc::clone(&cancel_flag);
 
         let handle = thread::Builder::new()
@@ -453,13 +493,23 @@ impl SaveWorker {
             .spawn(move || {
                 let _com = ComThreadGuard::init(COINIT_MULTITHREADED);
                 let _mf = AppMfGuard::acquire();
-                run_save_loop(rx, busy_clone, cancel_clone, ui_tx, wake);
+                run_save_loop(
+                    rx,
+                    busy_clone,
+                    active_id_clone,
+                    pre_cancel_clone,
+                    cancel_clone,
+                    ui_tx,
+                    wake,
+                );
             })
             .expect("Failed spawning joinable MTA save worker");
 
         Self {
             tx,
             busy_flag,
+            active_job_id,
+            pre_cancelled_job_id,
             cancel_flag,
             handle: Some(handle),
         }
@@ -469,8 +519,16 @@ impl SaveWorker {
         self.busy_flag.load(Ordering::Acquire)
     }
 
+    pub fn active_job_id(&self) -> u64 {
+        self.active_job_id.load(Ordering::Acquire)
+    }
+
     /// Attempts to admit a single save job. Rejects immediately without pinning a second snapshot if already busy!
     pub fn try_submit(&self, job: SaveJob) -> bool {
+        self.try_submit_with_id(next_export_job_id(), job)
+    }
+
+    pub fn try_submit_with_id(&self, job_id: u64, job: SaveJob) -> bool {
         if self
             .busy_flag
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -478,8 +536,17 @@ impl SaveWorker {
         {
             return false;
         }
+        self.active_job_id.store(job_id, Ordering::Release);
         self.cancel_flag.store(false, Ordering::Release);
-        if self.tx.try_send(WorkerMsg::Run(Box::new(job))).is_err() {
+        if self
+            .tx
+            .try_send(WorkerMsg::Run {
+                job_id,
+                job: Box::new(job),
+            })
+            .is_err()
+        {
+            self.active_job_id.store(0, Ordering::Release);
             self.busy_flag.store(false, Ordering::Release);
             return false;
         }
@@ -488,6 +555,10 @@ impl SaveWorker {
 
     /// Attempts to admit a single local-file trim export job under the same single-flight export cap.
     pub fn try_submit_trim(&self, job: TrimExportJob) -> bool {
+        self.try_submit_trim_with_id(next_export_job_id(), job)
+    }
+
+    pub fn try_submit_trim_with_id(&self, job_id: u64, job: TrimExportJob) -> bool {
         if self
             .busy_flag
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -495,8 +566,17 @@ impl SaveWorker {
         {
             return false;
         }
+        self.active_job_id.store(job_id, Ordering::Release);
         self.cancel_flag.store(false, Ordering::Release);
-        if self.tx.try_send(WorkerMsg::RunTrim(Box::new(job))).is_err() {
+        if self
+            .tx
+            .try_send(WorkerMsg::RunTrim {
+                job_id,
+                job: Box::new(job),
+            })
+            .is_err()
+        {
+            self.active_job_id.store(0, Ordering::Release);
             self.busy_flag.store(false, Ordering::Release);
             return false;
         }
@@ -505,6 +585,22 @@ impl SaveWorker {
 
     pub fn request_cancel_active(&self) {
         self.cancel_flag.store(true, Ordering::Release);
+    }
+
+    /// Cancels strictly `target_job_id` (if currently active or queued before worker pickup),
+    /// never cancelling an unrelated subsequent save job!
+    pub fn request_cancel_job(&self, target_job_id: u64) -> bool {
+        if target_job_id == 0 {
+            return false;
+        }
+        self.pre_cancelled_job_id
+            .store(target_job_id, Ordering::Release);
+        if self.active_job_id.load(Ordering::Acquire) == target_job_id {
+            self.cancel_flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn shutdown_and_join(&mut self, cancel_in_flight: bool) {
@@ -529,6 +625,8 @@ impl Drop for SaveWorker {
 fn run_save_loop(
     rx: Receiver<WorkerMsg>,
     busy_flag: Arc<AtomicBool>,
+    active_job_id: Arc<AtomicU64>,
+    pre_cancelled_job_id: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
     ui_tx: Sender<UiEvent>,
     wake: Option<UiWakeHandle>,
@@ -536,12 +634,23 @@ fn run_save_loop(
     while let Ok(msg) = rx.recv() {
         match msg {
             WorkerMsg::Shutdown => break,
-            WorkerMsg::Run(job) => {
+            WorkerMsg::Run { job_id, job } => {
+                let kind = job.kind;
                 let outcome_res = {
-                    let _busy_guard = BusyFlagGuard(Arc::clone(&busy_flag));
-                    execute_save_job(*job, Some(&cancel_flag))
+                    let _busy_guard = BusyFlagGuard {
+                        busy: Arc::clone(&busy_flag),
+                        active_job_id: Arc::clone(&active_job_id),
+                    };
+                    if pre_cancelled_job_id.load(Ordering::Acquire) == job_id {
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                    execute_save_job_with_id(job_id, *job, Some(&cancel_flag))
                         .map(Box::new)
-                        .map_err(|e| format!("{e:#}"))
+                        .map_err(|e| SaveErrorReport {
+                            job_id,
+                            kind,
+                            error: format!("{e:#}"),
+                        })
                 };
                 let _ = ui_tx.send_timeout(
                     UiEvent::SaveCompleted(outcome_res),
@@ -551,12 +660,22 @@ fn run_save_loop(
                     w.wake();
                 }
             }
-            WorkerMsg::RunTrim(job) => {
+            WorkerMsg::RunTrim { job_id, job } => {
                 let outcome_res = {
-                    let _busy_guard = BusyFlagGuard(Arc::clone(&busy_flag));
-                    execute_trim_job(*job, Some(&cancel_flag))
+                    let _busy_guard = BusyFlagGuard {
+                        busy: Arc::clone(&busy_flag),
+                        active_job_id: Arc::clone(&active_job_id),
+                    };
+                    if pre_cancelled_job_id.load(Ordering::Acquire) == job_id {
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                    execute_trim_job_with_id(job_id, *job, Some(&cancel_flag))
                         .map(Box::new)
-                        .map_err(|e| format!("{e:#}"))
+                        .map_err(|e| SaveErrorReport {
+                            job_id,
+                            kind: SaveKind::TrimDiscord,
+                            error: format!("{e:#}"),
+                        })
                 };
                 let _ = ui_tx.send_timeout(
                     UiEvent::SaveCompleted(outcome_res),

@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -37,11 +38,11 @@ use flashclip::display::{compute_output_dimensions, enumerate_displays};
 use flashclip::ring_buffer::HNS_PER_SEC;
 use flashclip::runtime::{
     AppMfGuard, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase, SaveKind,
-    SupervisorCmd, UiEvent,
+    SupervisorCmd, UiEvent, next_export_job_id,
 };
 use flashclip::save::{SaveJob, TrimExportJob, execute_save_job, execute_trim_job};
-use flashclip::settings::{SettingsUiEvent, SettingsWindow};
-use flashclip::startup::{SingleInstanceGuard, sync_startup_registration};
+use flashclip::settings::{SettingsUiEvent, SettingsWindow, merge_dirty_settings_onto_live};
+use flashclip::startup::{SingleInstanceGuard, StartupSyncOutcome, sync_startup_registration};
 use flashclip::timeline::qpc_now_hns;
 use flashclip::transcoder::{DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file};
 use flashclip::tray::{FlashClipTray, TrayCommand, install_menu_event_handler};
@@ -658,6 +659,10 @@ fn run_desktop_tray_app() -> Result<()> {
 
     let mut config_revision: u64 = 1;
     let privacy_gate = engine.privacy_gate().clone();
+    let mut persisted_disk_cfg = cfg.sanitized_for_toml_persistence(None).0;
+    let mut ui_session_locked = false;
+    let mut ui_system_suspended = false;
+    let mut cancelled_job_ids: VecDeque<u64> = VecDeque::with_capacity(64);
     let mut last_discord_clip: Option<PathBuf> = None;
     let mut latest_master_clip: Option<PathBuf> = None;
     let mut transient_notice: Option<(String, Instant)> = load_report
@@ -666,6 +671,15 @@ fn run_desktop_tray_app() -> Result<()> {
         .cloned()
         .or_else(|| hk_warnings.first().cloned())
         .map(|n| (n, Instant::now() + Duration::from_secs(12)));
+
+    let record_cancelled_job = |queue: &mut VecDeque<u64>, job_id: u64| {
+        if !queue.contains(&job_id) {
+            if queue.len() >= 64 {
+                queue.pop_front();
+            }
+            queue.push_back(job_id);
+        }
+    };
 
     tray.apply_runtime_status(
         &engine.status(),
@@ -706,6 +720,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     let priv_rev = privacy_gate.current_revision();
                     if hk_id == HOTKEY_ID_QUICK {
                         engine.send_cmd(SupervisorCmd::Save {
+                            job_id: next_export_job_id(),
                             kind: SaveKind::QuickDiscord,
                             pressed_qpc_hns: pressed_qpc,
                             clipboard_seq: clip_seq,
@@ -713,16 +728,32 @@ fn run_desktop_tray_app() -> Result<()> {
                         });
                     } else if hk_id == HOTKEY_ID_FULL || hk_id == HOTKEY_ID_FULL_ALIAS {
                         engine.send_cmd(SupervisorCmd::Save {
+                            job_id: next_export_job_id(),
                             kind: SaveKind::FullReplay,
                             pressed_qpc_hns: pressed_qpc,
                             clipboard_seq: clip_seq,
                             privacy_revision: priv_rev,
                         });
                     } else if hk_id == HOTKEY_ID_MIC_MUTE && cfg.mic_enabled {
-                        cfg.mic_muted = !cfg.mic_muted;
+                        let mut next_cfg = cfg.clone();
+                        next_cfg.mic_muted = !cfg.mic_muted;
+                        if privacy_gate.on_audio_config_change(&cfg, &next_cfg) {
+                            last_discord_clip = None;
+                            tray.set_last_clip_available(None);
+                        }
+                        cfg = next_cfg;
                         engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
                         tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
-                        let _ = cfg.save_to_atomic(&cfg_path);
+                        if let Some(ref sw) = settings_win {
+                            sw.sync_external_live_config(&cfg);
+                        }
+                        if cfg
+                            .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
+                            .is_ok()
+                        {
+                            persisted_disk_cfg =
+                                cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                        }
                         let msg_txt = if cfg.mic_muted {
                             "Microphone muted"
                         } else {
@@ -736,21 +767,27 @@ fn run_desktop_tray_app() -> Result<()> {
                     engine.send_cmd(SupervisorCmd::DisplayTopologyChanged);
                 }
                 ControlWindowEvent::SessionLocked => {
+                    ui_session_locked = true;
                     privacy_gate.bump();
                     last_discord_clip = None;
                     tray.set_last_clip_available(None);
+                    engine.send_cmd(SupervisorCmd::CancelActiveSave);
                     engine.send_cmd(SupervisorCmd::Pause(PauseReason::SessionLocked));
                 }
                 ControlWindowEvent::SessionUnlocked => {
+                    ui_session_locked = false;
                     engine.send_cmd(SupervisorCmd::Resume(PauseReason::SessionLocked));
                 }
                 ControlWindowEvent::SystemSuspending => {
+                    ui_system_suspended = true;
                     privacy_gate.bump();
                     last_discord_clip = None;
                     tray.set_last_clip_available(None);
+                    engine.send_cmd(SupervisorCmd::CancelActiveSave);
                     engine.send_cmd(SupervisorCmd::Pause(PauseReason::SystemSuspended));
                 }
                 ControlWindowEvent::SystemResumed => {
+                    ui_system_suspended = false;
                     engine.send_cmd(SupervisorCmd::Resume(PauseReason::SystemSuspended));
                 }
                 ControlWindowEvent::TimerTick | ControlWindowEvent::Wake => {}
@@ -761,23 +798,39 @@ fn run_desktop_tray_app() -> Result<()> {
         while let Ok(uev) = ui_ev_rx.try_recv() {
             match uev {
                 UiEvent::StateUpdated => {}
+                UiEvent::PrivacyBoundaryReset => {
+                    last_discord_clip = None;
+                    tray.set_last_clip_available(None);
+                }
                 UiEvent::DisplaysUpdated(list) => {
                     known_displays = list;
                     tray.sync_display_list(&known_displays, &cfg);
                     tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
                 }
-                UiEvent::SaveRejectedBusy => {
-                    if let Some(ref tw) = trim_win {
-                        tw.notify_export_finished("Another save/trim is already running.");
+                UiEvent::SaveRejectedBusy { job_id, kind } => {
+                    if kind == SaveKind::TrimDiscord
+                        && let Some(ref tw) = trim_win
+                    {
+                        let _ = tw.notify_job_finished(
+                            job_id,
+                            "Another save/trim is already running.",
+                        );
                     }
                     transient_notice = Some((
                         "Saving already in progress".to_string(),
                         Instant::now() + Duration::from_secs(4),
                     ));
                 }
-                UiEvent::SaveRejectedEmpty(why) => {
+                UiEvent::SaveRejectedEmpty {
+                    job_id,
+                    kind: _,
+                    reason,
+                } => {
+                    if let Some(ref tw) = trim_win {
+                        let _ = tw.notify_job_finished(job_id, &reason);
+                    }
                     transient_notice =
-                        Some((why, Instant::now() + Duration::from_secs(5)));
+                        Some((reason, Instant::now() + Duration::from_secs(5)));
                 }
                 UiEvent::SaveCompleted(Ok(outcome)) => {
                     match outcome.kind {
@@ -801,16 +854,28 @@ fn run_desktop_tray_app() -> Result<()> {
                         }
                         SaveKind::QuickDiscord | SaveKind::TrimDiscord => {
                             let is_trim = outcome.kind == SaveKind::TrimDiscord;
-                            let label_kind = if is_trim { "trimmed Discord clip" } else { "Discord clip" };
+                            let label_kind = if is_trim {
+                                "trimmed Discord clip"
+                            } else {
+                                "Discord clip"
+                            };
+                            let was_cancelled = cancelled_job_ids.contains(&outcome.job_id);
+                            let blocked_by_lock = ui_session_locked || ui_system_suspended;
+                            let blocked_by_privacy =
+                                !privacy_gate.admits_clipboard_copy(outcome.privacy_revision);
 
-                            if !privacy_gate.admits_clipboard_copy(outcome.privacy_revision) {
-                                let msg_txt = format!(
-                                    "Saved {label_kind} · Auto-copy suppressed after privacy change"
-                                );
+                            if was_cancelled || blocked_by_lock || blocked_by_privacy {
+                                let msg_txt = if was_cancelled {
+                                    format!("Cancelled {label_kind} · Auto-copy suppressed")
+                                } else {
+                                    format!(
+                                        "Saved {label_kind} · Auto-copy suppressed after privacy change"
+                                    )
+                                };
                                 if is_trim
                                     && let Some(ref tw) = trim_win
                                 {
-                                    tw.notify_export_finished(&msg_txt);
+                                    let _ = tw.notify_job_finished(outcome.job_id, &msg_txt);
                                 }
                                 transient_notice =
                                     Some((msg_txt, Instant::now() + Duration::from_secs(8)));
@@ -839,7 +904,8 @@ fn run_desktop_tray_app() -> Result<()> {
                                         if is_trim
                                             && let Some(ref tw) = trim_win
                                         {
-                                            tw.notify_export_finished(&msg_txt);
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
                                         transient_notice = Some((
                                             msg_txt,
@@ -853,7 +919,8 @@ fn run_desktop_tray_app() -> Result<()> {
                                         if is_trim
                                             && let Some(ref tw) = trim_win
                                         {
-                                            tw.notify_export_finished(&msg_txt);
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
                                         transient_notice = Some((
                                             msg_txt,
@@ -865,7 +932,8 @@ fn run_desktop_tray_app() -> Result<()> {
                                         if is_trim
                                             && let Some(ref tw) = trim_win
                                         {
-                                            tw.notify_export_finished(&msg_txt);
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
                                         }
                                         transient_notice = Some((
                                             msg_txt,
@@ -877,12 +945,15 @@ fn run_desktop_tray_app() -> Result<()> {
                         }
                     }
                 }
-                UiEvent::SaveCompleted(Err(err_msg)) => {
+                UiEvent::SaveCompleted(Err(rep)) => {
                     if let Some(ref tw) = trim_win {
-                        tw.notify_export_finished(&format!("Export failed: {err_msg}"));
+                        let _ = tw.notify_job_finished(
+                            rep.job_id,
+                            &format!("Export failed: {}", rep.error),
+                        );
                     }
                     transient_notice = Some((
-                        format!("Save failed: {err_msg}"),
+                        format!("Save failed: {}", rep.error),
                         Instant::now() + Duration::from_secs(10),
                     ));
                 }
@@ -896,10 +967,12 @@ fn run_desktop_tray_app() -> Result<()> {
                     settings_win = None;
                 }
                 SettingsUiEvent::ApplyRequested {
-                    mut draft,
+                    draft,
+                    dirty,
                     close_on_success,
                 } => {
-                    if let Err(e) = draft.validate_and_normalize() {
+                    let mut merged = merge_dirty_settings_onto_live(&cfg, &draft, &dirty);
+                    if let Err(e) = merged.validate_and_normalize() {
                         if let Some(ref sw) = settings_win {
                             sw.notify_apply_outcome(None, &format!("Validation failed: {e}"), false);
                         }
@@ -907,7 +980,7 @@ fn run_desktop_tray_app() -> Result<()> {
                     }
 
                     // 1. Transactional OS hotkey registration FIRST (rolls back automatically on conflict!):
-                    if let Err(hk_err) = hotkeys.try_rebind(&draft) {
+                    if let Err(hk_err) = hotkeys.try_rebind(&merged) {
                         if let Some(ref sw) = settings_win {
                             sw.notify_apply_outcome(
                                 None,
@@ -919,21 +992,30 @@ fn run_desktop_tray_app() -> Result<()> {
                     }
 
                     // 2. Sync per-user Windows Startup registry entry if changed:
-                    let mut startup_warning: Option<String> = None;
-                    if draft.start_with_windows != cfg.start_with_windows
+                    let mut extra_warnings: Vec<String> = Vec::new();
+                    if merged.start_with_windows != cfg.start_with_windows
                         && let Ok(exe_path) = std::env::current_exe()
-                        && let Err(e) = sync_startup_registration(draft.start_with_windows, &exe_path)
                     {
-                        startup_warning = Some(format!("Startup registry warning: {e}"));
+                        match sync_startup_registration(merged.start_with_windows, &exe_path) {
+                            Ok(StartupSyncOutcome::SkippedForeignValue { existing }) => {
+                                extra_warnings.push(format!(
+                                    "Startup registry left untouched (foreign entry: {existing})"
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                extra_warnings.push(format!("Startup registry warning: {e}"));
+                            }
+                        }
                     }
 
-                    // 3. Enforce privacy gate on any audio/mic route transition:
-                    if privacy_gate.on_audio_config_change(&cfg, &draft) {
+                    // 3. Enforce privacy gate on any audio/mic route or mic-mute tightening transition:
+                    if privacy_gate.on_audio_config_change(&cfg, &merged) {
                         last_discord_clip = None;
                         tray.set_last_clip_available(None);
                     }
 
-                    cfg = *draft;
+                    cfg = merged;
                     config_revision += 1;
                     engine.send_cmd(SupervisorCmd::ApplyConfig {
                         revision: config_revision,
@@ -941,10 +1023,22 @@ fn run_desktop_tray_app() -> Result<()> {
                     });
                     tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
 
-                    let status_note = match (cfg.save_to_atomic(&cfg_path), startup_warning) {
-                        (Err(e), _) => format!("Applied for session only (config write failed: {e})"),
-                        (Ok(()), Some(sw_warn)) => format!("Settings applied ({sw_warn})"),
-                        (Ok(()), None) => "Settings applied and saved.".to_string(),
+                    let status_note = match cfg
+                        .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
+                    {
+                        Err(e) => format!("Applied for session only (config write failed: {e})"),
+                        Ok(persist_notice) => {
+                            persisted_disk_cfg =
+                                cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                            if let Some(pn) = persist_notice {
+                                extra_warnings.push(pn);
+                            }
+                            if extra_warnings.is_empty() {
+                                "Settings applied and saved.".to_string()
+                            } else {
+                                format!("Settings applied ({})", extra_warnings.join(" · "))
+                            }
+                        }
                     };
 
                     if let Some(ref sw) = settings_win {
@@ -962,18 +1056,34 @@ fn run_desktop_tray_app() -> Result<()> {
         // 2c. Drain native TrimWindow events:
         while let Ok(tev) = trim_ev_rx.try_recv() {
             match tev {
-                TrimUiEvent::WindowClosed => {
+                TrimUiEvent::WindowClosed { cancelled_job_id } => {
+                    if let Some(job_id) = cancelled_job_id {
+                        record_cancelled_job(&mut cancelled_job_ids, job_id);
+                        engine.send_cmd(SupervisorCmd::CancelJob { job_id });
+                    }
                     trim_win = None;
                 }
-                TrimUiEvent::CancelTrim => {
-                    engine.send_cmd(SupervisorCmd::CancelActiveSave);
+                TrimUiEvent::CancelTrim { job_id } => {
+                    record_cancelled_job(&mut cancelled_job_ids, job_id);
+                    engine.send_cmd(SupervisorCmd::CancelJob { job_id });
                 }
                 TrimUiEvent::RequestTrim {
+                    job_id,
                     source_path,
                     in_hns,
                     out_hns,
                 } => {
+                    if ui_session_locked || ui_system_suspended {
+                        if let Some(ref tw) = trim_win {
+                            let _ = tw.notify_job_finished(
+                                job_id,
+                                "Trim rejected while workstation is locked or suspended.",
+                            );
+                        }
+                        continue;
+                    }
                     engine.send_cmd(SupervisorCmd::SubmitTrim {
+                        job_id,
                         source_path,
                         trim_start_hns: in_hns,
                         trim_end_hns: out_hns,
@@ -994,6 +1104,7 @@ fn run_desktop_tray_app() -> Result<()> {
             match cmd {
                 TrayCommand::SaveQuickDiscord => {
                     engine.send_cmd(SupervisorCmd::Save {
+                        job_id: next_export_job_id(),
                         kind: SaveKind::QuickDiscord,
                         pressed_qpc_hns: qpc_now_hns(),
                         clipboard_seq: capture_clipboard_sequence(),
@@ -1002,6 +1113,7 @@ fn run_desktop_tray_app() -> Result<()> {
                 }
                 TrayCommand::SaveFullReplay => {
                     engine.send_cmd(SupervisorCmd::Save {
+                        job_id: next_export_job_id(),
                         kind: SaveKind::FullReplay,
                         pressed_qpc_hns: qpc_now_hns(),
                         clipboard_seq: capture_clipboard_sequence(),
@@ -1064,6 +1176,9 @@ fn run_desktop_tray_app() -> Result<()> {
                     if is_manual {
                         engine.send_cmd(SupervisorCmd::Resume(PauseReason::Manual));
                     } else {
+                        privacy_gate.bump();
+                        last_discord_clip = None;
+                        tray.set_last_clip_available(None);
                         engine.send_cmd(SupervisorCmd::Pause(PauseReason::Manual));
                     }
                 }
@@ -1141,14 +1256,32 @@ fn run_desktop_tray_app() -> Result<()> {
                 }
                 TrayCommand::ToggleMicMuted => {
                     if cfg.mic_enabled {
-                        cfg.mic_muted = !cfg.mic_muted;
+                        let mut next_cfg = cfg.clone();
+                        next_cfg.mic_muted = !cfg.mic_muted;
+                        if privacy_gate.on_audio_config_change(&cfg, &next_cfg) {
+                            last_discord_clip = None;
+                            tray.set_last_clip_available(None);
+                        }
+                        cfg = next_cfg;
                         engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
                         tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
-                        if let Err(e) = cfg.save_to_atomic(&cfg_path) {
-                            transient_notice = Some((
-                                format!("Applied mic mute for session only ({e})"),
-                                Instant::now() + Duration::from_secs(6),
-                            ));
+                        if let Some(ref sw) = settings_win {
+                            sw.sync_external_live_config(&cfg);
+                        }
+                        match cfg
+                            .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
+                        {
+                            Ok(_) => {
+                                persisted_disk_cfg = cfg
+                                    .sanitized_for_toml_persistence(Some(&persisted_disk_cfg))
+                                    .0;
+                            }
+                            Err(e) => {
+                                transient_notice = Some((
+                                    format!("Applied mic mute for session only ({e})"),
+                                    Instant::now() + Duration::from_secs(6),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1185,7 +1318,8 @@ fn run_desktop_tray_app() -> Result<()> {
                 TrayCommand::OpenConfigFile => {
                     // Never rewrite config.toml on Open! Create only if user deleted it.
                     if !cfg_path.exists() {
-                        let _ = cfg.save_to_atomic(&cfg_path);
+                        let _ = cfg
+                            .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg));
                     }
                     open_in_explorer_or_default(&cfg_path);
                 }
@@ -1206,6 +1340,7 @@ fn run_desktop_tray_app() -> Result<()> {
                             }
                             let hk_rebind_err = hotkeys.try_rebind(&reloaded).err();
                             cfg = reloaded;
+                            persisted_disk_cfg = cfg.sanitized_for_toml_persistence(None).0;
                             config_revision += 1;
                             engine.send_cmd(SupervisorCmd::ApplyConfig {
                                 revision: config_revision,
@@ -1216,6 +1351,9 @@ fn run_desktop_tray_app() -> Result<()> {
                                 &hotkeys.quick_label,
                                 &hotkeys.full_label,
                             );
+                            if let Some(ref sw) = settings_win {
+                                sw.sync_external_live_config(&cfg);
+                            }
                             let note = if let Some(hk_err) = hk_rebind_err {
                                 format!("Reloaded config · Kept previous hotkeys ({hk_err})")
                             } else {
@@ -1250,11 +1388,27 @@ fn run_desktop_tray_app() -> Result<()> {
                     config: Box::new(cfg.clone()),
                 });
                 tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
-                if let Err(e) = cfg.save_to_atomic(&cfg_path) {
-                    transient_notice = Some((
-                        format!("Applied for session only (config write failed: {e})"),
-                        Instant::now() + Duration::from_secs(8),
-                    ));
+                if let Some(ref sw) = settings_win {
+                    sw.sync_external_live_config(&cfg);
+                }
+                match cfg.save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg)) {
+                    Ok(Some(persist_notice)) => {
+                        persisted_disk_cfg =
+                            cfg.sanitized_for_toml_persistence(Some(&persisted_disk_cfg)).0;
+                        transient_notice = Some((
+                            format!("Applied ({persist_notice})"),
+                            Instant::now() + Duration::from_secs(8),
+                        ));
+                    }
+                    Ok(None) => {
+                        persisted_disk_cfg = cfg.clone();
+                    }
+                    Err(e) => {
+                        transient_notice = Some((
+                            format!("Applied for session only (config write failed: {e})"),
+                            Instant::now() + Duration::from_secs(8),
+                        ));
+                    }
                 }
             }
         }

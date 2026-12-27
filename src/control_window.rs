@@ -66,6 +66,46 @@ where
     true
 }
 
+/// RAII drop guard wrapping a newly created Win32 parent `HWND` during child control construction.
+/// If any child `CreateWindowExW` or initialization step returns `Err` before `disarm()` is called,
+/// dropping this guard calls `DestroyWindow(hwnd)`, which synchronously dispatches `WM_NCDESTROY`
+/// and frees the attached `GWLP_USERDATA` allocation with zero window or heap leak.
+pub struct WindowCreationGuard {
+    hwnd: HWND,
+    armed: bool,
+}
+
+impl WindowCreationGuard {
+    #[inline]
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            armed: !hwnd.0.is_null(),
+        }
+    }
+
+    #[inline]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    #[inline]
+    pub fn disarm(mut self) -> HWND {
+        self.armed = false;
+        self.hwnd
+    }
+}
+
+impl Drop for WindowCreationGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn control_wnd_proc(
     hwnd: HWND,
     msg: u32,

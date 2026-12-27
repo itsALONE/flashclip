@@ -1,5 +1,7 @@
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -8,7 +10,7 @@ use windows::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, DEFAULT_CHARSET, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET,
     DeleteObject, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::Media::MediaFoundation::{
@@ -29,17 +31,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CREATESTRUCTW, CreateWindowExW,
     DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IDOK, IsWindow, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DPICHANGED,
-    WM_HSCROLL, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_DPICHANGED, WM_HSCROLL, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WM_USER, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
-use crate::control_window::{UiWakeHandle, attach_userdata_on_nccreate};
+use crate::control_window::{UiWakeHandle, WindowCreationGuard, attach_userdata_on_nccreate};
 use crate::ring_buffer::HNS_PER_SEC;
-use crate::runtime::{AppMfGuard, ComThreadGuard};
+use crate::runtime::{AppMfGuard, ComThreadGuard, next_export_job_id};
 use crate::transcoder::{
     DISCORD_MAX_BYTES, DiscordTranscodePlan, MAX_QUICK_GAMING_SECONDS, TranscodePlanDecision,
     plan_discord_transcode,
@@ -52,6 +55,13 @@ const TBM_GETPOS_MSG: u32 = WM_USER;
 pub const MIN_TRIM_DURATION_HNS: i64 = 5_000_000;
 /// Slider permille granularity (`0..=1000`).
 pub const SLIDER_MAX_PERMILLE: i32 = 1_000;
+
+static LIVE_TRIM_USERDATA_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of currently allocated `TrimWindow` `GWLP_USERDATA` payloads (for leak verification tests).
+pub fn live_trim_userdata_count() -> usize {
+    LIVE_TRIM_USERDATA_COUNT.load(Ordering::Acquire)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrimClipInfo {
@@ -91,12 +101,17 @@ pub enum TrimRangeStatus {
 #[derive(Debug, Clone)]
 pub enum TrimUiEvent {
     RequestTrim {
+        job_id: u64,
         source_path: PathBuf,
         in_hns: i64,
         out_hns: i64,
     },
-    CancelTrim,
-    WindowClosed,
+    CancelTrim {
+        job_id: u64,
+    },
+    WindowClosed {
+        cancelled_job_id: Option<u64>,
+    },
 }
 
 fn unpack_u32_pair(packed: u64) -> (u32, u32) {
@@ -435,19 +450,28 @@ fn scale_px(px_96: i32, dpi: u32) -> i32 {
     ((px_96 as i64 * dpi.max(96) as i64 + 48) / 96) as i32
 }
 
-struct TrimWindowState {
-    event_tx: Sender<TrimUiEvent>,
-    wake: UiWakeHandle,
-    output_root: PathBuf,
-    clips: Vec<PathBuf>,
-    current_clip: Option<TrimClipInfo>,
-    evaluation: TrimRangeStatus,
-    syncing_controls: bool,
-    export_busy: bool,
+struct SuppressNotificationsGuard<'a> {
+    flag: &'a Cell<bool>,
+    prev: bool,
+}
 
-    font_normal: HFONT,
-    font_bold: HFONT,
+impl<'a> SuppressNotificationsGuard<'a> {
+    #[inline]
+    fn enter(flag: &'a Cell<bool>) -> Self {
+        let prev = flag.replace(true);
+        Self { flag, prev }
+    }
+}
 
+impl Drop for SuppressNotificationsGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.flag.set(self.prev);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TrimControls {
     grp_source: HWND,
     cmb_clips: HWND,
     btn_refresh: HWND,
@@ -479,6 +503,18 @@ struct TrimWindowState {
     btn_close: HWND,
 }
 
+struct TrimWindowState {
+    output_root: PathBuf,
+    clips: Vec<PathBuf>,
+    current_clip: Option<TrimClipInfo>,
+    evaluation: TrimRangeStatus,
+    export_busy: bool,
+    active_trim_job_id: Option<u64>,
+    font_normal: HFONT,
+    font_bold: HFONT,
+    ctrls: TrimControls,
+}
+
 impl Drop for TrimWindowState {
     fn drop(&mut self) {
         unsafe {
@@ -489,6 +525,49 @@ impl Drop for TrimWindowState {
                 let _ = DeleteObject(HGDIOBJ(self.font_bold.0));
             }
         }
+    }
+}
+
+/// Safe interior-mutable `GWLP_USERDATA` container for `TrimWindow`.
+/// Never holds a `Ref` / `RefMut` borrow across Win32 message-dispatching FFI calls (`SetWindowTextW`,
+/// `SendMessageW`, `EnableWindow`, `SetWindowPos`, `ShowWindow`, `DestroyWindow`), eliminating synchronous
+/// `EN_CHANGE` / `CBN_SELCHANGE` `&mut` aliasing UB.
+struct TrimWindowUserData {
+    suppress_notifications: Cell<bool>,
+    fully_initialized: Cell<bool>,
+    event_tx: Sender<TrimUiEvent>,
+    wake: UiWakeHandle,
+    state: RefCell<TrimWindowState>,
+}
+
+impl TrimWindowUserData {
+    fn new(output_root: PathBuf, event_tx: Sender<TrimUiEvent>, wake: UiWakeHandle) -> Box<Self> {
+        LIVE_TRIM_USERDATA_COUNT.fetch_add(1, Ordering::AcqRel);
+        Box::new(Self {
+            suppress_notifications: Cell::new(false),
+            fully_initialized: Cell::new(false),
+            event_tx,
+            wake,
+            state: RefCell::new(TrimWindowState {
+                output_root,
+                clips: Vec::new(),
+                current_clip: None,
+                evaluation: TrimRangeStatus::InvalidRange {
+                    reason: "Initializing...".to_string(),
+                },
+                export_busy: false,
+                active_trim_job_id: None,
+                font_normal: HFONT::default(),
+                font_bold: HFONT::default(),
+                ctrls: TrimControls::default(),
+            }),
+        })
+    }
+}
+
+impl Drop for TrimWindowUserData {
+    fn drop(&mut self) {
+        LIVE_TRIM_USERDATA_COUNT.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -559,51 +638,70 @@ unsafe fn set_hwnd_text(hwnd: HWND, text: &str) {
     }
 }
 
-impl TrimWindowState {
-    unsafe fn apply_fonts_and_layout(&mut self, hwnd: HWND, dpi: u32) {
+impl TrimWindowUserData {
+    unsafe fn apply_fonts_and_layout(&self, _hwnd: HWND, dpi: u32) {
         unsafe {
-            if !self.font_normal.is_invalid() && !self.font_normal.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_normal.0));
-            }
-            if !self.font_bold.is_invalid() && !self.font_bold.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_bold.0));
-            }
             let (fnorm, fbold) = create_ui_fonts(dpi);
-            self.font_normal = fnorm;
-            self.font_bold = fbold;
+            let (ctrls, old_norm, old_bold) = {
+                let Ok(mut st) = self.state.try_borrow_mut() else {
+                    if !fnorm.is_invalid() && !fnorm.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(fnorm.0));
+                    }
+                    if !fbold.is_invalid() && !fbold.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(fbold.0));
+                    }
+                    return;
+                };
+                let old_n = std::mem::replace(&mut st.font_normal, fnorm);
+                let old_b = std::mem::replace(&mut st.font_bold, fbold);
+                (st.ctrls, old_n, old_b)
+            };
 
             let normal_ctrls = [
-                self.cmb_clips,
-                self.btn_refresh,
-                self.lbl_source_meta,
-                self.lbl_slider_in,
-                self.sld_in,
-                self.lbl_slider_out,
-                self.sld_out,
-                self.lbl_in_edit,
-                self.edt_in,
-                self.lbl_out_edit,
-                self.edt_out,
-                self.btn_last_15,
-                self.btn_last_20,
-                self.btn_last_30,
-                self.btn_last_45,
-                self.btn_last_60,
-                self.btn_fit_max,
-                self.lbl_plan_summary,
-                self.lbl_status_msg,
-                self.btn_cancel_job,
-                self.btn_close,
+                ctrls.cmb_clips,
+                ctrls.btn_refresh,
+                ctrls.lbl_source_meta,
+                ctrls.lbl_slider_in,
+                ctrls.sld_in,
+                ctrls.lbl_slider_out,
+                ctrls.sld_out,
+                ctrls.lbl_in_edit,
+                ctrls.edt_in,
+                ctrls.lbl_out_edit,
+                ctrls.edt_out,
+                ctrls.btn_last_15,
+                ctrls.btn_last_20,
+                ctrls.btn_last_30,
+                ctrls.btn_last_45,
+                ctrls.btn_last_60,
+                ctrls.btn_fit_max,
+                ctrls.lbl_plan_summary,
+                ctrls.lbl_status_msg,
+                ctrls.btn_cancel_job,
+                ctrls.btn_close,
             ];
             for c in normal_ctrls {
                 if !c.0.is_null() {
-                    let _ = SendMessageW(c, WM_SETFONT, Some(WPARAM(fnorm.0 as usize)), Some(LPARAM(1)));
+                    let _ =
+                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fnorm.0 as usize)), Some(LPARAM(1)));
                 }
             }
-            for c in [self.grp_source, self.grp_range, self.grp_summary, self.btn_trim_copy] {
+            for c in [
+                ctrls.grp_source,
+                ctrls.grp_range,
+                ctrls.grp_summary,
+                ctrls.btn_trim_copy,
+            ] {
                 if !c.0.is_null() {
-                    let _ = SendMessageW(c, WM_SETFONT, Some(WPARAM(fbold.0 as usize)), Some(LPARAM(1)));
+                    let _ =
+                        SendMessageW(c, WM_SETFONT, Some(WPARAM(fbold.0 as usize)), Some(LPARAM(1)));
                 }
+            }
+            if !old_norm.is_invalid() && !old_norm.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(old_norm.0));
+            }
+            if !old_bold.is_invalid() && !old_bold.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(old_bold.0));
             }
 
             let m = scale_px(14, dpi);
@@ -627,24 +725,24 @@ impl TrimWindowState {
 
             let mut y = m;
             let grp1_h = scale_px(82, dpi);
-            mv(self.grp_source, m, y, w, grp1_h);
+            mv(ctrls.grp_source, m, y, w, grp1_h);
             let btn_ref_w = scale_px(86, dpi);
             mv(
-                self.cmb_clips,
+                ctrls.cmb_clips,
                 inner_x,
                 y + scale_px(24, dpi),
                 inner_w - btn_ref_w - scale_px(8, dpi),
                 scale_px(240, dpi),
             );
             mv(
-                self.btn_refresh,
+                ctrls.btn_refresh,
                 inner_x + inner_w - btn_ref_w,
                 y + scale_px(23, dpi),
                 btn_ref_w,
                 scale_px(26, dpi),
             );
             mv(
-                self.lbl_source_meta,
+                ctrls.lbl_source_meta,
                 inner_x,
                 y + scale_px(54, dpi),
                 inner_w,
@@ -653,32 +751,32 @@ impl TrimWindowState {
 
             y += grp1_h + scale_px(10, dpi);
             let grp2_h = scale_px(164, dpi);
-            mv(self.grp_range, m, y, w, grp2_h);
+            mv(ctrls.grp_range, m, y, w, grp2_h);
 
             let lbl_w = scale_px(48, dpi);
             mv(
-                self.lbl_slider_in,
+                ctrls.lbl_slider_in,
                 inner_x,
                 y + scale_px(26, dpi),
                 lbl_w,
                 scale_px(22, dpi),
             );
             mv(
-                self.sld_in,
+                ctrls.sld_in,
                 inner_x + lbl_w,
                 y + scale_px(22, dpi),
                 inner_w - lbl_w,
                 scale_px(28, dpi),
             );
             mv(
-                self.lbl_slider_out,
+                ctrls.lbl_slider_out,
                 inner_x,
                 y + scale_px(58, dpi),
                 lbl_w,
                 scale_px(22, dpi),
             );
             mv(
-                self.sld_out,
+                ctrls.sld_out,
                 inner_x + lbl_w,
                 y + scale_px(54, dpi),
                 inner_w - lbl_w,
@@ -686,12 +784,36 @@ impl TrimWindowState {
             );
 
             let edit_y = y + scale_px(92, dpi);
-            mv(self.lbl_in_edit, inner_x, edit_y + scale_px(3, dpi), scale_px(72, dpi), scale_px(20, dpi));
-            mv(self.edt_in, inner_x + scale_px(74, dpi), edit_y, scale_px(96, dpi), scale_px(24, dpi));
-            mv(self.lbl_out_edit, inner_x + scale_px(190, dpi), edit_y + scale_px(3, dpi), scale_px(80, dpi), scale_px(20, dpi));
-            mv(self.edt_out, inner_x + scale_px(272, dpi), edit_y, scale_px(96, dpi), scale_px(24, dpi));
             mv(
-                self.btn_fit_max,
+                ctrls.lbl_in_edit,
+                inner_x,
+                edit_y + scale_px(3, dpi),
+                scale_px(72, dpi),
+                scale_px(20, dpi),
+            );
+            mv(
+                ctrls.edt_in,
+                inner_x + scale_px(74, dpi),
+                edit_y,
+                scale_px(96, dpi),
+                scale_px(24, dpi),
+            );
+            mv(
+                ctrls.lbl_out_edit,
+                inner_x + scale_px(190, dpi),
+                edit_y + scale_px(3, dpi),
+                scale_px(80, dpi),
+                scale_px(20, dpi),
+            );
+            mv(
+                ctrls.edt_out,
+                inner_x + scale_px(272, dpi),
+                edit_y,
+                scale_px(96, dpi),
+                scale_px(24, dpi),
+            );
+            mv(
+                ctrls.btn_fit_max,
                 inner_x + inner_w - scale_px(116, dpi),
                 edit_y - scale_px(1, dpi),
                 scale_px(116, dpi),
@@ -702,11 +824,11 @@ impl TrimWindowState {
             let p_btn_w = scale_px(94, dpi);
             let p_gap = (inner_w - p_btn_w * 5) / 4;
             for (idx, b) in [
-                self.btn_last_15,
-                self.btn_last_20,
-                self.btn_last_30,
-                self.btn_last_45,
-                self.btn_last_60,
+                ctrls.btn_last_15,
+                ctrls.btn_last_20,
+                ctrls.btn_last_30,
+                ctrls.btn_last_45,
+                ctrls.btn_last_60,
             ]
             .into_iter()
             .enumerate()
@@ -722,16 +844,16 @@ impl TrimWindowState {
 
             y += grp2_h + scale_px(10, dpi);
             let grp3_h = scale_px(76, dpi);
-            mv(self.grp_summary, m, y, w, grp3_h);
+            mv(ctrls.grp_summary, m, y, w, grp3_h);
             mv(
-                self.lbl_plan_summary,
+                ctrls.lbl_plan_summary,
                 inner_x,
                 y + scale_px(22, dpi),
                 inner_w,
                 scale_px(20, dpi),
             );
             mv(
-                self.lbl_status_msg,
+                ctrls.lbl_status_msg,
                 inner_x,
                 y + scale_px(46, dpi),
                 inner_w,
@@ -743,97 +865,133 @@ impl TrimWindowState {
             let cancel_btn_w = scale_px(116, dpi);
             let close_btn_w = scale_px(106, dpi);
             mv(
-                self.btn_trim_copy,
+                ctrls.btn_trim_copy,
                 m + w - trim_btn_w - cancel_btn_w - close_btn_w - scale_px(16, dpi),
                 y,
                 trim_btn_w,
                 scale_px(30, dpi),
             );
             mv(
-                self.btn_cancel_job,
+                ctrls.btn_cancel_job,
                 m + w - cancel_btn_w - close_btn_w - scale_px(8, dpi),
                 y,
                 cancel_btn_w,
                 scale_px(30, dpi),
             );
             mv(
-                self.btn_close,
+                ctrls.btn_close,
                 m + w - close_btn_w,
                 y,
                 close_btn_w,
                 scale_px(30, dpi),
             );
-
-            let _ = hwnd;
         }
     }
 
-    unsafe fn reload_clip_list(&mut self, preferred_clip: Option<&Path>) {
+    unsafe fn reload_clip_list(&self, preferred_clip: Option<&Path>) {
         unsafe {
-            self.clips = discover_recent_local_clips(&self.output_root, 30);
+            let (output_root, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (st.output_root.clone(), st.ctrls)
+            };
+
+            let mut discovered = discover_recent_local_clips(&output_root, 30);
             if let Some(pref) = preferred_clip
                 && pref.exists()
-                && !self.clips.iter().any(|p| p == pref)
+                && !discovered.iter().any(|p| p == pref)
             {
-                self.clips.insert(0, pref.to_path_buf());
+                discovered.insert(0, pref.to_path_buf());
             }
 
-            let _ = SendMessageW(self.cmb_clips, CB_RESETCONTENT, Some(WPARAM(0)), Some(LPARAM(0)));
-
-            if self.clips.is_empty() {
-                let empty_label = HSTRING::from("(No saved MP4 clips found in output folder)");
+            {
+                let _sup = SuppressNotificationsGuard::enter(&self.suppress_notifications);
                 let _ = SendMessageW(
-                    self.cmb_clips,
-                    CB_ADDSTRING,
+                    ctrls.cmb_clips,
+                    CB_RESETCONTENT,
                     Some(WPARAM(0)),
-                    Some(LPARAM(empty_label.as_ptr() as isize)),
+                    Some(LPARAM(0)),
                 );
-                let _ = SendMessageW(self.cmb_clips, CB_SETCURSEL, Some(WPARAM(0)), Some(LPARAM(0)));
-                self.current_clip = None;
-                set_hwnd_text(
-                    self.lbl_source_meta,
-                    "Save a Full Replay (Alt+F10) first, then click Refresh.",
-                );
-                self.refresh_evaluation_from_range(0, 0);
-                return;
-            }
 
-            let mut selected_idx = 0usize;
-            for (idx, p) in self.clips.iter().enumerate() {
-                if preferred_clip.is_some_and(|pref| pref == p.as_path()) {
-                    selected_idx = idx;
+                if discovered.is_empty() {
+                    let empty_label = HSTRING::from("(No saved MP4 clips found in output folder)");
+                    let _ = SendMessageW(
+                        ctrls.cmb_clips,
+                        CB_ADDSTRING,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(empty_label.as_ptr() as isize)),
+                    );
+                    let _ = SendMessageW(
+                        ctrls.cmb_clips,
+                        CB_SETCURSEL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(0)),
+                    );
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.clips.clear();
+                        st.current_clip = None;
+                    }
+                    set_hwnd_text(
+                        ctrls.lbl_source_meta,
+                        "Save a Full Replay (Alt+F10) first, then click Refresh.",
+                    );
+                    drop(_sup);
+                    self.refresh_evaluation_from_range(0, 0);
+                    return;
                 }
-                let game = p
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Clips");
-                let fname = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("clip.mp4");
-                let label = HSTRING::from(format!("{game} / {fname}"));
+
+                let mut selected_idx = 0usize;
+                for (idx, p) in discovered.iter().enumerate() {
+                    if preferred_clip.is_some_and(|pref| pref == p.as_path()) {
+                        selected_idx = idx;
+                    }
+                    let game = p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("Clips");
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("clip.mp4");
+                    let label = HSTRING::from(format!("{game} / {fname}"));
+                    let _ = SendMessageW(
+                        ctrls.cmb_clips,
+                        CB_ADDSTRING,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(label.as_ptr() as isize)),
+                    );
+                }
                 let _ = SendMessageW(
-                    self.cmb_clips,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(label.as_ptr() as isize)),
+                    ctrls.cmb_clips,
+                    CB_SETCURSEL,
+                    Some(WPARAM(selected_idx)),
+                    Some(LPARAM(0)),
                 );
+
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.clips = discovered;
+                }
+                drop(_sup);
+                self.load_selected_clip(selected_idx);
             }
-            let _ = SendMessageW(
-                self.cmb_clips,
-                CB_SETCURSEL,
-                Some(WPARAM(selected_idx)),
-                Some(LPARAM(0)),
-            );
-            self.load_selected_clip(selected_idx);
         }
     }
 
-    unsafe fn load_selected_clip(&mut self, index: usize) {
+    unsafe fn load_selected_clip(&self, index: usize) {
         unsafe {
-            let Some(path) = self.clips.get(index).cloned() else {
-                self.current_clip = None;
+            let (path_opt, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (st.clips.get(index).cloned(), st.ctrls)
+            };
+
+            let Some(path) = path_opt else {
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.current_clip = None;
+                }
                 self.refresh_evaluation_from_range(0, 0);
                 return;
             };
@@ -842,24 +1000,30 @@ impl TrimWindowState {
                 Ok(info) => {
                     let fps = (info.fps_num as f64) / (info.fps_den.max(1) as f64);
                     let mb = (info.file_bytes as f64) / 1_000_000.0;
-                    let audio_txt = if info.has_audio { "AAC Audio" } else { "Video Only" };
-                    set_hwnd_text(
-                        self.lbl_source_meta,
-                        &format!(
-                            "Source: {}×{} @ {:.0} fps · Duration {} ({mb:.1} MB) · {audio_txt}",
-                            info.width,
-                            info.height,
-                            fps,
-                            format_hns_timecode(info.duration_hns)
-                        ),
+                    let audio_txt = if info.has_audio {
+                        "AAC Audio"
+                    } else {
+                        "Video Only"
+                    };
+                    let meta_line = format!(
+                        "Source: {}×{} @ {:.0} fps · Duration {} ({mb:.1} MB) · {audio_txt}",
+                        info.width,
+                        info.height,
+                        fps,
+                        format_hns_timecode(info.duration_hns)
                     );
                     let (def_in, def_out) = apply_tail_preset(info.duration_hns, 20);
-                    self.current_clip = Some(info);
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.current_clip = Some(info);
+                    }
+                    set_hwnd_text(ctrls.lbl_source_meta, &meta_line);
                     self.set_range_controls_and_evaluate(def_in, def_out, true, true);
                 }
                 Err(e) => {
-                    self.current_clip = None;
-                    set_hwnd_text(self.lbl_source_meta, &format!("Cannot open clip: {e}"));
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.current_clip = None;
+                    }
+                    set_hwnd_text(ctrls.lbl_source_meta, &format!("Cannot open clip: {e}"));
                     self.refresh_evaluation_from_range(0, 0);
                 }
             }
@@ -867,49 +1031,77 @@ impl TrimWindowState {
     }
 
     unsafe fn set_range_controls_and_evaluate(
-        &mut self,
+        &self,
         in_hns: i64,
         out_hns: i64,
         update_edits: bool,
         update_sliders: bool,
     ) {
         unsafe {
-            self.syncing_controls = true;
-            let dur = self
-                .current_clip
-                .as_ref()
-                .map(|c| c.duration_hns)
-                .unwrap_or(0);
-            if update_sliders {
-                let p_in = hns_to_slider_permille(dur, in_hns);
-                let p_out = hns_to_slider_permille(dur, out_hns);
-                let _ = SendMessageW(self.sld_in, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(p_in as isize)));
-                let _ = SendMessageW(self.sld_out, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(p_out as isize)));
+            let (dur, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                let d = st
+                    .current_clip
+                    .as_ref()
+                    .map(|c| c.duration_hns)
+                    .unwrap_or(0);
+                (d, st.ctrls)
+            };
+
+            {
+                let _sup = SuppressNotificationsGuard::enter(&self.suppress_notifications);
+                if update_sliders {
+                    let p_in = hns_to_slider_permille(dur, in_hns);
+                    let p_out = hns_to_slider_permille(dur, out_hns);
+                    let _ = SendMessageW(
+                        ctrls.sld_in,
+                        TBM_SETPOS,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(p_in as isize)),
+                    );
+                    let _ = SendMessageW(
+                        ctrls.sld_out,
+                        TBM_SETPOS,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(p_out as isize)),
+                    );
+                }
+                if update_edits {
+                    set_hwnd_text(ctrls.edt_in, &format_hns_timecode(in_hns));
+                    set_hwnd_text(ctrls.edt_out, &format_hns_timecode(out_hns));
+                }
             }
-            if update_edits {
-                set_hwnd_text(self.edt_in, &format_hns_timecode(in_hns));
-                set_hwnd_text(self.edt_out, &format_hns_timecode(out_hns));
-            }
-            self.syncing_controls = false;
+
             self.refresh_evaluation_from_range(in_hns, out_hns);
         }
     }
 
-    unsafe fn refresh_evaluation_from_range(&mut self, in_hns: i64, out_hns: i64) {
+    unsafe fn refresh_evaluation_from_range(&self, in_hns: i64, out_hns: i64) {
         unsafe {
-            let Some(ref clip) = self.current_clip else {
-                self.evaluation = TrimRangeStatus::InvalidRange {
-                    reason: "No valid local MP4 clip selected".to_string(),
+            let (clip_opt, export_busy, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
                 };
-                set_hwnd_text(self.lbl_plan_summary, "Select a saved clip above to trim.");
-                let _ = EnableWindow(self.btn_trim_copy, false);
-                let _ = EnableWindow(self.btn_fit_max, false);
-                let _ = EnableWindow(self.btn_cancel_job, self.export_busy);
+                (st.current_clip.clone(), st.export_busy, st.ctrls)
+            };
+
+            let Some(clip) = clip_opt else {
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.evaluation = TrimRangeStatus::InvalidRange {
+                        reason: "No valid local MP4 clip selected".to_string(),
+                    };
+                }
+                set_hwnd_text(ctrls.lbl_plan_summary, "Select a saved clip above to trim.");
+                let _ = EnableWindow(ctrls.btn_trim_copy, false);
+                let _ = EnableWindow(ctrls.btn_fit_max, false);
+                let _ = EnableWindow(ctrls.btn_cancel_job, export_busy);
                 return;
             };
 
-            self.evaluation = evaluate_trim_selection(clip, in_hns, out_hns);
-            match &self.evaluation {
+            let eval = evaluate_trim_selection(&clip, in_hns, out_hns);
+            let (plan_text, status_text_opt, enable_trim, enable_fit) = match &eval {
                 TrimRangeStatus::Valid {
                     in_hns: s,
                     out_hns: e,
@@ -919,107 +1111,150 @@ impl TrimWindowState {
                 } => {
                     let v_mbps = (plan.video_bitrate_bps as f64) / 1_000_000.0;
                     let est_mb = (*estimated_bytes as f64) / 1_000_000.0;
-                    set_hwnd_text(
-                        self.lbl_plan_summary,
-                        &format!(
-                            "Cut: {} ({} → {}) · {}×{} @ {}fps ({v_mbps:.2} Mbps) · Est ~{est_mb:.1} MB (< 9.5 MB)",
-                            format_hns_timecode(*cut_hns),
-                            format_hns_timecode(*s),
-                            format_hns_timecode(*e),
-                            plan.width,
-                            plan.height,
-                            plan.fps
-                        ),
+                    let p_txt = format!(
+                        "Cut: {} ({} → {}) · {}×{} @ {}fps ({v_mbps:.2} Mbps) · Est ~{est_mb:.1} MB (< 9.5 MB)",
+                        format_hns_timecode(*cut_hns),
+                        format_hns_timecode(*s),
+                        format_hns_timecode(*e),
+                        plan.width,
+                        plan.height,
+                        plan.fps
                     );
-                    if !self.export_busy {
-                        set_hwnd_text(
-                            self.lbl_status_msg,
-                            "Ready: Source MP4 stays untouched; trimmed share copies to clipboard (Ctrl+V).",
-                        );
-                    }
-                    let _ = EnableWindow(self.btn_trim_copy, !self.export_busy);
-                    let _ = EnableWindow(self.btn_fit_max, false);
+                    let s_txt = if !export_busy {
+                        Some(
+                            "Ready: Source MP4 stays untouched; trimmed share copies to clipboard (Ctrl+V)."
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    (p_txt, s_txt, !export_busy, false)
                 }
                 TrimRangeStatus::NeedsShorterCut {
                     cut_hns,
                     max_seconds,
                     ..
                 } => {
-                    set_hwnd_text(
-                        self.lbl_plan_summary,
-                        &format!(
-                            "Selection ({}) exceeds Discord quality budget — maximum {}s allowed.",
-                            format_hns_timecode(*cut_hns),
-                            max_seconds
-                        ),
+                    let p_txt = format!(
+                        "Selection ({}) exceeds Discord quality budget — maximum {}s allowed.",
+                        format_hns_timecode(*cut_hns),
+                        max_seconds
                     );
-                    set_hwnd_text(
-                        self.lbl_status_msg,
-                        &format!("Click 'Fit Max ({max_seconds}s)' or shorten In/Out before trimming."),
-                    );
-                    let _ = EnableWindow(self.btn_trim_copy, false);
-                    let _ = EnableWindow(self.btn_fit_max, !self.export_busy);
+                    let s_txt = Some(format!(
+                        "Click 'Fit Max ({max_seconds}s)' or shorten In/Out before trimming."
+                    ));
+                    (p_txt, s_txt, false, !export_busy)
                 }
                 TrimRangeStatus::InvalidRange { reason } => {
-                    set_hwnd_text(self.lbl_plan_summary, &format!("Invalid range: {reason}"));
-                    let _ = EnableWindow(self.btn_trim_copy, false);
-                    let _ = EnableWindow(self.btn_fit_max, false);
+                    (format!("Invalid range: {reason}"), None, false, false)
                 }
+            };
+
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.evaluation = eval;
             }
-            let _ = EnableWindow(self.btn_cancel_job, self.export_busy);
+
+            set_hwnd_text(ctrls.lbl_plan_summary, &plan_text);
+            if let Some(st_msg) = status_text_opt {
+                set_hwnd_text(ctrls.lbl_status_msg, &st_msg);
+            }
+            let _ = EnableWindow(ctrls.btn_trim_copy, enable_trim);
+            let _ = EnableWindow(ctrls.btn_fit_max, enable_fit);
+            let _ = EnableWindow(ctrls.btn_cancel_job, export_busy);
         }
     }
 
-    unsafe fn on_edit_changed(&mut self) {
+    unsafe fn on_edit_changed(&self) {
         unsafe {
-            if self.syncing_controls {
+            if self.suppress_notifications.get() {
                 return;
             }
-            let Some(ref clip) = self.current_clip else {
+            let (dur_opt, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (
+                    st.current_clip.as_ref().map(|c| c.duration_hns),
+                    st.ctrls,
+                )
+            };
+            let Some(dur) = dur_opt else {
                 return;
             };
-            let dur = clip.duration_hns;
-            let in_txt = read_hwnd_text(self.edt_in);
-            let out_txt = read_hwnd_text(self.edt_out);
+
+            let in_txt = read_hwnd_text(ctrls.edt_in);
+            let out_txt = read_hwnd_text(ctrls.edt_out);
             match (parse_timecode_to_hns(&in_txt), parse_timecode_to_hns(&out_txt)) {
                 (Ok(in_hns), Ok(out_hns)) => {
-                    self.syncing_controls = true;
-                    let p_in = hns_to_slider_permille(dur, in_hns);
-                    let p_out = hns_to_slider_permille(dur, out_hns);
-                    let _ = SendMessageW(self.sld_in, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(p_in as isize)));
-                    let _ = SendMessageW(self.sld_out, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(p_out as isize)));
-                    self.syncing_controls = false;
+                    {
+                        let _sup =
+                            SuppressNotificationsGuard::enter(&self.suppress_notifications);
+                        let p_in = hns_to_slider_permille(dur, in_hns);
+                        let p_out = hns_to_slider_permille(dur, out_hns);
+                        let _ = SendMessageW(
+                            ctrls.sld_in,
+                            TBM_SETPOS,
+                            Some(WPARAM(1)),
+                            Some(LPARAM(p_in as isize)),
+                        );
+                        let _ = SendMessageW(
+                            ctrls.sld_out,
+                            TBM_SETPOS,
+                            Some(WPARAM(1)),
+                            Some(LPARAM(p_out as isize)),
+                        );
+                    }
                     self.refresh_evaluation_from_range(in_hns, out_hns);
                 }
                 (Err(e), _) | (_, Err(e)) => {
-                    self.evaluation = TrimRangeStatus::InvalidRange {
-                        reason: format!("{e}"),
-                    };
-                    set_hwnd_text(self.lbl_plan_summary, &format!("Timecode error: {e}"));
-                    let _ = EnableWindow(self.btn_trim_copy, false);
-                    let _ = EnableWindow(self.btn_fit_max, false);
+                    let err_str = format!("{e}");
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.evaluation = TrimRangeStatus::InvalidRange {
+                            reason: err_str.clone(),
+                        };
+                    }
+                    set_hwnd_text(ctrls.lbl_plan_summary, &format!("Timecode error: {err_str}"));
+                    let _ = EnableWindow(ctrls.btn_trim_copy, false);
+                    let _ = EnableWindow(ctrls.btn_fit_max, false);
                 }
             }
         }
     }
 
-    unsafe fn on_slider_scrolled(&mut self, moved_hwnd: HWND) {
+    unsafe fn on_slider_scrolled(&self, moved_hwnd: HWND) {
         unsafe {
-            if self.syncing_controls {
+            if self.suppress_notifications.get() {
                 return;
             }
-            let Some(ref clip) = self.current_clip else {
+            let (dur_opt, ctrls) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (
+                    st.current_clip.as_ref().map(|c| c.duration_hns),
+                    st.ctrls,
+                )
+            };
+            let Some(dur) = dur_opt else {
                 return;
             };
-            let p_in =
-                SendMessageW(self.sld_in, TBM_GETPOS_MSG, Some(WPARAM(0)), Some(LPARAM(0))).0
-                    as i32;
-            let p_out =
-                SendMessageW(self.sld_out, TBM_GETPOS_MSG, Some(WPARAM(0)), Some(LPARAM(0))).0
-                    as i32;
-            let moved_in = moved_hwnd == self.sld_in;
-            let (in_hns, out_hns) =
-                slider_permille_to_hns_range(clip.duration_hns, p_in, p_out, moved_in);
+
+            let p_in = SendMessageW(
+                ctrls.sld_in,
+                TBM_GETPOS_MSG,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as i32;
+            let p_out = SendMessageW(
+                ctrls.sld_out,
+                TBM_GETPOS_MSG,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as i32;
+            let moved_in = moved_hwnd == ctrls.sld_in;
+            let (in_hns, out_hns) = slider_permille_to_hns_range(dur, p_in, p_out, moved_in);
             self.set_range_controls_and_evaluate(in_hns, out_hns, true, true);
         }
     }
@@ -1035,7 +1270,7 @@ unsafe extern "system" fn trim_wnd_proc(
         if msg == WM_NCCREATE {
             let cs = lparam.0 as *const CREATESTRUCTW;
             if !cs.is_null() {
-                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<TrimWindowState>>;
+                let slot_ptr = (*cs).lpCreateParams as *mut Option<Box<TrimWindowUserData>>;
                 if !slot_ptr.is_null() {
                     let attached = attach_userdata_on_nccreate(&mut *slot_ptr, |val| {
                         SetLastError(WIN32_ERROR(0));
@@ -1051,21 +1286,30 @@ unsafe extern "system" fn trim_wnd_proc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowState;
+        let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowUserData;
         if msg == WM_NCDESTROY {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !state_ptr.is_null() {
-                let boxed = Box::from_raw(state_ptr);
-                let _ = boxed.event_tx.try_send(TrimUiEvent::WindowClosed);
-                boxed.wake.wake();
+            if !ud_ptr.is_null() {
+                let boxed = Box::from_raw(ud_ptr);
+                if boxed.fully_initialized.get() {
+                    let cancelled_job_id = boxed
+                        .state
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut st| st.active_trim_job_id.take());
+                    let _ = boxed.event_tx.try_send(TrimUiEvent::WindowClosed {
+                        cancelled_job_id,
+                    });
+                    boxed.wake.wake();
+                }
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        if state_ptr.is_null() {
+        if ud_ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let st = &mut *state_ptr;
+        let ud = &*ud_ptr;
 
         match msg {
             WM_DPICHANGED => {
@@ -1083,13 +1327,21 @@ unsafe extern "system" fn trim_wnd_proc(
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
-                st.apply_fonts_and_layout(hwnd, new_dpi);
+                ud.apply_fonts_and_layout(hwnd, new_dpi);
                 return LRESULT(0);
             }
             WM_HSCROLL => {
+                if ud.suppress_notifications.get() {
+                    return LRESULT(0);
+                }
                 let ctrl_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-                if ctrl_hwnd == st.sld_in || ctrl_hwnd == st.sld_out {
-                    st.on_slider_scrolled(ctrl_hwnd);
+                let is_slider = ud
+                    .state
+                    .try_borrow()
+                    .ok()
+                    .is_some_and(|st| ctrl_hwnd == st.ctrls.sld_in || ctrl_hwnd == st.ctrls.sld_out);
+                if is_slider {
+                    ud.on_slider_scrolled(ctrl_hwnd);
                     return LRESULT(0);
                 }
             }
@@ -1098,21 +1350,38 @@ unsafe extern "system" fn trim_wnd_proc(
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
                 if id == IDC_CLIP_COMBO && code == CBN_SELCHANGE {
-                    let sel = SendMessageW(st.cmb_clips, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-                    if sel >= 0 {
-                        st.load_selected_clip(sel as usize);
+                    if ud.suppress_notifications.get() {
+                        return LRESULT(0);
+                    }
+                    let cmb = ud
+                        .state
+                        .try_borrow()
+                        .ok()
+                        .map(|st| st.ctrls.cmb_clips)
+                        .unwrap_or_default();
+                    if !cmb.0.is_null() {
+                        let sel = SendMessageW(cmb, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+                        if sel >= 0 {
+                            ud.load_selected_clip(sel as usize);
+                        }
                     }
                     return LRESULT(0);
                 }
                 if (id == IDC_EDIT_IN || id == IDC_EDIT_OUT) && code == EN_CHANGE {
-                    st.on_edit_changed();
+                    if !ud.suppress_notifications.get() {
+                        ud.on_edit_changed();
+                    }
                     return LRESULT(0);
                 }
 
                 match id {
                     IDC_BTN_REFRESH_CLIPS => {
-                        let cur_path = st.current_clip.as_ref().map(|c| c.path.clone());
-                        st.reload_clip_list(cur_path.as_deref());
+                        let cur_path = ud
+                            .state
+                            .try_borrow()
+                            .ok()
+                            .and_then(|st| st.current_clip.as_ref().map(|c| c.path.clone()));
+                        ud.reload_clip_list(cur_path.as_deref());
                         return LRESULT(0);
                     }
                     IDC_BTN_LAST_15 | IDC_BTN_LAST_20 | IDC_BTN_LAST_30 | IDC_BTN_LAST_45
@@ -1124,66 +1393,92 @@ unsafe extern "system" fn trim_wnd_proc(
                             IDC_BTN_LAST_45 => 45,
                             _ => MAX_QUICK_GAMING_SECONDS,
                         };
-                        if let Some(dur) = st.current_clip.as_ref().map(|c| c.duration_hns) {
+                        let dur_opt = ud
+                            .state
+                            .try_borrow()
+                            .ok()
+                            .and_then(|st| st.current_clip.as_ref().map(|c| c.duration_hns));
+                        if let Some(dur) = dur_opt {
                             let (s, e) = apply_tail_preset(dur, secs);
-                            st.set_range_controls_and_evaluate(s, e, true, true);
+                            ud.set_range_controls_and_evaluate(s, e, true, true);
                         }
                         return LRESULT(0);
                     }
                     IDC_BTN_FIT_MAX => {
-                        if let TrimRangeStatus::NeedsShorterCut {
-                            suggested_in_hns,
-                            suggested_out_hns,
-                            ..
-                        } = st.evaluation
-                        {
-                            st.set_range_controls_and_evaluate(
+                        let fit_opt = ud.state.try_borrow().ok().and_then(|st| {
+                            if let TrimRangeStatus::NeedsShorterCut {
                                 suggested_in_hns,
                                 suggested_out_hns,
-                                true,
-                                true,
-                            );
+                                ..
+                            } = st.evaluation
+                            {
+                                Some((suggested_in_hns, suggested_out_hns))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((s, e)) = fit_opt {
+                            ud.set_range_controls_and_evaluate(s, e, true, true);
                         }
                         return LRESULT(0);
                     }
                     x if x == IDOK.0 as usize => {
-                        if !st.export_busy
-                            && let (
-                                Some(clip),
-                                TrimRangeStatus::Valid {
-                                    in_hns, out_hns, ..
-                                },
-                            ) = (&st.current_clip, &st.evaluation)
-                        {
-                            st.export_busy = true;
+                        let launch_opt = {
+                            let Ok(mut st) = ud.state.try_borrow_mut() else {
+                                return LRESULT(0);
+                            };
+                            if !st.export_busy
+                                && let (
+                                    Some(clip),
+                                    TrimRangeStatus::Valid {
+                                        in_hns, out_hns, ..
+                                    },
+                                ) = (&st.current_clip, &st.evaluation)
+                            {
+                                let job_id = next_export_job_id();
+                                let req = (job_id, clip.path.clone(), *in_hns, *out_hns, st.ctrls);
+                                st.export_busy = true;
+                                st.active_trim_job_id = Some(job_id);
+                                Some(req)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((job_id, source_path, in_hns, out_hns, ctrls)) = launch_opt {
                             set_hwnd_text(
-                                st.lbl_status_msg,
+                                ctrls.lbl_status_msg,
                                 "Trimming & compressing for Discord (< 9.5 MB)...",
                             );
-                            let _ = EnableWindow(st.btn_trim_copy, false);
-                            let _ = EnableWindow(st.btn_cancel_job, true);
-                            let _ = st.event_tx.try_send(TrimUiEvent::RequestTrim {
-                                source_path: clip.path.clone(),
-                                in_hns: *in_hns,
-                                out_hns: *out_hns,
+                            let _ = EnableWindow(ctrls.btn_trim_copy, false);
+                            let _ = EnableWindow(ctrls.btn_cancel_job, true);
+                            let _ = ud.event_tx.try_send(TrimUiEvent::RequestTrim {
+                                job_id,
+                                source_path,
+                                in_hns,
+                                out_hns,
                             });
-                            st.wake.wake();
+                            ud.wake.wake();
                         }
                         return LRESULT(0);
                     }
                     IDC_BTN_CANCEL_JOB => {
-                        if st.export_busy {
-                            set_hwnd_text(st.lbl_status_msg, "Cancelling active trim...");
-                            let _ = st.event_tx.try_send(TrimUiEvent::CancelTrim);
-                            st.wake.wake();
+                        let cancel_opt = ud.state.try_borrow().ok().and_then(|st| {
+                            if st.export_busy {
+                                st.active_trim_job_id.map(|jid| (jid, st.ctrls.lbl_status_msg))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((job_id, lbl_status)) = cancel_opt {
+                            set_hwnd_text(lbl_status, "Cancelling active trim...");
+                            let _ = ud.event_tx.try_send(TrimUiEvent::CancelTrim { job_id });
+                            ud.wake.wake();
                         }
                         return LRESULT(0);
                     }
                     x if x == IDCANCEL.0 as usize => {
-                        if st.export_busy {
-                            let _ = st.event_tx.try_send(TrimUiEvent::CancelTrim);
-                            st.wake.wake();
-                        }
+                        // DestroyWindow dispatches WM_NCDESTROY synchronously, emitting
+                        // `WindowClosed { cancelled_job_id }` for any active in-flight trim job!
                         let _ = DestroyWindow(hwnd);
                         return LRESULT(0);
                     }
@@ -1191,10 +1486,6 @@ unsafe extern "system" fn trim_wnd_proc(
                 }
             }
             WM_CLOSE => {
-                if st.export_busy {
-                    let _ = st.event_tx.try_send(TrimUiEvent::CancelTrim);
-                    st.wake.wake();
-                }
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
@@ -1218,261 +1509,281 @@ impl TrimWindow {
         wake: UiWakeHandle,
         visible: bool,
     ) -> Result<Self> {
-        unsafe {
-            let icc = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
-            };
-            let _ = InitCommonControlsEx(&icc);
+        Self::open_internal(output_root, preferred_clip, event_tx, wake, visible, None).0
+    }
 
-            let hinstance = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
-            let class_name = w!("FlashClipNativeTrimWindow");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(trim_wnd_proc),
-                hInstance: hinstance.into(),
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut core::ffi::c_void),
-                lpszClassName: class_name,
-                ..Default::default()
-            };
-            register_class_ignore_exists(&wc);
+    /// Test-support constructor injecting a deterministic child-control creation failure at `fail_at_child_idx`
+    /// (`0`-based) and returning `(Err(...), created_parent_hwnd)` to verify RAII `WindowCreationGuard`
+    /// destroys the parent `HWND` and frees `GWLP_USERDATA` cleanly.
+    pub fn open_with_fail_at_child_for_test(
+        output_root: PathBuf,
+        preferred_clip: Option<&Path>,
+        event_tx: Sender<TrimUiEvent>,
+        wake: UiWakeHandle,
+        fail_at_child_idx: usize,
+    ) -> (Result<Self>, HWND) {
+        Self::open_internal(
+            output_root,
+            preferred_clip,
+            event_tx,
+            wake,
+            false,
+            Some(fail_at_child_idx),
+        )
+    }
 
-            let mut init_slot: Option<Box<TrimWindowState>> = Some(Box::new(TrimWindowState {
-                event_tx,
-                wake,
-                output_root,
-                clips: Vec::new(),
-                current_clip: None,
-                evaluation: TrimRangeStatus::InvalidRange {
-                    reason: "Initializing...".to_string(),
-                },
-                syncing_controls: false,
-                export_busy: false,
-                font_normal: HFONT::default(),
-                font_bold: HFONT::default(),
-                grp_source: HWND::default(),
-                cmb_clips: HWND::default(),
-                btn_refresh: HWND::default(),
-                lbl_source_meta: HWND::default(),
-                grp_range: HWND::default(),
-                lbl_slider_in: HWND::default(),
-                sld_in: HWND::default(),
-                lbl_slider_out: HWND::default(),
-                sld_out: HWND::default(),
-                lbl_in_edit: HWND::default(),
-                edt_in: HWND::default(),
-                lbl_out_edit: HWND::default(),
-                edt_out: HWND::default(),
-                btn_last_15: HWND::default(),
-                btn_last_20: HWND::default(),
-                btn_last_30: HWND::default(),
-                btn_last_45: HWND::default(),
-                btn_last_60: HWND::default(),
-                btn_fit_max: HWND::default(),
-                grp_summary: HWND::default(),
-                lbl_plan_summary: HWND::default(),
-                lbl_status_msg: HWND::default(),
-                btn_trim_copy: HWND::default(),
-                btn_cancel_job: HWND::default(),
-                btn_close: HWND::default(),
-            }));
-            let slot_ptr: *mut Option<Box<TrimWindowState>> = &mut init_slot;
+    fn open_internal(
+        output_root: PathBuf,
+        preferred_clip: Option<&Path>,
+        event_tx: Sender<TrimUiEvent>,
+        wake: UiWakeHandle,
+        visible: bool,
+        fail_at_child_idx: Option<usize>,
+    ) -> (Result<Self>, HWND) {
+        let mut created_parent = HWND::default();
+        let res = (|| -> Result<Self> {
+            #[allow(clippy::field_reassign_with_default)]
+            unsafe {
+                let icc = INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
+                };
+                let _ = InitCommonControlsEx(&icc);
 
-            let style =
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class_name,
-                w!("FlashClip — Trim Clip for Discord (< 9.5 MB)"),
-                style,
-                140,
-                140,
-                576,
-                436,
-                None,
-                None,
-                Some(hinstance.into()),
-                Some(slot_ptr.cast()),
-            )
-            .context("CreateWindowExW for TrimWindow failed")?;
+                let hinstance = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
+                let class_name = w!("FlashClipNativeTrimWindow");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(trim_wnd_proc),
+                    hInstance: hinstance.into(),
+                    hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut core::ffi::c_void),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                register_class_ignore_exists(&wc);
 
-            if hwnd.0.is_null() {
-                return Err(anyhow!("CreateWindowExW returned null HWND for TrimWindow"));
-            }
+                let mut init_slot: Option<Box<TrimWindowUserData>> =
+                    Some(TrimWindowUserData::new(output_root, event_tx, wake));
+                let slot_ptr: *mut Option<Box<TrimWindowUserData>> = &mut init_slot;
 
-            let dpi = GetDpiForWindow(hwnd).max(96);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                140,
-                140,
-                scale_px(576, dpi),
-                scale_px(442, dpi),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-
-            let st_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowState;
-            if st_ptr.is_null() {
-                let _ = DestroyWindow(hwnd);
-                bail!("TrimWindow missing GWLP_USERDATA after creation");
-            }
-            let st = &mut *st_ptr;
-
-            let mk = |cls: PCWSTR, txt: PCWSTR, st_flags: WINDOW_STYLE, id: usize| -> Result<HWND> {
-                CreateWindowExW(
+                let style =
+                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+                let hwnd = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
-                    cls,
-                    txt,
-                    WS_CHILD | WS_VISIBLE | st_flags,
-                    0,
-                    0,
-                    10,
-                    10,
-                    Some(hwnd),
-                    Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                        id as *mut core::ffi::c_void,
-                    )),
-                    Some(hinstance.into()),
+                    class_name,
+                    w!("FlashClip — Trim Clip for Discord (< 9.5 MB)"),
+                    style,
+                    140,
+                    140,
+                    576,
+                    436,
                     None,
+                    None,
+                    Some(hinstance.into()),
+                    Some(slot_ptr.cast()),
                 )
-                .context("CreateWindowExW child control failed")
-            };
+                .context("CreateWindowExW for TrimWindow failed")?;
 
-            st.grp_source = mk(w!("BUTTON"), w!("Saved Local Clip"), WINDOW_STYLE(BS_GROUPBOX as u32), 0)?;
-            st.cmb_clips = mk(
-                w!("COMBOBOX"),
-                w!(""),
-                WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
-                IDC_CLIP_COMBO,
-            )?;
-            st.btn_refresh = mk(
-                w!("BUTTON"),
-                w!("Refresh"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_REFRESH_CLIPS,
-            )?;
-            st.lbl_source_meta = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
+                if hwnd.0.is_null() {
+                    return Err(anyhow!("CreateWindowExW returned null HWND for TrimWindow"));
+                }
+                created_parent = hwnd;
 
-            st.grp_range = mk(
-                w!("BUTTON"),
-                w!("Trim Selection Range (In / Out)"),
-                WINDOW_STYLE(BS_GROUPBOX as u32),
-                0,
-            )?;
-            st.lbl_slider_in = mk(w!("STATIC"), w!("Start:"), WINDOW_STYLE(0), 0)?;
-            st.sld_in = mk(
-                TRACKBAR_CLASSW,
-                w!(""),
-                WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
-                IDC_SLIDER_IN,
-            )?;
-            st.lbl_slider_out = mk(w!("STATIC"), w!("End:"), WINDOW_STYLE(0), 0)?;
-            st.sld_out = mk(
-                TRACKBAR_CLASSW,
-                w!(""),
-                WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
-                IDC_SLIDER_OUT,
-            )?;
+                // Immediately arm RAII `WindowCreationGuard`: any early `?` below destroys `hwnd`
+                // and synchronously runs `WM_NCDESTROY`, freeing `GWLP_USERDATA` with zero leak!
+                let hwnd_guard = WindowCreationGuard::new(hwnd);
 
-            for sld in [st.sld_in, st.sld_out] {
-                let _ = SendMessageW(sld, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(0)));
-                let _ = SendMessageW(
-                    sld,
-                    TBM_SETRANGEMAX,
-                    Some(WPARAM(1)),
-                    Some(LPARAM(SLIDER_MAX_PERMILLE as isize)),
+                let ud_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrimWindowUserData;
+                if ud_ptr.is_null() {
+                    bail!("TrimWindow missing GWLP_USERDATA after creation");
+                }
+                let ud = &*ud_ptr;
+
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    140,
+                    140,
+                    scale_px(576, dpi),
+                    scale_px(442, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+
+                let mut child_seq = 0usize;
+                let mut mk =
+                    |cls: PCWSTR, txt: PCWSTR, st_flags: WINDOW_STYLE, id: usize| -> Result<HWND> {
+                        let cur_idx = child_seq;
+                        child_seq += 1;
+                        if fail_at_child_idx == Some(cur_idx) {
+                            bail!("Injected TrimWindow child creation failure at index {cur_idx}");
+                        }
+                        CreateWindowExW(
+                            WINDOW_EX_STYLE(0),
+                            cls,
+                            txt,
+                            WS_CHILD | WS_VISIBLE | st_flags,
+                            0,
+                            0,
+                            10,
+                            10,
+                            Some(hwnd),
+                            Some(HMENU(id as *mut core::ffi::c_void)),
+                            Some(hinstance.into()),
+                            None,
+                        )
+                        .context("CreateWindowExW child control failed")
+                    };
+
+                let mut ctrls = TrimControls::default();
+                ctrls.grp_source =
+                    mk(w!("BUTTON"), w!("Saved Local Clip"), WINDOW_STYLE(BS_GROUPBOX as u32), 0)?;
+                ctrls.cmb_clips = mk(
+                    w!("COMBOBOX"),
+                    w!(""),
+                    WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32),
+                    IDC_CLIP_COMBO,
+                )?;
+                ctrls.btn_refresh = mk(
+                    w!("BUTTON"),
+                    w!("Refresh"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_REFRESH_CLIPS,
+                )?;
+                ctrls.lbl_source_meta = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
+
+                ctrls.grp_range = mk(
+                    w!("BUTTON"),
+                    w!("Trim Selection Range (In / Out)"),
+                    WINDOW_STYLE(BS_GROUPBOX as u32),
+                    0,
+                )?;
+                ctrls.lbl_slider_in = mk(w!("STATIC"), w!("Start:"), WINDOW_STYLE(0), 0)?;
+                ctrls.sld_in = mk(
+                    TRACKBAR_CLASSW,
+                    w!(""),
+                    WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
+                    IDC_SLIDER_IN,
+                )?;
+                ctrls.lbl_slider_out = mk(w!("STATIC"), w!("End:"), WINDOW_STYLE(0), 0)?;
+                ctrls.sld_out = mk(
+                    TRACKBAR_CLASSW,
+                    w!(""),
+                    WS_TABSTOP | WINDOW_STYLE(TBS_HORZ | TBS_AUTOTICKS),
+                    IDC_SLIDER_OUT,
+                )?;
+
+                for sld in [ctrls.sld_in, ctrls.sld_out] {
+                    let _ = SendMessageW(sld, TBM_SETRANGEMIN, Some(WPARAM(0)), Some(LPARAM(0)));
+                    let _ = SendMessageW(
+                        sld,
+                        TBM_SETRANGEMAX,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(SLIDER_MAX_PERMILLE as isize)),
+                    );
+                }
+
+                ctrls.lbl_in_edit = mk(w!("STATIC"), w!("In (MM:SS):"), WINDOW_STYLE(0), 0)?;
+                ctrls.edt_in = mk(
+                    w!("EDIT"),
+                    w!("0:00.0"),
+                    WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | 0x0080_0000),
+                    IDC_EDIT_IN,
+                )?;
+                ctrls.lbl_out_edit = mk(w!("STATIC"), w!("Out (MM:SS):"), WINDOW_STYLE(0), 0)?;
+                ctrls.edt_out = mk(
+                    w!("EDIT"),
+                    w!("0:20.0"),
+                    WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | 0x0080_0000),
+                    IDC_EDIT_OUT,
+                )?;
+                ctrls.btn_fit_max = mk(
+                    w!("BUTTON"),
+                    w!("Fit Max (60s)"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_FIT_MAX,
+                )?;
+
+                ctrls.btn_last_15 = mk(
+                    w!("BUTTON"),
+                    w!("Last 15s"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_LAST_15,
+                )?;
+                ctrls.btn_last_20 = mk(
+                    w!("BUTTON"),
+                    w!("Last 20s"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_LAST_20,
+                )?;
+                ctrls.btn_last_30 = mk(
+                    w!("BUTTON"),
+                    w!("Last 30s"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_LAST_30,
+                )?;
+                ctrls.btn_last_45 = mk(
+                    w!("BUTTON"),
+                    w!("Last 45s"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_LAST_45,
+                )?;
+                ctrls.btn_last_60 = mk(
+                    w!("BUTTON"),
+                    w!("Last 60s"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_LAST_60,
+                )?;
+
+                ctrls.grp_summary = mk(
+                    w!("BUTTON"),
+                    w!("Discord Quality & Size Budget"),
+                    WINDOW_STYLE(BS_GROUPBOX as u32),
+                    0,
+                )?;
+                ctrls.lbl_plan_summary = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_status_msg = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
+
+                ctrls.btn_trim_copy = mk(
+                    w!("BUTTON"),
+                    w!("Trim & Copy for Discord"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                    IDOK.0 as usize,
+                )?;
+                ctrls.btn_cancel_job = mk(
+                    w!("BUTTON"),
+                    w!("Cancel Trim"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDC_BTN_CANCEL_JOB,
+                )?;
+                ctrls.btn_close = mk(
+                    w!("BUTTON"),
+                    w!("Close (Esc)"),
+                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    IDCANCEL.0 as usize,
+                )?;
+
+                {
+                    let mut st = ud
+                        .state
+                        .try_borrow_mut()
+                        .map_err(|_| anyhow!("TrimWindow state unexpectedly borrowed"))?;
+                    st.ctrls = ctrls;
+                }
+
+                ud.apply_fonts_and_layout(hwnd, dpi);
+                ud.reload_clip_list(preferred_clip);
+                ud.fully_initialized.set(true);
+
+                if visible {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+
+                let disarmed = hwnd_guard.disarm();
+                Ok(Self { hwnd: disarmed })
             }
-
-            st.lbl_in_edit = mk(w!("STATIC"), w!("In (MM:SS):"), WINDOW_STYLE(0), 0)?;
-            st.edt_in = mk(
-                w!("EDIT"),
-                w!("0:00.0"),
-                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | 0x0080_0000), // WS_BORDER
-                IDC_EDIT_IN,
-            )?;
-            st.lbl_out_edit = mk(w!("STATIC"), w!("Out (MM:SS):"), WINDOW_STYLE(0), 0)?;
-            st.edt_out = mk(
-                w!("EDIT"),
-                w!("0:20.0"),
-                WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | 0x0080_0000), // WS_BORDER
-                IDC_EDIT_OUT,
-            )?;
-            st.btn_fit_max = mk(
-                w!("BUTTON"),
-                w!("Fit Max (60s)"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_FIT_MAX,
-            )?;
-
-            st.btn_last_15 = mk(
-                w!("BUTTON"),
-                w!("Last 15s"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_LAST_15,
-            )?;
-            st.btn_last_20 = mk(
-                w!("BUTTON"),
-                w!("Last 20s"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_LAST_20,
-            )?;
-            st.btn_last_30 = mk(
-                w!("BUTTON"),
-                w!("Last 30s"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_LAST_30,
-            )?;
-            st.btn_last_45 = mk(
-                w!("BUTTON"),
-                w!("Last 45s"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_LAST_45,
-            )?;
-            st.btn_last_60 = mk(
-                w!("BUTTON"),
-                w!("Last 60s"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_LAST_60,
-            )?;
-
-            st.grp_summary = mk(
-                w!("BUTTON"),
-                w!("Discord Quality & Size Budget"),
-                WINDOW_STYLE(BS_GROUPBOX as u32),
-                0,
-            )?;
-            st.lbl_plan_summary = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
-            st.lbl_status_msg = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
-
-            st.btn_trim_copy = mk(
-                w!("BUTTON"),
-                w!("Trim & Copy for Discord"),
-                WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                IDOK.0 as usize,
-            )?;
-            st.btn_cancel_job = mk(
-                w!("BUTTON"),
-                w!("Cancel Trim"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDC_BTN_CANCEL_JOB,
-            )?;
-            st.btn_close = mk(
-                w!("BUTTON"),
-                w!("Close (Esc)"),
-                WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                IDCANCEL.0 as usize,
-            )?;
-
-            st.apply_fonts_and_layout(hwnd, dpi);
-            st.reload_clip_list(preferred_clip);
-
-            if visible {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            }
-
-            Ok(Self { hwnd })
-        }
+        })();
+        (res, created_parent)
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -1485,6 +1796,7 @@ impl TrimWindow {
 
     pub fn focus(&self) {
         if self.is_alive() {
+            #[allow(clippy::field_reassign_with_default)]
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(self.hwnd);
@@ -1492,21 +1804,131 @@ impl TrimWindow {
         }
     }
 
-    pub fn notify_export_finished(&self, message: &str) {
+    pub fn edit_in_hwnd(&self) -> Option<HWND> {
         if !self.is_alive() {
-            return;
+            return None;
         }
         unsafe {
-            let st_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut TrimWindowState;
-            if !st_ptr.is_null() {
-                let st = &mut *st_ptr;
+            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
+            if ud_ptr.is_null() {
+                return None;
+            }
+            (*ud_ptr).state.try_borrow().ok().map(|st| st.ctrls.edt_in)
+        }
+    }
+
+    pub fn is_export_busy(&self) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        unsafe {
+            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
+            if ud_ptr.is_null() {
+                return false;
+            }
+            (*ud_ptr)
+                .state
+                .try_borrow()
+                .ok()
+                .is_some_and(|st| st.export_busy)
+        }
+    }
+
+    pub fn active_trim_job_id(&self) -> Option<u64> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
+            if ud_ptr.is_null() {
+                return None;
+            }
+            (*ud_ptr)
+                .state
+                .try_borrow()
+                .ok()
+                .and_then(|st| st.active_trim_job_id)
+        }
+    }
+
+    /// Programmatically starts a trim job on this `TrimWindow` (used by tests when no probed MP4 is loaded),
+    /// returning the allocated monotonic `job_id` and emitting `TrimUiEvent::RequestTrim`.
+    pub fn begin_trim_job_for_test(
+        &self,
+        source_path: PathBuf,
+        in_hns: i64,
+        out_hns: i64,
+    ) -> Option<u64> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
+            if ud_ptr.is_null() {
+                return None;
+            }
+            let ud = &*ud_ptr;
+            let (job_id, ctrls) = {
+                let mut st = ud.state.try_borrow_mut().ok()?;
+                if st.export_busy {
+                    return None;
+                }
+                let jid = next_export_job_id();
+                st.export_busy = true;
+                st.active_trim_job_id = Some(jid);
+                (jid, st.ctrls)
+            };
+            set_hwnd_text(
+                ctrls.lbl_status_msg,
+                "Trimming & compressing for Discord (< 9.5 MB)...",
+            );
+            let _ = EnableWindow(ctrls.btn_trim_copy, false);
+            let _ = EnableWindow(ctrls.btn_cancel_job, true);
+            let _ = ud.event_tx.try_send(TrimUiEvent::RequestTrim {
+                job_id,
+                source_path,
+                in_hns,
+                out_hns,
+            });
+            ud.wake.wake();
+            Some(job_id)
+        }
+    }
+
+    /// Updates `TrimWindow` ONLY if `job_id` matches its active in-flight trim job (`active_trim_job_id == Some(job_id)`).
+    /// Returns `true` if `job_id` matched and cleared `export_busy`; returns `false` (leaving `export_busy` and
+    /// `active_trim_job_id` untouched!) if `job_id` belonged to an unrelated rejected/completed `F8` or `Alt+F10` save.
+    pub fn notify_job_finished(&self, job_id: u64, message: &str) -> bool {
+        if !self.is_alive() {
+            return false;
+        }
+        unsafe {
+            let ud_ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const TrimWindowUserData;
+            if ud_ptr.is_null() {
+                return false;
+            }
+            let ud = &*ud_ptr;
+            let matched = {
+                let Ok(mut st) = ud.state.try_borrow_mut() else {
+                    return false;
+                };
+                if st.active_trim_job_id != Some(job_id) {
+                    return false;
+                }
                 st.export_busy = false;
-                set_hwnd_text(st.lbl_status_msg, message);
+                st.active_trim_job_id = None;
                 let can_trim = matches!(st.evaluation, TrimRangeStatus::Valid { .. });
                 let can_fit = matches!(st.evaluation, TrimRangeStatus::NeedsShorterCut { .. });
-                let _ = EnableWindow(st.btn_trim_copy, can_trim);
-                let _ = EnableWindow(st.btn_fit_max, can_fit);
-                let _ = EnableWindow(st.btn_cancel_job, false);
+                Some((st.ctrls, can_trim, can_fit))
+            };
+            if let Some((ctrls, can_trim, can_fit)) = matched {
+                set_hwnd_text(ctrls.lbl_status_msg, message);
+                let _ = EnableWindow(ctrls.btn_trim_copy, can_trim);
+                let _ = EnableWindow(ctrls.btn_fit_max, can_fit);
+                let _ = EnableWindow(ctrls.btn_cancel_job, false);
+                true
+            } else {
+                false
             }
         }
     }
@@ -1515,6 +1937,7 @@ impl TrimWindow {
 impl Drop for TrimWindow {
     fn drop(&mut self) {
         if self.is_alive() {
+            #[allow(clippy::field_reassign_with_default)]
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }

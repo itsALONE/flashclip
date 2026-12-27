@@ -30,6 +30,14 @@ pub const DEFAULT_SINGLE_INSTANCE_MUTEX: &str = r"Local\FlashClip_SessionInstanc
 pub const MAX_RUN_COMMAND_UTF16_LEN: usize = 2047;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryRunEntry {
+    Missing,
+    OwnedString(String),
+    ForeignString(String),
+    ForeignNonString(REG_VALUE_TYPE),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupSyncOutcome {
     /// Wrote or updated `"\"<exe>\" --tray"` (including moved portable EXE path updates) and verified via read-back.
     EnabledVerified { command: String, updated_moved_exe: bool },
@@ -115,8 +123,15 @@ impl Drop for RegKeyGuard {
     }
 }
 
-/// Reads an optional `REG_SZ` string value from `HKCU\<subkey_path>\<value_name>`.
-pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<String>> {
+/// Inspects `HKCU\<subkey_path>\<value_name>` with strict `REG_VALUE_TYPE` checking:
+/// - Any non-`REG_SZ` value (`REG_DWORD`, `REG_BINARY`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`, etc.) is classified
+///   strictly as `RegistryRunEntry::ForeignNonString(val_type)` and NEVER coerced to an empty string!
+/// - Only a `REG_SZ` value matching `is_owned_startup_command(..., expected_exe_stem)` is classified as `OwnedString`.
+pub fn inspect_hkcu_run_entry(
+    subkey_path: &str,
+    value_name: &str,
+    expected_exe_stem: &str,
+) -> Result<RegistryRunEntry> {
     unsafe {
         let subkey_h = HSTRING::from(subkey_path);
         let mut hkey = HKEY::default();
@@ -128,10 +143,13 @@ pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<
             &mut hkey,
         );
         if open_rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+            return Ok(RegistryRunEntry::Missing);
         }
         if open_rc != ERROR_SUCCESS {
-            bail!("RegOpenKeyExW failed for HKCU\\{subkey_path} (win32={})", open_rc.0);
+            bail!(
+                "RegOpenKeyExW failed for HKCU\\{subkey_path} (win32={})",
+                open_rc.0
+            );
         }
         let _guard = RegKeyGuard(hkey);
 
@@ -147,7 +165,7 @@ pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<
             Some(&mut byte_len),
         );
         if query_len_rc == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
+            return Ok(RegistryRunEntry::Missing);
         }
         if query_len_rc != ERROR_SUCCESS {
             bail!(
@@ -156,8 +174,13 @@ pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<
                 query_len_rc.0
             );
         }
-        if val_type != REG_SZ || byte_len == 0 {
-            return Ok(Some(String::new()));
+
+        // Strict type check: NEVER coerce non-REG_SZ values to `""`!
+        if val_type != REG_SZ {
+            return Ok(RegistryRunEntry::ForeignNonString(val_type));
+        }
+        if byte_len == 0 {
+            return Ok(RegistryRunEntry::ForeignString(String::new()));
         }
 
         let u16_cap = (byte_len as usize).div_ceil(2) + 1;
@@ -178,10 +201,36 @@ pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<
                 read_rc.0
             );
         }
+        if val_type != REG_SZ {
+            return Ok(RegistryRunEntry::ForeignNonString(val_type));
+        }
+
         let read_u16 = (actual_bytes as usize) / 2;
         let slice = &buf[..read_u16.min(buf.len())];
         let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        Ok(Some(String::from_utf16_lossy(&slice[..end])))
+        let text = String::from_utf16_lossy(&slice[..end]);
+
+        if is_owned_startup_command(&text, expected_exe_stem) {
+            Ok(RegistryRunEntry::OwnedString(text))
+        } else {
+            Ok(RegistryRunEntry::ForeignString(text))
+        }
+    }
+}
+
+/// Reads an optional `REG_SZ` string value from `HKCU\<subkey_path>\<value_name>`,
+/// returning an explicit error if a non-`REG_SZ` value exists.
+pub fn read_hkcu_sz_value(subkey_path: &str, value_name: &str) -> Result<Option<String>> {
+    match inspect_hkcu_run_entry(subkey_path, value_name, FLASHCLIP_EXE_STEM)? {
+        RegistryRunEntry::Missing => Ok(None),
+        RegistryRunEntry::OwnedString(s) | RegistryRunEntry::ForeignString(s) => Ok(Some(s)),
+        RegistryRunEntry::ForeignNonString(vt) => {
+            bail!(
+                "Registry value '{}' has non-REG_SZ type ({})",
+                value_name,
+                vt.0
+            )
+        }
     }
 }
 
@@ -215,14 +264,22 @@ pub fn sync_startup_registration_in_subkey(
     exe_path: &Path,
     expected_exe_stem: &str,
 ) -> Result<StartupSyncOutcome> {
-    let existing = read_hkcu_sz_value(subkey_path, value_name)?;
+    let existing_entry = inspect_hkcu_run_entry(subkey_path, value_name, expected_exe_stem)?;
 
     if !enabled {
-        let Some(cur_val) = existing else {
-            return Ok(StartupSyncOutcome::DisabledNotPresent);
-        };
-        if !cur_val.trim().is_empty() && !is_owned_startup_command(&cur_val, expected_exe_stem) {
-            return Ok(StartupSyncOutcome::SkippedForeignValue { existing: cur_val });
+        match existing_entry {
+            RegistryRunEntry::Missing => return Ok(StartupSyncOutcome::DisabledNotPresent),
+            RegistryRunEntry::ForeignString(existing) => {
+                return Ok(StartupSyncOutcome::SkippedForeignValue { existing });
+            }
+            RegistryRunEntry::ForeignNonString(vt) => {
+                bail!(
+                    "Refusing to delete foreign non-REG_SZ registry value '{}' (type={})",
+                    value_name,
+                    vt.0
+                );
+            }
+            RegistryRunEntry::OwnedString(_) => {}
         }
 
         unsafe {
@@ -259,23 +316,27 @@ pub fn sync_startup_registration_in_subkey(
     }
 
     let desired_cmd = format_startup_run_command(exe_path)?;
-    let mut updated_moved_exe = false;
-
-    if let Some(ref cur_val) = existing
-        && !cur_val.trim().is_empty()
-    {
-        if !is_owned_startup_command(cur_val, expected_exe_stem) {
-            return Ok(StartupSyncOutcome::SkippedForeignValue {
-                existing: cur_val.clone(),
-            });
+    let updated_moved_exe = match existing_entry {
+        RegistryRunEntry::Missing => false,
+        RegistryRunEntry::ForeignString(existing) => {
+            return Ok(StartupSyncOutcome::SkippedForeignValue { existing });
         }
-        if cur_val == &desired_cmd {
-            return Ok(StartupSyncOutcome::AlreadyUpToDate {
-                command: desired_cmd,
-            });
+        RegistryRunEntry::ForeignNonString(vt) => {
+            bail!(
+                "Refusing to overwrite foreign non-REG_SZ registry value '{}' (type={})",
+                value_name,
+                vt.0
+            );
         }
-        updated_moved_exe = true;
-    }
+        RegistryRunEntry::OwnedString(cur_val) => {
+            if cur_val == desired_cmd {
+                return Ok(StartupSyncOutcome::AlreadyUpToDate {
+                    command: desired_cmd,
+                });
+            }
+            true
+        }
+    };
 
     unsafe {
         let subkey_h = HSTRING::from(subkey_path);
@@ -314,21 +375,20 @@ pub fn sync_startup_registration_in_subkey(
         }
     }
 
-    // Read back registration immediately to certify persistence!
-    let read_back = read_hkcu_sz_value(subkey_path, value_name)?
-        .context("Startup registry read-back returned missing value after write")?;
-    if read_back != desired_cmd {
-        bail!(
-            "Startup registry read-back mismatch: wrote '{}', read '{}'",
+    // Read back registration immediately via strict typed probe to certify persistence!
+    match inspect_hkcu_run_entry(subkey_path, value_name, expected_exe_stem)? {
+        RegistryRunEntry::OwnedString(read_back) if read_back == desired_cmd => {
+            Ok(StartupSyncOutcome::EnabledVerified {
+                command: desired_cmd,
+                updated_moved_exe,
+            })
+        }
+        other => bail!(
+            "Startup registry read-back verification failed: wrote '{}', read {:?}",
             desired_cmd,
-            read_back
-        );
+            other
+        ),
     }
-
-    Ok(StartupSyncOutcome::EnabledVerified {
-        command: desired_cmd,
-        updated_moved_exe,
-    })
 }
 
 /// Removes an isolated test subkey under `HKCU` (used strictly by automated tests).
@@ -409,18 +469,22 @@ pub enum IdleTransition {
     ExitIdlePause,
 }
 
-/// Evaluates optional idle auto-pause (`idle_minutes > 0`) with strict controller/gamepad veto:
+/// Evaluates optional idle auto-pause (`idle_minutes > 0`) with strict controller/gamepad veto
+/// AND sticky `RuntimePhase::Faulted` protection:
+/// - Never enters or exits idle auto-pause while `is_faulted == true` (preserving `Faulted` and `recovery_attempt`
+///   until explicit user action).
 /// - Never triggers or overrides `hard_paused` (`manual_paused || session_locked || system_suspended`).
-/// - Whenever an eligible game is active (`eligible_game_active == true`), idle timeout is vetoed to protect
+/// - Whenever an eligible game is actively running (`eligible_game_active == true`), idle timeout is vetoed to protect
 ///   gamepad/controller play (where `GetLastInputInfo` may not advance), and any active `idle_paused` state wakes immediately.
-pub fn evaluate_idle_auto_pause(
+pub fn evaluate_idle_auto_pause_for_phase(
     idle_minutes: u32,
     idle_elapsed_ms: u32,
     currently_idle_paused: bool,
     hard_paused: bool,
+    is_faulted: bool,
     eligible_game_active: bool,
 ) -> IdleTransition {
-    if hard_paused {
+    if is_faulted || hard_paused {
         return IdleTransition::NoChange;
     }
     if idle_minutes == 0 {
@@ -449,4 +513,21 @@ pub fn evaluate_idle_auto_pause(
     } else {
         IdleTransition::NoChange
     }
+}
+
+pub fn evaluate_idle_auto_pause(
+    idle_minutes: u32,
+    idle_elapsed_ms: u32,
+    currently_idle_paused: bool,
+    hard_paused: bool,
+    eligible_game_active: bool,
+) -> IdleTransition {
+    evaluate_idle_auto_pause_for_phase(
+        idle_minutes,
+        idle_elapsed_ms,
+        currently_idle_paused,
+        hard_paused,
+        false,
+        eligible_game_active,
+    )
 }

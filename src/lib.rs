@@ -60,7 +60,9 @@ use crate::runtime::{
     SupervisorCmd, UiEvent, WinRtThreadGuard,
 };
 use crate::save::{SaveJob, SaveWorker, TrimExportJob, execute_save_job};
-use crate::startup::{IdleTransition, evaluate_idle_auto_pause, query_system_idle_ms};
+use crate::startup::{
+    IdleTransition, evaluate_idle_auto_pause_for_phase, query_system_idle_ms,
+};
 use crate::timeline::{EpochTimeline, VideoTickDecision, qpc_now_hns};
 use crate::transcoder::DiscordTranscodePlan;
 
@@ -694,8 +696,13 @@ pub fn reconcile_foreground_game_poll(
         }
         let cand_opt = match sample {
             ForegroundFocusSample::EligibleGame(w) => Some(w),
-            ForegroundFocusSample::TransientShellOrSelf
-            | ForegroundFocusSample::NonGameDesktopApp => None,
+            ForegroundFocusSample::TransientShellOrSelf => None,
+            ForegroundFocusSample::NonGameDesktopApp => {
+                if active_pipeline_monitor.is_none() {
+                    *active_game_identity = None;
+                }
+                None
+            }
         };
         if let Some(accepted) =
             game_tracker.observe_candidate_for_active_game(cand_opt, configured_game_exes, now)
@@ -749,12 +756,16 @@ pub fn reconcile_foreground_game_poll(
             // Ignore tray menu / taskbar click completely!
         }
         ForegroundFocusSample::NonGameDesktopApp => {
+            let had_active_game = active_game_identity.take().is_some();
             if active_pipeline_monitor.is_some() {
                 let mut rb = ring_buffer.lock();
                 if !rb.current_game_name().eq_ignore_ascii_case("Desktop") {
                     rb.set_current_game_name("Desktop");
                     decision.request_keyframe = true;
                 }
+            }
+            if had_active_game && audio_mode == AudioMode::GameOnly && !is_hard_paused {
+                decision.rebuild_epoch = true;
             }
         }
         ForegroundFocusSample::EligibleGame(fg_win) => {
@@ -821,6 +832,63 @@ pub fn reconcile_foreground_game_poll(
     }
 
     decision
+}
+
+/// Determines whether an active, verified, live eligible game is currently vetoing desktop idle auto-pause
+/// (Gamepad / controller play veto). Clears stale `active_game_identity` if the game process exited,
+/// and never vetoes desktop idle pause when focus has already left the game (`frozen_unfocused_game` or `in_focus_grace`).
+pub fn is_eligible_game_vetoing_idle<F>(
+    active_game_identity: &mut Option<GameIdentity>,
+    accepted_game: Option<&EligibleGameWindow>,
+    frozen_unfocused_game: &Option<String>,
+    in_focus_grace: bool,
+    mut is_alive: F,
+) -> bool
+where
+    F: FnMut(u32, u64) -> bool,
+{
+    if frozen_unfocused_game.is_some() || in_focus_grace {
+        return false;
+    }
+    if let Some(ref id) = *active_game_identity {
+        if id.is_verified() && is_alive(id.pid, id.create_time_100ns) {
+            return true;
+        }
+        *active_game_identity = None;
+        return false;
+    }
+    if let Some(acc) = accepted_game {
+        return acc.is_verified() && is_alive(acc.pid, acc.create_time_100ns);
+    }
+    false
+}
+
+/// Rotates the supervisor's active epoch and `privacy_revision` on an audio/microphone privacy boundary change
+/// (such as a Windows default microphone switch while `mic_enabled` is active), purging pre-switch buffered
+/// history from `ring_buffer` and notifying the UI via `UiEvent::PrivacyBoundaryReset`.
+pub fn apply_privacy_boundary_epoch_reset(
+    epoch: &mut u64,
+    active_privacy_revision: &mut u64,
+    privacy_gate: &PrivacyClipboardGate,
+    ring_buffer: &Mutex<ReplayRingBuffer>,
+    audio_pkt_rx: &Receiver<AudioPacketMsg>,
+    ui_tx: &Sender<UiEvent>,
+    wake: Option<&UiWakeHandle>,
+) {
+    *active_privacy_revision = privacy_gate.advance_past(*active_privacy_revision);
+    *epoch = epoch.wrapping_add(1);
+    while audio_pkt_rx.try_recv().is_ok() {}
+    ring_buffer.lock().start_new_epoch_with_privacy(
+        *epoch,
+        *active_privacy_revision,
+        None,
+        None,
+        "Desktop",
+    );
+    let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
+    if let Some(w) = wake {
+        w.wake();
+    }
 }
 
 /// Computes the explicit idle/waiting audio route label when no capture pipeline is active.
@@ -918,7 +986,7 @@ fn run_supervisor_loop(
 
                     let old_mode = cfg.monitor_mode;
                     let restart_needed = capture_contract_changed(&cfg, &new_cfg);
-                    let privacy_route_changed = !cfg.audio_privacy_route_matches(&new_cfg);
+                    let privacy_route_changed = cfg.requires_audio_privacy_flush(&new_cfg);
                     let mix_params_changed = (cfg.system_gain - new_cfg.system_gain).abs() > 1e-5
                         || (cfg.mic_gain - new_cfg.mic_gain).abs() > 1e-5
                         || cfg.mic_muted != new_cfg.mic_muted;
@@ -1002,6 +1070,10 @@ fn run_supervisor_loop(
                             None,
                             "Desktop",
                         );
+                        let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
                     } else if mix_params_changed {
                         audio_ctrl.send(AudioWorkerCmd::UpdateMixParams {
                             system_gain: cfg.system_gain,
@@ -1019,7 +1091,7 @@ fn run_supervisor_loop(
                         }
                     }
 
-                    if restart_needed || was_faulted {
+                    if restart_needed || privacy_route_changed || was_faulted {
                         reset_phase_for_retry(
                             &mut current_phase,
                             &mut recovery_attempt,
@@ -1055,30 +1127,35 @@ fn run_supervisor_loop(
                         PauseReason::SystemSuspended => system_suspended = true,
                         _ => manual_paused = true,
                     }
-                    // Privacy rule: lock, suspend, or manual pause closes capture resources;
-                    // lock & suspend also synchronously bump epoch + privacy_revision and purge private RAM history!
+                    // Privacy rule (UPGRADE_PLAN.md §2.2 line 97): lock, suspend, AND manual privacy pause
+                    // immediately close capture resources, bump epoch + `privacy_revision`, cancel active exports,
+                    // and purge buffered private RAM history!
                     if let Some(p) = pipeline_opt.take() {
                         p.retire();
                     }
                     epoch_health_opt = None;
                     audio_ctrl.send(AudioWorkerCmd::StopStream);
                     frozen_unfocused_game = None;
-                    if session_locked || system_suspended {
-                        active_privacy_revision =
-                            privacy_gate.advance_past(active_privacy_revision);
-                        epoch = epoch.wrapping_add(1);
-                        let _ = audio_ctrl.drain_control_events();
-                        while audio_pkt_rx.try_recv().is_ok() {}
-                        save_worker.request_cancel_active();
-                        ring_buffer.lock().start_new_epoch_with_privacy(
+                    active_privacy_revision =
+                        privacy_gate.advance_past(active_privacy_revision);
+                    epoch = epoch.wrapping_add(1);
+                    let _ = audio_ctrl.drain_control_events();
+                    while audio_pkt_rx.try_recv().is_ok() {}
+                    save_worker.request_cancel_active();
+                    {
+                        let mut rb = ring_buffer.lock();
+                        rb.start_new_epoch_with_privacy(
                             epoch,
                             active_privacy_revision,
                             None,
                             None,
                             "Desktop",
                         );
-                    } else {
-                        ring_buffer.lock().set_paused(true);
+                        rb.set_paused(true);
+                    }
+                    let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
+                    if let Some(ref w) = wake {
+                        w.wake();
                     }
                     current_phase = RuntimePhase::Paused(if session_locked {
                         PauseReason::SessionLocked
@@ -1163,36 +1240,96 @@ fn run_supervisor_loop(
                     }
                 }
                 SupervisorCmd::SetMicMuted(muted) => {
+                    let tightened = !cfg.mic_muted && muted;
                     cfg.mic_muted = muted;
                     audio_ctrl.send(AudioWorkerCmd::UpdateMixParams {
                         system_gain: cfg.system_gain,
                         mic_gain: cfg.mic_gain,
                         mic_muted: muted,
                     });
+                    if tightened {
+                        // Muting the microphone (`false -> true`) tightens privacy: bump `privacy_revision`,
+                        // flush pre-mute buffered audio in FIFO order, and restart a clean epoch before any save!
+                        active_privacy_revision =
+                            privacy_gate.advance_past(active_privacy_revision);
+                        epoch = epoch.wrapping_add(1);
+                        if let Some(p) = pipeline_opt.take() {
+                            p.retire();
+                        }
+                        epoch_health_opt = None;
+                        effective_audio_route = idle_audio_route_for_mode(
+                            cfg.audio_mode,
+                            game_tracker.pinned_exe_stem(),
+                        );
+                        effective_mic_status = if cfg.audio_mode.has_audio() && cfg.mic_enabled {
+                            EffectiveMicStatus::Initializing
+                        } else {
+                            EffectiveMicStatus::Off
+                        };
+                        audio_ctrl.send(AudioWorkerCmd::StopStream);
+                        let _ = audio_ctrl.drain_control_events();
+                        while audio_pkt_rx.try_recv().is_ok() {}
+                        save_worker.request_cancel_active();
+                        frozen_unfocused_game = None;
+                        ring_buffer.lock().start_new_epoch_with_privacy(
+                            epoch,
+                            active_privacy_revision,
+                            None,
+                            None,
+                            "Desktop",
+                        );
+                        let _ = ui_tx.try_send(UiEvent::PrivacyBoundaryReset);
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
+                        if !manual_paused && !session_locked && !system_suspended && !idle_paused {
+                            force_rebuild = true;
+                        }
+                    }
                 }
                 SupervisorCmd::CancelActiveSave => {
                     save_worker.request_cancel_active();
                 }
+                SupervisorCmd::CancelJob { job_id } => {
+                    save_worker.request_cancel_job(job_id);
+                }
                 SupervisorCmd::SubmitTrim {
+                    job_id,
                     source_path,
                     trim_start_hns,
                     trim_end_hns,
                     clipboard_seq,
                     privacy_revision,
                 } => {
-                    if save_worker.is_busy() {
-                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                    if session_locked || system_suspended {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedEmpty {
+                            job_id,
+                            kind: SaveKind::TrimDiscord,
+                            reason: "Trim rejected while workstation is locked or suspended"
+                                .to_string(),
+                        });
                         if let Some(ref w) = wake {
                             w.wake();
                         }
                         continue;
                     }
-                    let pending_privacy_tightening =
-                        privacy_gate.current_revision() > active_privacy_revision;
-                    let effective_trim_privacy_rev = if pending_privacy_tightening {
-                        0
-                    } else {
+                    if save_worker.is_busy() {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy {
+                            job_id,
+                            kind: SaveKind::TrimDiscord,
+                        });
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
+                        continue;
+                    }
+                    let effective_trim_privacy_rev = if privacy_revision != 0
+                        && privacy_revision == active_privacy_revision
+                        && active_privacy_revision == privacy_gate.current_revision()
+                    {
                         privacy_revision
+                    } else {
+                        0
                     };
                     let allow_chime =
                         cfg.play_sound && !effective_audio_route.would_capture_own_chime();
@@ -1206,21 +1343,37 @@ fn run_supervisor_loop(
                         clipboard_seq,
                         play_chime_on_success: allow_chime,
                     };
-                    if !save_worker.try_submit_trim(trim_job) {
-                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                    if !save_worker.try_submit_trim_with_id(job_id, trim_job) {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy {
+                            job_id,
+                            kind: SaveKind::TrimDiscord,
+                        });
                     }
                     if let Some(ref w) = wake {
                         w.wake();
                     }
                 }
                 SupervisorCmd::Save {
+                    job_id,
                     kind,
                     pressed_qpc_hns,
                     clipboard_seq,
                     privacy_revision,
                 } => {
+                    if manual_paused || session_locked || system_suspended {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedEmpty {
+                            job_id,
+                            kind,
+                            reason: "Capture is paused (replay history cleared for privacy)"
+                                .to_string(),
+                        });
+                        if let Some(ref w) = wake {
+                            w.wake();
+                        }
+                        continue;
+                    }
                     if save_worker.is_busy() {
-                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy { job_id, kind });
                         if let Some(ref w) = wake {
                             w.wake();
                         }
@@ -1256,9 +1409,11 @@ fn run_supervisor_loop(
                     };
 
                     let Some(snapshot) = snap_opt else {
-                        let _ = ui_tx.try_send(UiEvent::SaveRejectedEmpty(
-                            "No IDR keyframe replay buffered yet".to_string(),
-                        ));
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedEmpty {
+                            job_id,
+                            kind,
+                            reason: "No IDR keyframe replay buffered yet".to_string(),
+                        });
                         if let Some(ref w) = wake {
                             w.wake();
                         }
@@ -1285,8 +1440,8 @@ fn run_supervisor_loop(
                         play_chime_on_success: allow_chime,
                     };
 
-                    if !save_worker.try_submit(job) {
-                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy);
+                    if !save_worker.try_submit_with_id(job_id, job) {
+                        let _ = ui_tx.try_send(UiEvent::SaveRejectedBusy { job_id, kind });
                     }
                     if let Some(ref w) = wake {
                         w.wake();
@@ -1350,6 +1505,32 @@ fn run_supervisor_loop(
                 } => {
                     if ev_ep == epoch {
                         effective_mic_status = status;
+                    }
+                }
+                AudioControlEvent::PrivacyRouteChanged {
+                    epoch: ev_ep,
+                    reason,
+                } => {
+                    if ev_ep == epoch {
+                        log::info!(
+                            "Audio privacy boundary changed ({reason}); bumping privacy revision and rotating epoch"
+                        );
+                        if let Some(p) = pipeline_opt.take() {
+                            p.retire();
+                        }
+                        epoch_health_opt = None;
+                        audio_ctrl.send(AudioWorkerCmd::StopStream);
+                        save_worker.request_cancel_active();
+                        apply_privacy_boundary_epoch_reset(
+                            &mut epoch,
+                            &mut active_privacy_revision,
+                            &privacy_gate,
+                            &ring_buffer,
+                            &audio_pkt_rx,
+                            &ui_tx,
+                            wake.as_ref(),
+                        );
+                        force_rebuild = true;
                     }
                 }
                 AudioControlEvent::RouteInvalidated {
@@ -1482,23 +1663,33 @@ fn run_supervisor_loop(
             }
         }
 
-        // 5b. Periodic 1-second optional idle auto-pause check (wrap-safe `GetLastInputInfo`, vetoed by eligible game for controller play):
+        // 5b. Periodic 1-second optional idle auto-pause check (wrap-safe `GetLastInputInfo`, vetoed ONLY by active live game; NEVER overwrites `Faulted`):
         if last_idle_check.elapsed() >= Duration::from_secs(1) {
             last_idle_check = Instant::now();
             let hard_paused = manual_paused || session_locked || system_suspended;
-            let eligible_game_active = active_game_identity.is_some()
-                || game_tracker.accepted_game().is_some()
-                || frozen_unfocused_game.is_some();
+            let is_faulted = matches!(current_phase, RuntimePhase::Faulted(_));
+            let in_focus_grace = pipeline_opt
+                .as_ref()
+                .is_some_and(|p| p.focus_grace_started.is_some());
+            let eligible_game_active = is_eligible_game_vetoing_idle(
+                &mut active_game_identity,
+                game_tracker.accepted_game(),
+                &frozen_unfocused_game,
+                in_focus_grace,
+                is_process_still_alive_with_creation_time,
+            );
             if let Some(idle_ms) = query_system_idle_ms() {
-                match evaluate_idle_auto_pause(
+                match evaluate_idle_auto_pause_for_phase(
                     cfg.idle_minutes,
                     idle_ms,
                     idle_paused,
                     hard_paused,
+                    is_faulted,
                     eligible_game_active,
                 ) {
                     IdleTransition::EnterIdlePause => {
                         idle_paused = true;
+                        frozen_unfocused_game = None;
                         if let Some(p) = pipeline_opt.take() {
                             p.retire();
                         }
@@ -1509,15 +1700,11 @@ fn run_supervisor_loop(
                     }
                     IdleTransition::ExitIdlePause => {
                         idle_paused = false;
-                        if !hard_paused {
+                        if !hard_paused && !matches!(current_phase, RuntimePhase::Faulted(_)) {
                             ring_buffer.lock().set_paused(false);
-                            reset_phase_for_retry(
-                                &mut current_phase,
-                                &mut recovery_attempt,
-                                &mut retry_after,
-                                &mut last_error,
-                            );
-                            current_phase = RuntimePhase::Starting;
+                            if matches!(current_phase, RuntimePhase::Paused(_)) {
+                                current_phase = RuntimePhase::Starting;
+                            }
                             force_rebuild = true;
                         }
                     }

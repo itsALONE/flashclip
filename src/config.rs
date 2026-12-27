@@ -407,7 +407,15 @@ impl FlashClipConfig {
         } else {
             let mut cfg: Self = toml::from_str(raw).context("Failed parsing v2 config fields")?;
             cfg.schema_version = CONFIG_SCHEMA_VERSION;
-            let notices = cfg.validate_and_normalize()?;
+            let mut notices = cfg.validate_and_normalize()?;
+            if cfg.has_non_persistent_specific_monitor() {
+                cfg.monitor_mode = MonitorMode::Primary;
+                cfg.monitor_device_path.clear();
+                notices.push(
+                    "Ignored non-persistent GDI display identifier in config.toml; fell back to Primary monitor."
+                        .to_string(),
+                );
+            }
             Ok((
                 cfg,
                 ConfigLoadReport {
@@ -577,10 +585,8 @@ impl FlashClipConfig {
         }
     }
 
-    /// Returns `true` when the active audio capture/privacy route (system `audio_mode`, `mic_enabled`,
+    /// Returns `true` when the hardware audio capture/privacy route (system `audio_mode`, `mic_enabled`,
     /// and selected `mic_endpoint_id` when enabled) is identical between `self` and `other`.
-    /// Whenever this returns `false`, the supervisor bumps `PrivacyClipboardGate`, closes old audio clients,
-    /// purges queued PCM/AAC, and starts a clean replay epoch waiting for a fresh IDR.
     pub fn audio_privacy_route_matches(&self, other: &Self) -> bool {
         if self.audio_mode != other.audio_mode {
             return false;
@@ -601,13 +607,77 @@ impl FlashClipConfig {
         true
     }
 
+    /// Returns `true` whenever transitioning from `self` to `next` changes the audio/mic capture route
+    /// OR tightens microphone privacy by muting an unmuted microphone (`mic_muted: false -> true`).
+    /// When `true`, the supervisor MUST bump `PrivacyClipboardGate`, synchronously flush pre-change/pre-mute
+    /// buffered audio in FIFO order, and suppress auto-clipboard copy for stale saves!
+    pub fn requires_audio_privacy_flush(&self, next: &Self) -> bool {
+        if !self.audio_privacy_route_matches(next) {
+            return true;
+        }
+        // Transitioning `mic_muted` from unmuted (`false`) -> muted (`true`) tightens privacy!
+        !self.mic_muted && next.mic_muted
+    }
+
+    /// Returns `true` when `monitor_mode == Specific` uses a session-transient GDI identifier (`gdi://DISPLAY...`
+    /// or `\\.\DISPLAY...`) or an empty device path that must NEVER be persisted to `config.toml`.
+    pub fn has_non_persistent_specific_monitor(&self) -> bool {
+        self.monitor_mode == MonitorMode::Specific
+            && !is_persistent_monitor_device_path(&self.monitor_device_path)
+    }
+
+    /// Produces a persistence-safe clone guaranteed never to write session-transient `gdi://DISPLAY...`
+    /// identifiers into `config.toml` (falling back to ` fallback_persistent` if it had a valid persistent monitor,
+    /// or `MonitorMode::Primary`).
+    pub fn sanitized_for_toml_persistence(
+        &self,
+        fallback_persistent: Option<&Self>,
+    ) -> (Self, Option<String>) {
+        if !self.has_non_persistent_specific_monitor() {
+            return (self.clone(), None);
+        }
+
+        let mut clean = self.clone();
+        if let Some(prev) = fallback_persistent
+            && !prev.has_non_persistent_specific_monitor()
+        {
+            clean.monitor_mode = prev.monitor_mode;
+            clean.monitor_device_path = if prev.monitor_mode == MonitorMode::Specific {
+                prev.monitor_device_path.trim().to_string()
+            } else {
+                String::new()
+            };
+        } else {
+            clean.monitor_mode = MonitorMode::Primary;
+            clean.monitor_device_path.clear();
+        }
+
+        let warning = "Selected display lacks a stable hardware device path; applied for this session only (not persisted to config.toml).".to_string();
+        (clean, Some(warning))
+    }
+
     /// Atomically persists configuration via a same-directory temporary file and `MoveFileExW`.
+    /// Enforces the Phase 1/2 monitor identity invariant: session-transient `gdi://DISPLAY...` keys are never written to TOML.
     pub fn save_to_atomic(&self, path: &Path) -> Result<()> {
+        let _ = self.save_to_atomic_with_fallback(path, None)?;
+        Ok(())
+    }
+
+    /// Atomically persists configuration while sanitizing any session-transient monitor key (preserving `fallback_persistent`'s
+    /// stable monitor setting on disk when provided) and returning an optional session-only warning notice.
+    pub fn save_to_atomic_with_fallback(
+        &self,
+        path: &Path,
+        fallback_persistent: Option<&Self>,
+    ) -> Result<Option<String>> {
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed creating config dir {}", parent.display()))?;
 
-        let body = toml::to_string_pretty(self).context("Failed serializing FlashClipConfig")?;
+        let (persisted_cfg, session_notice) =
+            self.sanitized_for_toml_persistence(fallback_persistent);
+        let body =
+            toml::to_string_pretty(&persisted_cfg).context("Failed serializing FlashClipConfig")?;
         let header = "# FlashClip v2 Configuration (Pure-Rust Windows 11 Instant Replay)\n\
                       # monitor_mode: \"primary\" | \"specific\" | \"active_game\"\n\
                       # output_preset: \"native\" | \"fit_1080p\" | \"fit_720p\"\n\
@@ -639,8 +709,21 @@ impl FlashClipConfig {
             }
         }
 
-        Ok(())
+        Ok(session_notice)
     }
+}
+
+/// Returns `true` strictly for stable hardware Win32 monitor device paths (never empty, never `gdi://...`,
+/// and never transient GDI names like `\\.\DISPLAY1` or `DISPLAY1`).
+pub fn is_persistent_monitor_device_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !(lower.starts_with("gdi://")
+        || lower.starts_with(r"\\.\display")
+        || lower.starts_with("display"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
