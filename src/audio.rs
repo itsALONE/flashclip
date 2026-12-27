@@ -1340,7 +1340,7 @@ impl AudioControlMailbox {
                 .iter()
                 .filter(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
                 .count()
-                > 8
+                > 64
             {
                 if let Some(pos) = q
                     .iter()

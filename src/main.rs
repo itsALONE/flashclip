@@ -27,8 +27,9 @@ use flashclip::{
 use flashclip::audio::enumerate_mic_endpoints;
 use flashclip::budget::MIB;
 use flashclip::clipboard::{
-    ClipboardCopyOutcome, capture_clipboard_sequence, copy_file_to_clipboard_hdrop,
-    copy_file_to_clipboard_hdrop_guarded, play_confirmation_chime, read_clipboard_hdrop_files,
+    ClipboardCopyOutcome, capture_clipboard_sequence, copy_file_to_clipboard_guarded,
+    copy_file_to_clipboard_hdrop, copy_file_to_clipboard_hdrop_guarded, play_confirmation_chime,
+    read_clipboard_hdrop_files,
 };
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_MIC_MUTE,
@@ -1006,15 +1007,20 @@ fn run_desktop_tray_app() -> Result<()> {
                                 press_seq,
                             } = outcome.clipboard
                             {
-                                last_discord_clip = Some(path.clone());
-                                tray.set_last_clip_available(Some(path));
-
-                                match copy_file_to_clipboard_hdrop_guarded(
+                                let live_privacy_rev = privacy_gate.shared_revision_counter();
+                                match copy_file_to_clipboard_guarded(
                                     Some(control_win.hwnd()),
                                     path,
                                     Some(press_seq),
+                                    Some((outcome.privacy_revision, live_privacy_rev)),
                                 ) {
                                     Ok(ClipboardCopyOutcome::Copied) => {
+                                        if privacy_gate
+                                            .admits_clipboard_copy(outcome.privacy_revision)
+                                        {
+                                            last_discord_clip = Some(path.clone());
+                                            tray.set_last_clip_available(Some(path));
+                                        }
                                         if outcome.play_chime {
                                             play_confirmation_chime();
                                         }
@@ -1034,7 +1040,28 @@ fn run_desktop_tray_app() -> Result<()> {
                                             Instant::now() + Duration::from_secs(6),
                                         ));
                                     }
+                                    Ok(ClipboardCopyOutcome::SuppressedByPrivacy { .. }) => {
+                                        let msg_txt = format!(
+                                            "Saved {label_kind} · Auto-copy suppressed after privacy change"
+                                        );
+                                        if is_trim
+                                            && let Some(ref tw) = trim_win
+                                        {
+                                            let _ =
+                                                tw.notify_job_finished(outcome.job_id, &msg_txt);
+                                        }
+                                        transient_notice = Some((
+                                            msg_txt,
+                                            Instant::now() + Duration::from_secs(8),
+                                        ));
+                                    }
                                     Ok(ClipboardCopyOutcome::SkippedSequenceChanged { .. }) => {
+                                        if privacy_gate
+                                            .admits_clipboard_copy(outcome.privacy_revision)
+                                        {
+                                            last_discord_clip = Some(path.clone());
+                                            tray.set_last_clip_available(Some(path));
+                                        }
                                         let msg_txt = format!(
                                             "Saved {label_kind} · Clipboard changed (use Copy Last Clip)"
                                         );
@@ -1050,6 +1077,12 @@ fn run_desktop_tray_app() -> Result<()> {
                                         ));
                                     }
                                     Err(e) => {
+                                        if privacy_gate
+                                            .admits_clipboard_copy(outcome.privacy_revision)
+                                        {
+                                            last_discord_clip = Some(path.clone());
+                                            tray.set_last_clip_available(Some(path));
+                                        }
                                         let msg_txt = format!("Saved · Copy failed ({e})");
                                         if is_trim
                                             && let Some(ref tw) = trim_win

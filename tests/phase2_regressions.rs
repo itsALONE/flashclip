@@ -25,6 +25,11 @@ use flashclip::audio::{
     apply_focus_grace_pause_transition, next_privacy_event_seq, should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
+use flashclip::clipboard::{
+    ClipboardCopyOutcome, capture_clipboard_sequence, copy_file_to_clipboard_guarded,
+    copy_file_to_clipboard_guarded_with_hooks, live_clipboard_hglobal_count,
+    normalize_win32_hdrop_path, read_clipboard_hdrop_files,
+};
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_MIC_MUTE, MonitorMode,
     is_persistent_monitor_device_path,
@@ -59,7 +64,7 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    CaptureEngine, ForegroundFocusSample, RetiringAudioEpochTracker,
+    CaptureEngine, ForegroundFocusSample, RetiringAudioEpochTracker, RetiringEpochSpan,
     admits_outcome_auto_clipboard_copy, apply_privacy_boundary_epoch_reset,
     drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
@@ -4393,4 +4398,607 @@ fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invali
     assert!(ui_rx.try_recv().is_err());
 
     audio_ctrl.shutdown_and_join();
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 5 Regressions (21a98f6..bbcece0 Fixes 1 ..= 3)
+// ============================================================================
+
+/// Round-5 Sign-Off Fix #1 (P1): Registering 17+ retiring epochs with unconfirmed stop fences coalesces
+/// the oldest `RetiringEpochSpan`s instead of evicting them via `pop_front()`; late `EncoderFailed` for
+/// epoch #1 (the oldest) is NOT dropped, increments `recovery_attempt`, escalates to `RuntimePhase::Faulted`
+/// with zero double-counting, and clears ONLY after fence confirmation + post-confirmation drain.
+#[test]
+fn regression_p2_r6_01_over_16_unconfirmed_retiring_epochs_coalesce_spans_without_evicting_oldest_and_escalate_to_faulted()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. Register 20 retiring epochs (`1..=20`) whose stop fences (`101..=120`) are all still unconfirmed:
+    let mut tracker = RetiringAudioEpochTracker::new();
+    for ep in 1..=20u64 {
+        tracker.record_retiring_epoch_with_fence(ep, 100 + ep);
+    }
+
+    assert_eq!(
+        tracker.pending_retiring_count(),
+        16,
+        "Tracker must stay strictly O(1) bounded at 16 spans via span coalescing"
+    );
+    assert_eq!(tracker.oldest_unconfirmed_min_epoch(), Some(1));
+    for ep in 1..=20u64 {
+        assert!(
+            tracker.is_tracking_retiring_epoch(ep),
+            "Unconfirmed retiring epoch #{ep} was evicted at cap 16 instead of coalescing spans!"
+        );
+    }
+
+    // Verify first coalesced span covers oldest epochs with monotonic max fence:
+    let front_span: RetiringEpochSpan = *tracker.retiring_spans().front().unwrap();
+    assert_eq!(front_span.min_epoch, 1);
+    assert!(front_span.max_epoch > 1);
+    assert_eq!(front_span.fence_seq, 100 + front_span.max_epoch);
+
+    // 2. Also verify `record_retiring_epoch_pruning` prunes confirmed spans FIRST before coalescing:
+    let mut prune_first_tracker = RetiringAudioEpochTracker::new();
+    for ep in 1..=16u64 {
+        prune_first_tracker.record_retiring_epoch_with_fence(ep, 200 + ep);
+    }
+    prune_first_tracker.record_retiring_epoch_pruning(17, 217, &[201, 202], 18);
+    assert!(!prune_first_tracker.is_tracking_retiring_epoch(1));
+    assert!(!prune_first_tracker.is_tracking_retiring_epoch(2));
+    assert_eq!(prune_first_tracker.pending_retiring_count(), 15);
+    assert_eq!(
+        prune_first_tracker.retiring_spans().front().unwrap(),
+        &RetiringEpochSpan {
+            min_epoch: 3,
+            max_epoch: 3,
+            fence_seq: 203,
+        },
+        "Confirmed spans must be pruned before coalescing unconfirmed spans"
+    );
+
+    // 3. Emit late `EncoderFailed` for epoch #1 (the VERY OLDEST unconfirmed retiring epoch!) after 20
+    // unconfirmed epochs are active, and verify it is honored, increments `recovery_attempt`, never
+    // double-counts (even when >32 other failures are recorded, because `counted_failed_epochs` never
+    // trims epochs `>= oldest_unconfirmed_min_epoch`), and escalates to `RuntimePhase::Faulted`:
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
+
+    let mut current_epoch = 21u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    let out_ep1 = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::EncoderFailed {
+            epoch: 1,
+            error: "Late failure from oldest coalesced retiring epoch #1".to_string(),
+        }],
+        &mut tracker,
+        &mut current_epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(
+        out_ep1.encoder_failed_handled,
+        "Late EncoderFailed for oldest unconfirmed epoch #1 was lost!"
+    );
+    assert_eq!(recovery_attempt, 1);
+    assert!(!out_ep1.force_rebuild);
+    assert!(retry_after.is_some());
+
+    // Push 40 more unconfirmed epochs (`21..=60`) and mark epochs `41..=50` failed to verify `BTreeSet`
+    // NEVER evicts epoch #1 from `counted_failed_epochs` while `oldest_unconfirmed_min_epoch == Some(1)`:
+    for ep in 21..=60u64 {
+        tracker.record_retiring_epoch_with_fence(ep, 100 + ep);
+    }
+    current_epoch = 61;
+    for ep in 41..=46u64 {
+        tracker.mark_failure_counted(ep, current_epoch);
+    }
+    assert!(
+        tracker.has_counted_failure(1),
+        "counted_failed_epochs evicted epoch #1 while oldest_unconfirmed_min_epoch was still 1!"
+    );
+
+    // Duplicate `EncoderFailed { epoch: 1 }` MUST NOT double-count:
+    let dup_ep1 = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::EncoderFailed {
+            epoch: 1,
+            error: "Duplicate late failure for epoch #1".to_string(),
+        }],
+        &mut tracker,
+        &mut current_epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!dup_ep1.encoder_failed_handled);
+    assert_eq!(recovery_attempt, 1, "Epoch #1 double-counted after >32 epochs!");
+
+    // Drive 7 more distinct coalesced retiring epochs (`2..=8`) to confirm escalation all the way to `Faulted`:
+    for ep in 2..=8u64 {
+        let out = process_drained_audio_control_batch_with_tracker(
+            vec![AudioControlEvent::EncoderFailed {
+                epoch: ep,
+                error: format!("Late failure from coalesced retiring epoch #{ep}"),
+            }],
+            &mut tracker,
+            &mut current_epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+        assert!(out.encoder_failed_handled);
+    }
+    assert_eq!(recovery_attempt, 8);
+    assert!(retry_after.is_none());
+    assert!(matches!(
+        current_phase,
+        RuntimePhase::Faulted(ref msg) if msg.contains("coalesced retiring epoch #8")
+    ));
+
+    // Confirm coalesced spans clear ONLY after their merged `fence_seq` confirms:
+    let all_fences = tracker.collect_confirmed_fences(|_fseq| true);
+    tracker.prune_fences_for_epoch(&all_fences, current_epoch);
+    assert_eq!(tracker.pending_retiring_count(), 0);
+    assert!(!tracker.is_tracking_retiring_epoch(1));
+}
+
+/// Round-5 Sign-Off Fix #2 (P1): Draining a single batch containing `EncoderFailed` for multiple distinct
+/// eligible epochs (e.g. retiring epoch `N` and current epoch `N + 1`) preserves both in `AudioControlMailbox`
+/// and counts BOTH distinct epochs in that single batch, escalating `recovery_attempt` by 2 per batch and
+/// reaching sticky `RuntimePhase::Faulted` on schedule without delay or double-counting.
+#[test]
+fn regression_p2_r6_02_single_batch_counts_all_distinct_eligible_encoder_failed_epochs_and_reaches_faulted_on_schedule()
+{
+    let mailbox = AudioControlMailbox::new(None);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    // 4 dual-failure batches (`(1, 2)`, `(3, 4)`, `(5, 6)`, `(7, 8)`) must reach `recovery_attempt == 8` -> `Faulted`:
+    for batch_idx in 0..4u64 {
+        let retiring_ep = batch_idx * 2 + 1;
+        let current_ep = retiring_ep + 1;
+        epoch = current_ep;
+        tracker.record_retiring_epoch_with_fence(retiring_ep, 500 + retiring_ep);
+
+        // Publish `EncoderFailed(retiring_ep)`, `EpochFormat(current_ep)`, `EncoderFailed(current_ep)`,
+        // and a duplicate `EncoderFailed(retiring_ep)` into `AudioControlMailbox`:
+        mailbox.publish(AudioControlEvent::EncoderFailed {
+            epoch: retiring_ep,
+            error: format!("Retiring epoch #{retiring_ep} AAC failure"),
+        });
+        mailbox.publish(AudioControlEvent::EpochFormat {
+            epoch: current_ep,
+            config: Some(sample_audio_cfg()),
+            route: EffectiveAudioRoute::IncludingAllExcludingSelf,
+        });
+        mailbox.publish(AudioControlEvent::EncoderFailed {
+            epoch: current_ep,
+            error: format!("Current epoch #{current_ep} AAC failure"),
+        });
+        mailbox.publish(AudioControlEvent::EncoderFailed {
+            epoch: retiring_ep,
+            error: "Same-epoch duplicate must coalesce".to_string(),
+        });
+
+        let drained = mailbox.drain();
+        assert!(
+            drained
+                .iter()
+                .any(|e| matches!(e, AudioControlEvent::EncoderFailed { epoch: ep, .. } if *ep == retiring_ep))
+                && drained
+                    .iter()
+                    .any(|e| matches!(e, AudioControlEvent::EncoderFailed { epoch: ep, .. } if *ep == current_ep)),
+            "AudioControlMailbox lost one of the distinct-epoch EncoderFailed events: {drained:?}"
+        );
+
+        let out = process_drained_audio_control_batch_with_tracker(
+            drained,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+
+        let expected_attempts = ((batch_idx + 1) * 2) as u32;
+        assert!(out.encoder_failed_handled);
+        assert!(!out.force_rebuild);
+        assert_eq!(
+            recovery_attempt, expected_attempts,
+            "Batch #{batch_idx} failed to count both distinct eligible EncoderFailed epochs ({retiring_ep} and {current_ep})!"
+        );
+
+        if expected_attempts < 8 {
+            assert!(retry_after.is_some());
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == expected_attempts
+            ));
+        } else {
+            assert!(retry_after.is_none());
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Faulted(ref msg) if msg.contains("epoch #8 AAC failure")
+            ));
+        }
+    }
+
+    // Verify once `RuntimePhase::Faulted` is reached, an additional distinct failed epoch in a batch
+    // keeps `Faulted` sticky and `retry_after == None` without overshooting:
+    tracker.record_retiring_epoch_with_fence(9, 509);
+    epoch = 10;
+    let post_fault_out = process_drained_audio_control_batch_with_tracker(
+        vec![
+            AudioControlEvent::EncoderFailed {
+                epoch: 9,
+                error: "Post-fault epoch 9".to_string(),
+            },
+            AudioControlEvent::EncoderFailed {
+                epoch: 10,
+                error: "Post-fault epoch 10".to_string(),
+            },
+        ],
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(post_fault_out.encoder_failed_handled);
+    assert_eq!(recovery_attempt, 8, "Faulted state must remain capped and sticky");
+    assert!(retry_after.is_none());
+    assert!(matches!(current_phase, RuntimePhase::Faulted(_)));
+}
+
+struct ClipboardSnapshotRestoreGuard {
+    saved_formats: Vec<(u32, Vec<u8>)>,
+    captured: bool,
+}
+
+impl ClipboardSnapshotRestoreGuard {
+    fn capture() -> Self {
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        let mut saved_formats = Vec::new();
+        let mut captured = false;
+        unsafe {
+            for _ in 0..10 {
+                if OpenClipboard(None).is_ok() {
+                    captured = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            if captured {
+                let mut fmt = EnumClipboardFormats(0);
+                while fmt != 0 {
+                    // Snapshot movable HGLOBAL clipboard formats (`CF_TEXT`, `CF_OEMTEXT`, `CF_DIB`,
+                    // `CF_UNICODETEXT`, `CF_HDROP`, `CF_LOCALE`, `CF_DIBV5`, and registered formats `>= 0xC000`):
+                    let is_hglobal_fmt = matches!(fmt, 1 | 7 | 8 | 13 | 15 | 16 | 17)
+                        || fmt >= 0xC000;
+                    if is_hglobal_fmt
+                        && let Ok(h) = GetClipboardData(fmt)
+                        && !h.0.is_null()
+                    {
+                        let hglob = windows::Win32::Foundation::HGLOBAL(h.0);
+                        let sz = GlobalSize(hglob);
+                        if sz > 0 && sz <= 16 * 1024 * 1024 {
+                            let ptr = GlobalLock(hglob);
+                            if !ptr.is_null() {
+                                let slice =
+                                    std::slice::from_raw_parts(ptr as *const u8, sz);
+                                saved_formats.push((fmt, slice.to_vec()));
+                                let _ = GlobalUnlock(hglob);
+                            }
+                        }
+                    }
+                    fmt = EnumClipboardFormats(fmt);
+                }
+                let _ = CloseClipboard();
+            }
+        }
+        Self {
+            saved_formats,
+            captured,
+        }
+    }
+}
+
+impl Drop for ClipboardSnapshotRestoreGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+
+        if !self.captured {
+            return;
+        }
+        unsafe {
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            if !opened {
+                return;
+            }
+            let _ = EmptyClipboard();
+            for (fmt, bytes) in &self.saved_formats {
+                if let Ok(hglob) = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) {
+                    let ptr = GlobalLock(hglob);
+                    if !ptr.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            ptr as *mut u8,
+                            bytes.len(),
+                        );
+                        let _ = GlobalUnlock(hglob);
+                        if SetClipboardData(*fmt, Some(HANDLE(hglob.0))).is_err() {
+                            let _ = GlobalFree(Some(hglob));
+                        }
+                    } else {
+                        let _ = GlobalFree(Some(hglob));
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Round-5 Sign-Off Fix #3 (P1): `copy_file_to_clipboard_guarded` eliminates the `privacy_revision` TOCTOU
+/// race at all 3 boundaries:
+///   (a) before `OpenClipboard`,
+///   (b) after `OpenClipboard` and before `EmptyClipboard` / `SetClipboardData`, and
+///   (c) after `SetClipboardData` and before `CloseClipboard` (revoking via `EmptyClipboard()` while still
+///       holding the OS clipboard lock, returning `SuppressedByPrivacy`, and leaking zero `HGLOBAL`s or locks).
+#[test]
+fn regression_p2_r6_03_clipboard_guarded_eliminates_privacy_revision_toctou_at_all_three_race_points()
+{
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _clip_restore = ClipboardSnapshotRestoreGuard::capture();
+
+    let tmp_dir = std::env::temp_dir().join(format!("fc_p2_r6_clip_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let clip_file = tmp_dir.join("clip_toctou_test_discord.mp4");
+    fs::write(&clip_file, b"synthetic_mp4_header_bytes").unwrap();
+
+    let hglob_baseline = live_clipboard_hglobal_count();
+    let gate = PrivacyClipboardGate::new();
+    let shared_rev = gate.shared_revision_counter();
+
+    // =========================================================================
+    // Race Point (a): `privacy_revision` advances BEFORE `OpenClipboard` runs!
+    // Must abort without opening or modifying clipboard, returning `SuppressedByPrivacy` & zero HGLOBAL leak.
+    // =========================================================================
+    let expected_a = gate.current_revision();
+    let seq_before_a = capture_clipboard_sequence();
+    let bump_gate_a = gate.clone();
+    let res_a = copy_file_to_clipboard_guarded_with_hooks(
+        None,
+        &clip_file,
+        None,
+        Some((expected_a, Arc::clone(&shared_rev))),
+        |attempt| {
+            if attempt == 0 {
+                bump_gate_a.bump();
+            }
+        },
+        || panic!("OpenClipboard should NOT be entered when Race Point (a) aborts before open!"),
+        || panic!("SetClipboardData should NOT run when Race Point (a) aborts!"),
+    )
+    .unwrap();
+    assert_eq!(
+        res_a,
+        ClipboardCopyOutcome::SuppressedByPrivacy {
+            expected_privacy_revision: expected_a,
+            actual_privacy_revision: expected_a + 1,
+        }
+    );
+    assert_eq!(
+        capture_clipboard_sequence(),
+        seq_before_a,
+        "Race Point (a) modified the Windows clipboard despite aborting before OpenClipboard!"
+    );
+    assert_eq!(
+        live_clipboard_hglobal_count(),
+        hglob_baseline,
+        "Race Point (a) leaked an HGLOBAL buffer!"
+    );
+
+    // =========================================================================
+    // Race Point (b): `privacy_revision` advances AFTER `OpenClipboard` succeeds
+    // and BEFORE `EmptyClipboard` / `SetClipboardData`!
+    // Must free `HGLOBAL`, close clipboard lock cleanly without writing, and return `SuppressedByPrivacy`.
+    // =========================================================================
+    let expected_b = gate.current_revision();
+    let seq_before_b = capture_clipboard_sequence();
+    let bump_gate_b = gate.clone();
+    let mut entered_after_open = false;
+    let res_b = copy_file_to_clipboard_guarded_with_hooks(
+        None,
+        &clip_file,
+        None,
+        Some((expected_b, Arc::clone(&shared_rev))),
+        |_| {},
+        || {
+            entered_after_open = true;
+            bump_gate_b.bump();
+        },
+        || panic!("SetClipboardData should NOT run when Race Point (b) aborts after OpenClipboard!"),
+    )
+    .unwrap();
+    assert!(entered_after_open);
+    assert_eq!(
+        res_b,
+        ClipboardCopyOutcome::SuppressedByPrivacy {
+            expected_privacy_revision: expected_b,
+            actual_privacy_revision: expected_b + 1,
+        }
+    );
+    assert_eq!(
+        capture_clipboard_sequence(),
+        seq_before_b,
+        "Race Point (b) altered clipboard contents instead of aborting before EmptyClipboard/SetClipboardData!"
+    );
+    assert_eq!(
+        live_clipboard_hglobal_count(),
+        hglob_baseline,
+        "Race Point (b) leaked an HGLOBAL buffer!"
+    );
+    // Verify OS clipboard lock was properly closed:
+    unsafe {
+        OpenClipboard(None).expect("Clipboard lock leaked open after Race Point (b)!");
+        let _ = CloseClipboard();
+    }
+
+    // =========================================================================
+    // Race Point (c): `privacy_revision` advances AFTER `SetClipboardData` and BEFORE `CloseClipboard`!
+    // While still holding the OS clipboard lock, must immediately revoke via `EmptyClipboard()` before
+    // `CloseClipboard()`, return `SuppressedByPrivacy`, and leave zero `CF_HDROP` on the clipboard!
+    // =========================================================================
+    let expected_c = gate.current_revision();
+    let bump_gate_c = gate.clone();
+    let mut entered_after_set = false;
+    let res_c = copy_file_to_clipboard_guarded_with_hooks(
+        None,
+        &clip_file,
+        None,
+        Some((expected_c, Arc::clone(&shared_rev))),
+        |_| {},
+        || {},
+        || {
+            entered_after_set = true;
+            bump_gate_c.bump();
+        },
+    )
+    .unwrap();
+    assert!(entered_after_set);
+    assert_eq!(
+        res_c,
+        ClipboardCopyOutcome::SuppressedByPrivacy {
+            expected_privacy_revision: expected_c,
+            actual_privacy_revision: expected_c + 1,
+        }
+    );
+    assert_eq!(
+        live_clipboard_hglobal_count(),
+        hglob_baseline,
+        "Race Point (c) had unbalanced HGLOBAL ownership tracking!"
+    );
+    // Verify OS clipboard lock was closed AND `CF_HDROP` was revoked by `EmptyClipboard()` before `CloseClipboard()`:
+    unsafe {
+        OpenClipboard(None).expect("Clipboard lock leaked open after Race Point (c)!");
+        let _ = CloseClipboard();
+    }
+    assert!(
+        read_clipboard_hdrop_files().is_err(),
+        "Stale CF_HDROP survived on clipboard instead of being revoked by EmptyClipboard() before CloseClipboard()!"
+    );
+
+    // =========================================================================
+    // Positive Control: When `live_privacy_revision` remains equal to `expected_ok`,
+    // `copy_file_to_clipboard_guarded` succeeds (`Copied`) and places the exact `CF_HDROP` file!
+    // =========================================================================
+    let expected_ok = shared_rev.load(Ordering::SeqCst);
+    let res_ok = copy_file_to_clipboard_guarded(
+        None,
+        &clip_file,
+        None,
+        Some((expected_ok, Arc::clone(&shared_rev))),
+    )
+    .unwrap();
+    assert_eq!(res_ok, ClipboardCopyOutcome::Copied);
+    assert_eq!(live_clipboard_hglobal_count(), hglob_baseline);
+    let files_on_clip = read_clipboard_hdrop_files().unwrap();
+    assert_eq!(files_on_clip, vec![normalize_win32_hdrop_path(&clip_file)]);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }

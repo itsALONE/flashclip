@@ -901,20 +901,47 @@ pub fn apply_privacy_boundary_epoch_reset(
 }
 
 const MAX_TRACKED_RETIRING_EPOCHS: usize = 16;
-const MAX_COUNTED_FAILED_EPOCHS: usize = 32;
 
+/// Monotonic retiring-epoch range `[min_epoch..=max_epoch]` awaiting confirmation of `fence_seq`
+/// (`0` while unbound before `bind_pending_stop_fence` assigns a non-zero stop fence) plus one subsequent
+/// post-confirmation mailbox drain. When capacity `MAX_TRACKED_RETIRING_EPOCHS` is full of unconfirmed spans,
+/// the two oldest unconfirmed spans are coalesced rather than evicted so an unconfirmed epoch is NEVER dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingRetiringEpoch {
-    epoch: u64,
-    pending_fence_seq: Option<u64>,
+pub struct RetiringEpochSpan {
+    pub min_epoch: u64,
+    pub max_epoch: u64,
+    pub fence_seq: u64,
 }
 
-/// Tracks unconfirmed retiring audio epochs (until their outgoing stop fence confirms AND one final
-/// post-confirmation mailbox drain completes) plus monotonic `privacy_event_seq` deduplication across epoch rebuilds.
+impl RetiringEpochSpan {
+    #[inline]
+    pub fn contains(&self, epoch: u64) -> bool {
+        epoch >= self.min_epoch && epoch <= self.max_epoch
+    }
+
+    #[inline]
+    pub fn merge(a: Self, b: Self) -> Self {
+        let merged_fence_seq = if a.fence_seq == 0 || b.fence_seq == 0 {
+            0
+        } else {
+            a.fence_seq.max(b.fence_seq)
+        };
+        Self {
+            min_epoch: a.min_epoch.min(b.min_epoch),
+            max_epoch: a.max_epoch.max(b.max_epoch),
+            fence_seq: merged_fence_seq,
+        }
+    }
+}
+
+/// Tracks unconfirmed retiring audio epoch spans (coalescing oldest spans when full rather than evicting,
+/// and clearing ONLY after `is_stop_fence_completed(fence_seq)` confirms + one final post-confirmation drain),
+/// non-evicting `BTreeSet<u64>` failure accounting for all epochs `>= oldest_unconfirmed_min_epoch`,
+/// and monotonic `privacy_event_seq` deduplication across epoch rebuilds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetiringAudioEpochTracker {
-    retiring_epochs: std::collections::VecDeque<PendingRetiringEpoch>,
-    counted_failed_epochs: std::collections::VecDeque<u64>,
+    retiring_spans: std::collections::VecDeque<RetiringEpochSpan>,
+    counted_failed_epochs: std::collections::BTreeSet<u64>,
     last_handled_privacy_event_seq: u64,
 }
 
@@ -925,12 +952,22 @@ impl RetiringAudioEpochTracker {
 
     #[inline]
     pub fn is_tracking_retiring_epoch(&self, epoch: u64) -> bool {
-        self.retiring_epochs.iter().any(|e| e.epoch == epoch)
+        epoch != 0 && self.retiring_spans.iter().any(|span| span.contains(epoch))
     }
 
     #[inline]
     pub fn pending_retiring_count(&self) -> usize {
-        self.retiring_epochs.len()
+        self.retiring_spans.len()
+    }
+
+    #[inline]
+    pub fn retiring_spans(&self) -> &std::collections::VecDeque<RetiringEpochSpan> {
+        &self.retiring_spans
+    }
+
+    #[inline]
+    pub fn oldest_unconfirmed_min_epoch(&self) -> Option<u64> {
+        self.retiring_spans.iter().map(|s| s.min_epoch).min()
     }
 
     #[inline]
@@ -965,72 +1002,126 @@ impl RetiringAudioEpochTracker {
     }
 
     pub fn record_retiring_epoch(&mut self, epoch: u64) {
-        if epoch == 0 || self.retiring_epochs.iter().any(|e| e.epoch == epoch) {
+        self.record_retiring_epoch_with_fence(epoch, 0);
+    }
+
+    /// Prunes any confirmed fences (`confirmed_fences`) first, then registers `epoch` (with `fence_seq`).
+    /// If `MAX_TRACKED_RETIRING_EPOCHS` (16) is still full with unconfirmed entries, coalesces the two oldest
+    /// unconfirmed spans into `{ min_epoch: a.min_epoch.min(b.min_epoch), max_epoch: a.max_epoch.max(b.max_epoch), fence_seq: ... }`.
+    pub fn record_retiring_epoch_pruning(
+        &mut self,
+        epoch: u64,
+        fence_seq: u64,
+        confirmed_fences: &[u64],
+        current_epoch: u64,
+    ) {
+        self.prune_fences_for_epoch(confirmed_fences, current_epoch);
+        self.record_retiring_epoch_with_fence(epoch, fence_seq);
+    }
+
+    /// Registers a retiring epoch (optionally already associated with `fence_seq`).
+    /// Never evicts an unconfirmed retiring epoch: if `MAX_TRACKED_RETIRING_EPOCHS` (16) is full,
+    /// coalesces the two oldest spans into a single covering `[min_epoch..=max_epoch]` span.
+    pub fn record_retiring_epoch_with_fence(&mut self, epoch: u64, fence_seq: u64) {
+        if epoch == 0 {
             return;
         }
-        if self.retiring_epochs.len() >= MAX_TRACKED_RETIRING_EPOCHS {
-            self.retiring_epochs.pop_front();
+        if let Some(existing) = self.retiring_spans.iter_mut().find(|s| s.contains(epoch)) {
+            if fence_seq == 0 {
+                existing.fence_seq = 0;
+            } else if existing.fence_seq != 0 {
+                existing.fence_seq = existing.fence_seq.max(fence_seq);
+            }
+            return;
         }
-        self.retiring_epochs.push_back(PendingRetiringEpoch {
-            epoch,
-            pending_fence_seq: None,
+        while self.retiring_spans.len() >= MAX_TRACKED_RETIRING_EPOCHS {
+            let a = self
+                .retiring_spans
+                .pop_front()
+                .expect("retiring_spans len >= 2");
+            let b = self
+                .retiring_spans
+                .pop_front()
+                .expect("retiring_spans len >= 2");
+            self.retiring_spans
+                .push_front(RetiringEpochSpan::merge(a, b));
+        }
+        self.retiring_spans.push_back(RetiringEpochSpan {
+            min_epoch: epoch,
+            max_epoch: epoch,
+            fence_seq,
         });
     }
 
-    /// Attaches `fence_seq` to any newly recorded retiring epochs that do not yet have a stop fence assigned.
+    /// Attaches `fence_seq` to any newly recorded retiring spans that do not yet have a stop fence assigned (`fence_seq == 0`).
     pub fn bind_pending_stop_fence(&mut self, fence_seq: u64) {
         if fence_seq == 0 {
             return;
         }
-        for entry in &mut self.retiring_epochs {
-            if entry.pending_fence_seq.is_none() {
-                entry.pending_fence_seq = Some(fence_seq);
+        for span in &mut self.retiring_spans {
+            if span.fence_seq == 0 {
+                span.fence_seq = fence_seq;
             }
         }
     }
 
     #[inline]
     pub fn has_unbound_retiring_epochs(&self) -> bool {
-        self.retiring_epochs
-            .iter()
-            .any(|e| e.pending_fence_seq.is_none())
+        self.retiring_spans.iter().any(|s| s.fence_seq == 0)
     }
 
-    /// Snapshots all tracked `fence_seq` values that `is_completed` confirms BEFORE a mailbox drain runs,
+    /// Snapshots all tracked non-zero `fence_seq` values that `is_completed` confirms BEFORE a mailbox drain runs,
     /// guaranteeing happens-before visibility of any final `EncoderFailed` published before fence completion.
     pub fn collect_confirmed_fences<F>(&self, mut is_completed: F) -> Vec<u64>
     where
         F: FnMut(u64) -> bool,
     {
         let mut confirmed = Vec::new();
-        for entry in &self.retiring_epochs {
-            if let Some(fseq) = entry.pending_fence_seq
-                && !confirmed.contains(&fseq)
-                && is_completed(fseq)
+        for span in &self.retiring_spans {
+            if span.fence_seq != 0
+                && !confirmed.contains(&span.fence_seq)
+                && is_completed(span.fence_seq)
             {
-                confirmed.push(fseq);
+                confirmed.push(span.fence_seq);
             }
         }
         confirmed
     }
 
-    /// Prunes ONLY retiring epochs whose `pending_fence_seq` was already confirmed BEFORE the completed mailbox drain.
-    pub fn prune_fences(&mut self, confirmed_fences: &[u64]) {
-        if confirmed_fences.is_empty() {
-            return;
+    /// Prunes ONLY retiring spans whose `fence_seq` (`!= 0`) was already confirmed BEFORE the completed mailbox drain,
+    /// and prunes `counted_failed_epochs` strictly below `min(current_epoch, oldest_unconfirmed_min_epoch)`.
+    pub fn prune_fences_for_epoch(&mut self, confirmed_fences: &[u64], current_epoch: u64) {
+        if !confirmed_fences.is_empty() {
+            self.retiring_spans
+                .retain(|span| span.fence_seq == 0 || !confirmed_fences.contains(&span.fence_seq));
         }
-        self.retiring_epochs.retain(|entry| {
-            entry
-                .pending_fence_seq
-                .is_none_or(|fseq| !confirmed_fences.contains(&fseq))
-        });
+        self.prune_counted_failures(current_epoch);
     }
 
-    /// Clears pending retiring epochs on an explicit user recovery reset (`ApplyConfig`, `RefreshDisplays`, `Resume`, etc.)
+    pub fn prune_fences(&mut self, confirmed_fences: &[u64]) {
+        if !confirmed_fences.is_empty() {
+            self.retiring_spans
+                .retain(|span| span.fence_seq == 0 || !confirmed_fences.contains(&span.fence_seq));
+        }
+    }
+
+    /// Prunes `counted_failed_epochs` strictly for epochs `< min(current_epoch, oldest_unconfirmed_min_epoch)`
+    /// (never evicting ANY epoch `>= oldest_unconfirmed_min_epoch`).
+    pub fn prune_counted_failures(&mut self, current_epoch: u64) {
+        let floor = match self.oldest_unconfirmed_min_epoch() {
+            Some(oldest_min) => current_epoch.min(oldest_min),
+            None => current_epoch.saturating_sub(32),
+        };
+        if floor > 0 {
+            self.counted_failed_epochs = self.counted_failed_epochs.split_off(&floor);
+        }
+    }
+
+    /// Clears pending retiring spans on an explicit user recovery reset (`ApplyConfig`, `RefreshDisplays`, `Resume`, etc.)
     /// while preserving `counted_failed_epochs` and `last_handled_privacy_event_seq` deduplication watermarks.
     #[inline]
     pub fn clear_retiring_on_user_retry(&mut self) {
-        self.retiring_epochs.clear();
+        self.retiring_spans.clear();
     }
 
     #[inline]
@@ -1045,16 +1136,14 @@ impl RetiringAudioEpochTracker {
             && (ev_epoch == batch_epoch || self.is_tracking_retiring_epoch(ev_epoch))
     }
 
-    /// Records `ev_epoch` as counted so duplicate `EncoderFailed` events for that epoch can never double-count,
-    /// WITHOUT removing `ev_epoch` from `retiring_epochs` until its stop fence confirms + post-confirmation drain finishes.
-    pub fn mark_failure_counted(&mut self, ev_epoch: u64) {
-        if ev_epoch == 0 || self.has_counted_failure(ev_epoch) {
+    /// Records `ev_epoch` as counted in `BTreeSet<u64>` (pruning strictly `< min(current_epoch, oldest_unconfirmed_min_epoch)`),
+    /// WITHOUT removing `ev_epoch` from `retiring_spans` until its stop fence confirms + post-confirmation drain finishes.
+    pub fn mark_failure_counted(&mut self, ev_epoch: u64, current_epoch: u64) {
+        if ev_epoch == 0 {
             return;
         }
-        if self.counted_failed_epochs.len() >= MAX_COUNTED_FAILED_EPOCHS {
-            self.counted_failed_epochs.pop_front();
-        }
-        self.counted_failed_epochs.push_back(ev_epoch);
+        self.counted_failed_epochs.insert(ev_epoch);
+        self.prune_counted_failures(current_epoch);
     }
 }
 
@@ -1068,13 +1157,53 @@ pub struct AudioControlBatchOutcome {
     pub encoder_failed_handled: bool,
 }
 
-/// Evaluates all drained `AudioControlEvent`s against `batch_epoch = *epoch` (and any unconfirmed retiring epochs),
+/// Evaluates all drained `AudioControlEvent`s against `batch_epoch = *epoch` (and any unconfirmed retiring epoch spans),
 /// honoring `PrivacyRouteChanged` strictly by monotonic `privacy_event_seq > last_handled_privacy_event_seq`
-/// (even if `*epoch` already advanced for a non-privacy `RouteInvalidated` rebuild!) and ensuring neither
-/// same-batch nor late retiring-epoch `EncoderFailed` events are ever dropped or double-counted.
+/// and counting ALL distinct eligible `EncoderFailed` epochs present in the batch without losing or double-counting any.
 #[allow(clippy::too_many_arguments)]
 pub fn process_drained_audio_control_batch_with_tracker(
     drained_events: Vec<AudioControlEvent>,
+    retiring_tracker: &mut RetiringAudioEpochTracker,
+    epoch: &mut u64,
+    active_privacy_revision: &mut u64,
+    privacy_gate: &PrivacyClipboardGate,
+    epoch_health_opt: &mut Option<EpochHealthGate>,
+    effective_audio_route: &mut EffectiveAudioRoute,
+    effective_mic_status: &mut EffectiveMicStatus,
+    recovery_attempt: &mut u32,
+    retry_after: &mut Option<Instant>,
+    current_phase: &mut RuntimePhase,
+    last_error: &mut Option<String>,
+    ring_buffer: &Mutex<ReplayRingBuffer>,
+    audio_pkt_rx: &Receiver<AudioPacketMsg>,
+    ui_tx: &Sender<UiEvent>,
+    wake: Option<&UiWakeHandle>,
+) -> AudioControlBatchOutcome {
+    process_drained_audio_control_batch_with_confirmed_fences(
+        drained_events,
+        &[],
+        retiring_tracker,
+        epoch,
+        active_privacy_revision,
+        privacy_gate,
+        epoch_health_opt,
+        effective_audio_route,
+        effective_mic_status,
+        recovery_attempt,
+        retry_after,
+        current_phase,
+        last_error,
+        ring_buffer,
+        audio_pkt_rx,
+        ui_tx,
+        wake,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_drained_audio_control_batch_with_confirmed_fences(
+    drained_events: Vec<AudioControlEvent>,
+    confirmed_fences_before_drain: &[u64],
     retiring_tracker: &mut RetiringAudioEpochTracker,
     epoch: &mut u64,
     active_privacy_revision: &mut u64,
@@ -1097,7 +1226,7 @@ pub fn process_drained_audio_control_batch_with_tracker(
     let mut privacy_retiring_epochs: Vec<u64> = Vec::new();
     let mut privacy_change_reason: Option<String> = None;
     let mut route_invalidated_reason: Option<String> = None;
-    let mut encoder_failed_error: Option<(u64, String)> = None;
+    let mut raw_encoder_failures: Vec<(u64, String)> = Vec::new();
 
     for ctrl_ev in drained_events {
         match ctrl_ev {
@@ -1154,15 +1283,32 @@ pub fn process_drained_audio_control_batch_with_tracker(
                 epoch: ev_ep,
                 error,
             } => {
-                if encoder_failed_error.is_none()
-                    && retiring_tracker.can_count_failure_for_epoch(ev_ep, batch_epoch)
-                {
-                    encoder_failed_error = Some((ev_ep, error));
+                if !raw_encoder_failures.iter().any(|(ep, _)| *ep == ev_ep) {
+                    raw_encoder_failures.push((ev_ep, error));
                 }
             }
         }
     }
 
+    // 1. Evaluate ALL distinct eligible `EncoderFailed` epochs in this drained batch BEFORE pruning
+    // `confirmed_fences_before_drain` (so any final failure from a fence confirmed before this drain is counted!):
+    let distinct_eligible_failures: Vec<(u64, String)> = raw_encoder_failures
+        .into_iter()
+        .filter(|(ev_ep, _)| {
+            *ev_ep != 0
+                && !retiring_tracker.has_counted_failure(*ev_ep)
+                && (*ev_ep == batch_epoch
+                    || retiring_tracker.is_tracking_retiring_epoch(*ev_ep)
+                    || privacy_retiring_epochs.contains(ev_ep))
+        })
+        .collect();
+
+    // 2. Prune spans whose stop fences were ALREADY confirmed before this drain BEFORE registering new spans:
+    if !confirmed_fences_before_drain.is_empty() {
+        retiring_tracker.prune_fences_for_epoch(confirmed_fences_before_drain, *epoch);
+    }
+
+    // 3. Apply privacy boundary rotation and register retiring epochs (coalescing oldest spans if 16 unconfirmed):
     if let Some(max_seq) = max_new_privacy_seq {
         let reason = privacy_change_reason
             .as_deref()
@@ -1171,10 +1317,21 @@ pub fn process_drained_audio_control_batch_with_tracker(
             "Audio privacy boundary changed (seq={max_seq}, {reason}); bumping privacy revision and rotating epoch"
         );
         retiring_tracker.mark_privacy_event_handled(max_seq);
+        let cur_ep_for_prune = *epoch;
         for ep in privacy_retiring_epochs {
-            retiring_tracker.record_retiring_epoch(ep);
+            retiring_tracker.record_retiring_epoch_pruning(
+                ep,
+                0,
+                confirmed_fences_before_drain,
+                cur_ep_for_prune,
+            );
         }
-        retiring_tracker.record_retiring_epoch(batch_epoch);
+        retiring_tracker.record_retiring_epoch_pruning(
+            batch_epoch,
+            0,
+            confirmed_fences_before_drain,
+            cur_ep_for_prune,
+        );
         outcome.retire_pipeline = true;
         outcome.stop_audio_stream = true;
         outcome.stop_reset_privacy = true;
@@ -1190,22 +1347,29 @@ pub fn process_drained_audio_control_batch_with_tracker(
         );
     }
 
-    if let Some((failed_ep, err)) = encoder_failed_error {
-        retiring_tracker.mark_failure_counted(failed_ep);
-        if let Some(h) = epoch_health_opt.as_mut() {
-            h.on_error(failed_ep);
+    // 4. Escalate `recovery_attempt` for EVERY distinct eligible failed epoch in this batch:
+    if !distinct_eligible_failures.is_empty() {
+        for (failed_ep, err) in distinct_eligible_failures {
+            retiring_tracker.mark_failure_counted(failed_ep, *epoch);
+            if let Some(h) = epoch_health_opt.as_mut() {
+                h.on_error(failed_ep);
+            }
+            if matches!(*current_phase, RuntimePhase::Faulted(_)) {
+                *retry_after = None;
+            } else {
+                schedule_pipeline_recovery(
+                    format!("Audio encoder failure: {err}"),
+                    recovery_attempt,
+                    retry_after,
+                    current_phase,
+                    last_error,
+                );
+            }
         }
         *epoch_health_opt = None;
         outcome.retire_pipeline = true;
         outcome.stop_audio_stream = true;
         outcome.encoder_failed_handled = true;
-        schedule_pipeline_recovery(
-            format!("Audio encoder failure: {err}"),
-            recovery_attempt,
-            retry_after,
-            current_phase,
-            last_error,
-        );
         // Respect `retry_after` backoff / `RuntimePhase::Faulted` instead of immediate unthrottled rebuild:
         outcome.force_rebuild = false;
     } else if max_new_privacy_seq.is_some() {
@@ -1329,8 +1493,9 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
     // any `EncoderFailed` emitted before fence completion is included in `first_batch`:
     let pre_confirmed_fences = retiring_tracker
         .collect_confirmed_fences(|fseq| audio_ctrl.is_stop_fence_completed(fseq));
-    let first_out = process_drained_audio_control_batch_with_tracker(
+    let first_out = process_drained_audio_control_batch_with_confirmed_fences(
         audio_ctrl.drain_control_events(),
+        &pre_confirmed_fences,
         retiring_tracker,
         epoch,
         active_privacy_revision,
@@ -1348,7 +1513,7 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
         wake,
     );
     if !first_out.stop_audio_stream {
-        retiring_tracker.prune_fences(&pre_confirmed_fences);
+        retiring_tracker.prune_fences_for_epoch(&pre_confirmed_fences, *epoch);
         return first_out;
     }
 
@@ -1366,15 +1531,16 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
 
     let post_stop_events = audio_ctrl.drain_control_events();
     if post_stop_events.is_empty() {
-        retiring_tracker.prune_fences(&post_confirmed_fences);
+        retiring_tracker.prune_fences_for_epoch(&post_confirmed_fences, *epoch);
         return AudioControlBatchOutcome {
             stop_audio_stream: false,
             ..first_out
         };
     }
 
-    let second_out = process_drained_audio_control_batch_with_tracker(
+    let second_out = process_drained_audio_control_batch_with_confirmed_fences(
         post_stop_events,
+        &post_confirmed_fences,
         retiring_tracker,
         epoch,
         active_privacy_revision,
@@ -1396,7 +1562,7 @@ pub fn drain_and_process_audio_control_with_stop_fence_timeout(
             audio_ctrl.stop_stream_and_wait(second_out.stop_reset_privacy, stop_wait_timeout);
         retiring_tracker.bind_pending_stop_fence(wait_res2.fence_seq());
     }
-    retiring_tracker.prune_fences(&post_confirmed_fences);
+    retiring_tracker.prune_fences_for_epoch(&post_confirmed_fences, *epoch);
 
     let encoder_failed_handled =
         first_out.encoder_failed_handled || second_out.encoder_failed_handled;
@@ -1740,7 +1906,7 @@ fn run_supervisor_loop(
                     let drained_pause_events = audio_ctrl.drain_control_events();
                     retiring_audio_tracker
                         .observe_privacy_events_already_flushed(&drained_pause_events);
-                    retiring_audio_tracker.prune_fences(&confirmed_pause_fences);
+                    retiring_audio_tracker.prune_fences_for_epoch(&confirmed_pause_fences, epoch);
                     while audio_pkt_rx.try_recv().is_ok() {}
                     save_worker.request_cancel_active();
                     {
@@ -1924,7 +2090,8 @@ fn run_supervisor_loop(
                             post_mute_failed = post_out.encoder_failed_handled;
                         }
                         // Prune ONLY retiring epochs whose stop fence was confirmed BEFORE `post_mute_events` was drained!
-                        retiring_audio_tracker.prune_fences(&confirmed_mute_fences);
+                        retiring_audio_tracker
+                            .prune_fences_for_epoch(&confirmed_mute_fences, epoch);
                         if !manual_paused
                             && !session_locked
                             && !system_suspended

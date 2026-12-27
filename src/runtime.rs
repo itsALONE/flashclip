@@ -427,20 +427,28 @@ impl PrivacyClipboardGate {
         }
     }
 
-    pub fn current_revision(&self) -> u64 {
-        self.revision.load(Ordering::Acquire)
+    /// Exposes the shared authoritative `Arc<AtomicU64>` live `privacy_revision` counter so `clipboard.rs`
+    /// can verify `Ordering::SeqCst` invariants directly around `OpenClipboard` / `SetClipboardData` / `CloseClipboard`.
+    #[inline]
+    pub fn shared_revision_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.revision)
     }
 
-    /// Bumps the privacy revision atomically (used on `SessionLocked`, `SystemSuspending`, and privacy route changes).
+    pub fn current_revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Bumps the privacy revision atomically with `Ordering::SeqCst` (used on `SessionLocked`, `SystemSuspending`,
+    /// manual pause, mic mute tightening, and privacy route changes).
     pub fn bump(&self) -> u64 {
-        let mut cur = self.revision.load(Ordering::Acquire);
+        let mut cur = self.revision.load(Ordering::SeqCst);
         loop {
             let next = cur.wrapping_add(1).max(1);
             match self.revision.compare_exchange_weak(
                 cur,
                 next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             ) {
                 Ok(_) => return next,
                 Err(actual) => cur = actual,
@@ -451,7 +459,7 @@ impl PrivacyClipboardGate {
     /// Advances the gate to at least `min_next` (or bumps by 1 if currently `<= prev_rev`),
     /// avoiding double-bumps when UI and supervisor coordinate on the same transition.
     pub fn advance_past(&self, prev_rev: u64) -> u64 {
-        let cur = self.current_revision();
+        let cur = self.revision.load(Ordering::SeqCst);
         if cur > prev_rev {
             cur
         } else {

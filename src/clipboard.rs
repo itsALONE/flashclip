@@ -1,7 +1,8 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +26,10 @@ pub enum ClipboardCopyOutcome {
     SkippedSequenceChanged {
         expected_seq: u32,
         actual_seq: u32,
+    },
+    SuppressedByPrivacy {
+        expected_privacy_revision: u64,
+        actual_privacy_revision: u64,
     },
 }
 
@@ -77,6 +82,63 @@ fn open_clipboard_with_retry(owner_hwnd: Option<HWND>) -> Result<()> {
     ))
 }
 
+#[inline]
+fn check_live_privacy_guard(
+    privacy_guard: Option<&(u64, Arc<AtomicU64>)>,
+) -> std::result::Result<(), ClipboardCopyOutcome> {
+    if let Some((expected_rev, live_rev)) = privacy_guard {
+        let actual_rev = live_rev.load(Ordering::SeqCst);
+        if *expected_rev == 0 || actual_rev != *expected_rev {
+            return Err(ClipboardCopyOutcome::SuppressedByPrivacy {
+                expected_privacy_revision: *expected_rev,
+                actual_privacy_revision: actual_rev,
+            });
+        }
+    }
+    Ok(())
+}
+
+static LIVE_CLIPBOARD_HGLOBAL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of currently owned (not yet freed or transferred to OS clipboard) `HGLOBAL` allocations.
+#[inline]
+pub fn live_clipboard_hglobal_count() -> usize {
+    LIVE_CLIPBOARD_HGLOBAL_COUNT.load(Ordering::Acquire)
+}
+
+struct OwnedHGlobal(Option<HGLOBAL>);
+
+impl OwnedHGlobal {
+    #[inline]
+    fn new(h: HGLOBAL) -> Self {
+        LIVE_CLIPBOARD_HGLOBAL_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self(Some(h))
+    }
+
+    #[inline]
+    fn raw(&self) -> HGLOBAL {
+        self.0.expect("OwnedHGlobal still armed")
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        if self.0.take().is_some() {
+            LIVE_CLIPBOARD_HGLOBAL_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for OwnedHGlobal {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            LIVE_CLIPBOARD_HGLOBAL_COUNT.fetch_sub(1, Ordering::AcqRel);
+            unsafe {
+                let _ = GlobalFree(Some(h));
+            }
+        }
+    }
+}
+
 struct ClipboardCloseGuard;
 
 impl Drop for ClipboardCloseGuard {
@@ -87,13 +149,44 @@ impl Drop for ClipboardCloseGuard {
     }
 }
 
-/// Prepares the Unicode `DROPFILES` buffer, opens the clipboard with `owner_hwnd`, verifies that
-/// `GetClipboardSequenceNumber()` has not changed since `expected_seq` (if supplied), and transfers `CF_HDROP` ownership.
-pub fn copy_file_to_clipboard_hdrop_guarded(
+/// Prepares the Unicode `DROPFILES` buffer and writes `CF_HDROP` while enforcing `Ordering::SeqCst`
+/// `privacy_revision` checks at all three TOCTOU race boundaries:
+/// 1. Before EVERY `OpenClipboard` retry attempt.
+/// 2. Immediately AFTER `OpenClipboard` succeeds and BEFORE `EmptyClipboard` / `SetClipboardData`.
+/// 3. Immediately AFTER `SetClipboardData` and BEFORE `CloseClipboard` (calling `EmptyClipboard()` while still
+///    holding the OS clipboard lock to revoke the write before any process can read it if `privacy_revision` changed).
+pub fn copy_file_to_clipboard_guarded(
     owner_hwnd: Option<HWND>,
     path: &Path,
     expected_seq: Option<u32>,
+    privacy_guard: Option<(u64, Arc<AtomicU64>)>,
 ) -> Result<ClipboardCopyOutcome> {
+    copy_file_to_clipboard_guarded_with_hooks(
+        owner_hwnd,
+        path,
+        expected_seq,
+        privacy_guard,
+        |_| {},
+        || {},
+        || {},
+    )
+}
+
+/// Hookable core of `copy_file_to_clipboard_guarded` enabling deterministic regression testing at all 3 race points.
+pub fn copy_file_to_clipboard_guarded_with_hooks<FBeforeOpen, FAfterOpen, FAfterSet>(
+    owner_hwnd: Option<HWND>,
+    path: &Path,
+    expected_seq: Option<u32>,
+    privacy_guard: Option<(u64, Arc<AtomicU64>)>,
+    mut on_before_open_attempt: FBeforeOpen,
+    mut on_after_open_before_set: FAfterOpen,
+    mut on_after_set_before_close: FAfterSet,
+) -> Result<ClipboardCopyOutcome>
+where
+    FBeforeOpen: FnMut(usize),
+    FAfterOpen: FnMut(),
+    FAfterSet: FnMut(),
+{
     let clean_path = normalize_win32_hdrop_path(path);
     if !clean_path.exists() {
         bail!(
@@ -111,12 +204,12 @@ pub fn copy_file_to_clipboard_hdrop_guarded(
     let total_bytes = header_bytes + paths_bytes;
 
     unsafe {
-        let hglobal: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
+        let hglobal_raw: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes)
             .context("GlobalAlloc for CF_HDROP failed")?;
+        let mut hglobal_guard = OwnedHGlobal::new(hglobal_raw);
 
-        let locked_ptr = GlobalLock(hglobal);
+        let locked_ptr = GlobalLock(hglobal_guard.raw());
         if locked_ptr.is_null() {
-            let _ = GlobalFree(Some(hglobal));
             bail!("GlobalLock returned null for CF_HDROP buffer");
         }
 
@@ -130,20 +223,48 @@ pub fn copy_file_to_clipboard_hdrop_guarded(
 
         let dst_utf16 = (locked_ptr as *mut u8).add(header_bytes) as *mut u16;
         ptr::copy_nonoverlapping(utf16_list.as_ptr(), dst_utf16, utf16_list.len());
-        let _ = GlobalUnlock(hglobal);
+        let _ = GlobalUnlock(hglobal_guard.raw());
 
-        if let Err(e) = open_clipboard_with_retry(owner_hwnd) {
-            let _ = GlobalFree(Some(hglobal));
-            return Err(e);
+        // Race Point 1: Verify `live_privacy_revision == expected_privacy_revision` before EVERY `OpenClipboard` attempt!
+        let hwnd_opt = owner_hwnd.filter(|h| !h.0.is_null());
+        let mut opened = false;
+        let mut last_open_err = None;
+        for attempt in 0..10 {
+            on_before_open_attempt(attempt);
+            if let Err(suppressed) = check_live_privacy_guard(privacy_guard.as_ref()) {
+                return Ok(suppressed);
+            }
+            match OpenClipboard(hwnd_opt) {
+                Ok(()) => {
+                    opened = true;
+                    break;
+                }
+                Err(e) => {
+                    last_open_err = Some(e);
+                    thread::sleep(Duration::from_millis(12));
+                }
+            }
+        }
+        if !opened {
+            return Err(anyhow!(
+                "OpenClipboard failed after bounded retries: {:?}",
+                last_open_err
+            ));
         }
         let _close_guard = ClipboardCloseGuard;
+
+        // Race Point 2: Re-verify `live_privacy_revision` immediately AFTER `OpenClipboard` succeeds and BEFORE
+        // `EmptyClipboard` / `SetClipboardData` (aborting cleanly while preserving prior clipboard contents & freeing `HGLOBAL`)!
+        on_after_open_before_set();
+        if let Err(suppressed) = check_live_privacy_guard(privacy_guard.as_ref()) {
+            return Ok(suppressed);
+        }
 
         // Re-check clipboard sequence WHILE holding the open clipboard lock so a late export
         // never clobbers text/images the user copied while compression was running!
         if let Some(exp_seq) = expected_seq {
             let cur_seq = GetClipboardSequenceNumber();
             if exp_seq == 0 || cur_seq == 0 || cur_seq != exp_seq {
-                let _ = GlobalFree(Some(hglobal));
                 return Ok(ClipboardCopyOutcome::SkippedSequenceChanged {
                     expected_seq: exp_seq,
                     actual_seq: cur_seq,
@@ -151,21 +272,34 @@ pub fn copy_file_to_clipboard_hdrop_guarded(
             }
         }
 
-        if let Err(e) = EmptyClipboard().context("EmptyClipboard failed") {
-            let _ = GlobalFree(Some(hglobal));
-            return Err(e);
-        }
+        EmptyClipboard().context("EmptyClipboard failed")?;
 
-        if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hglobal.0)))
-            .context("SetClipboardData(CF_HDROP) failed")
-        {
-            // Ownership transfers ONLY when SetClipboardData succeeds.
-            let _ = GlobalFree(Some(hglobal));
-            return Err(e);
+        let raw_handle = HANDLE(hglobal_guard.raw().0);
+        SetClipboardData(CF_HDROP.0 as u32, Some(raw_handle))
+            .context("SetClipboardData(CF_HDROP) failed")?;
+        // Ownership of `HGLOBAL` transferred to the OS clipboard on `SetClipboardData` success:
+        hglobal_guard.disarm();
+
+        // Race Point 3: Re-verify `live_privacy_revision` immediately AFTER `SetClipboardData` and BEFORE `CloseClipboard`
+        // (while still holding the OS clipboard lock so no external process can observe the write):
+        // if `privacy_revision` changed mid-write, immediately revoke via `EmptyClipboard()` before `CloseClipboard()`!
+        on_after_set_before_close();
+        if let Err(suppressed) = check_live_privacy_guard(privacy_guard.as_ref()) {
+            let _ = EmptyClipboard();
+            return Ok(suppressed);
         }
 
         Ok(ClipboardCopyOutcome::Copied)
     }
+}
+
+/// Sequence-guarded `CF_HDROP` copy helper without privacy revision gating (used for explicit user `Copy Last Clip`).
+pub fn copy_file_to_clipboard_hdrop_guarded(
+    owner_hwnd: Option<HWND>,
+    path: &Path,
+    expected_seq: Option<u32>,
+) -> Result<ClipboardCopyOutcome> {
+    copy_file_to_clipboard_guarded(owner_hwnd, path, expected_seq, None)
 }
 
 /// Unconditional `CF_HDROP` copy helper (used for explicit "Copy Last Clip" user actions and `--test-clipboard`).
