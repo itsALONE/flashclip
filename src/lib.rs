@@ -74,6 +74,46 @@ pub const MAX_RECOVERY_ATTEMPTS: u32 = 8;
 pub const EPOCH_EXHAUSTED_FAULT_MSG: &str =
     "Capture epoch counter exhausted; restart FlashClip";
 
+/// A manual refresh also requests recovery, so it must not outlive an exhaustion fault.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum DeferredDisplayRefresh {
+    #[default]
+    None,
+    Automatic(Instant),
+    Manual(Instant),
+}
+
+impl DeferredDisplayRefresh {
+    fn debounce_topology_change(&mut self) {
+        let deadline = Instant::now() + DISPLAY_DEBOUNCE_DURATION;
+        *self = match self {
+            Self::Manual(_) => Self::Manual(deadline),
+            _ => Self::Automatic(deadline),
+        };
+    }
+
+    fn cancel_manual(&mut self) {
+        if matches!(self, Self::Manual(_)) {
+            *self = Self::None;
+        }
+    }
+
+    /// Returns whether the due refresh was manual. Audio privacy rotation can also
+    /// fault the epoch between scheduling a manual refresh and its deadline.
+    pub fn take_due(&mut self, now: Instant, phase: &RuntimePhase) -> Option<bool> {
+        if matches!(phase, RuntimePhase::Faulted(msg) if msg == EPOCH_EXHAUSTED_FAULT_MSG) {
+            self.cancel_manual();
+        }
+        let manual = match self {
+            Self::Manual(deadline) if now >= *deadline => true,
+            Self::Automatic(deadline) if now >= *deadline => false,
+            _ => return None,
+        };
+        *self = Self::None;
+        Some(manual)
+    }
+}
+
 /// Abstraction over an active video capture/encoder pipeline (`LivePipeline` in production,
 /// or an instrumented mock pipeline in regression tests) so `fault_on_epoch_exhaustion` and
 /// supervisor command handlers unconditionally retire and clear `*pipeline = None`.
@@ -121,6 +161,7 @@ pub fn fault_on_epoch_exhaustion<P: ActiveCapturePipeline>(
     epoch_health_opt: &mut Option<EpochHealthGate>,
     frozen_unfocused_game: &mut Option<String>,
     force_rebuild: &mut bool,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -130,6 +171,7 @@ pub fn fault_on_epoch_exhaustion<P: ActiveCapturePipeline>(
     wake: Option<&UiWakeHandle>,
     stop_wait_timeout: Duration,
 ) {
+    deferred_refresh.cancel_manual();
     // 1. Immediately retire & clear active video pipeline (`*pipeline = None`):
     let pipe_ep = pipeline.as_ref().map(P::pipeline_epoch).unwrap_or(0);
     if let Some(p) = pipeline.take() {
@@ -1849,6 +1891,7 @@ pub fn execute_privacy_teardown_preserving_control_events(
     next_idle_audio_route: EffectiveAudioRoute,
     next_mic_status: EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -1967,6 +2010,7 @@ pub fn execute_privacy_teardown_preserving_control_events(
             epoch_health_opt,
             &mut no_frozen,
             &mut rebuild_flag,
+            deferred_refresh,
             retry_after,
             current_phase,
             last_error,
@@ -2133,6 +2177,7 @@ pub fn prepare_pipeline_rebuild_epoch_with_pipeline<P: ActiveCapturePipeline>(
     effective_audio_route: &mut EffectiveAudioRoute,
     effective_mic_status: &mut EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2190,6 +2235,7 @@ pub fn prepare_pipeline_rebuild_epoch_with_pipeline<P: ActiveCapturePipeline>(
                 epoch_health_opt,
                 frozen_unfocused_game,
                 force_rebuild,
+                deferred_refresh,
                 retry_after,
                 current_phase,
                 last_error,
@@ -2216,6 +2262,7 @@ pub fn prepare_pipeline_rebuild_epoch(
     effective_audio_route: &mut EffectiveAudioRoute,
     effective_mic_status: &mut EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2243,6 +2290,7 @@ pub fn prepare_pipeline_rebuild_epoch(
         effective_audio_route,
         effective_mic_status,
         recovery_attempt,
+        deferred_refresh,
         retry_after,
         current_phase,
         last_error,
@@ -2280,6 +2328,7 @@ pub fn handle_supervisor_pause_command(
     effective_audio_route: &mut EffectiveAudioRoute,
     effective_mic_status: &mut EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2314,6 +2363,7 @@ pub fn handle_supervisor_pause_command(
         next_route,
         next_mic,
         recovery_attempt,
+        deferred_refresh,
         retry_after,
         current_phase,
         last_error,
@@ -2360,6 +2410,7 @@ pub fn handle_supervisor_resume_command(
     effective_audio_route: &mut EffectiveAudioRoute,
     effective_mic_status: &mut EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2399,6 +2450,7 @@ pub fn handle_supervisor_resume_command(
                     epoch_health_opt,
                     &mut no_frozen,
                     &mut rebuild_flag,
+                    deferred_refresh,
                     retry_after,
                     current_phase,
                     last_error,
@@ -2530,6 +2582,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
     effective_audio_route: &mut EffectiveAudioRoute,
     effective_mic_status: &mut EffectiveMicStatus,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2581,6 +2634,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
                 next_route,
                 next_mic,
                 recovery_attempt,
+                deferred_refresh,
                 retry_after,
                 current_phase,
                 last_error,
@@ -2637,6 +2691,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
                 epoch_health_opt,
                 frozen_unfocused_game,
                 &mut rebuild_flag,
+                deferred_refresh,
                 retry_after,
                 current_phase,
                 last_error,
@@ -2684,6 +2739,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
             next_route,
             next_mic,
             recovery_attempt,
+            deferred_refresh,
             retry_after,
             current_phase,
             last_error,
@@ -2817,6 +2873,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
                 epoch_health_opt,
                 frozen_unfocused_game,
                 &mut rebuild_flag,
+                deferred_refresh,
                 retry_after,
                 current_phase,
                 last_error,
@@ -2857,6 +2914,7 @@ pub fn handle_supervisor_apply_config_audio_and_recovery(
                 epoch_health_opt,
                 frozen_unfocused_game,
                 &mut rebuild_flag,
+                deferred_refresh,
                 retry_after,
                 current_phase,
                 last_error,
@@ -2895,10 +2953,9 @@ pub fn handle_supervisor_refresh_displays_command<P: ActiveCapturePipeline>(
     privacy_gate: &PrivacyClipboardGate,
     epoch_health_opt: &mut Option<EpochHealthGate>,
     frozen_unfocused_game: &mut Option<String>,
-    user_requested_display_refresh: &mut bool,
-    topology_debounce_until: &mut Option<Instant>,
     force_rebuild: &mut bool,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2909,8 +2966,6 @@ pub fn handle_supervisor_refresh_displays_command<P: ActiveCapturePipeline>(
     stop_wait_timeout: Duration,
 ) {
     if epoch == u64::MAX {
-        *user_requested_display_refresh = false;
-        *topology_debounce_until = None;
         fault_on_epoch_exhaustion(
             EPOCH_EXHAUSTED_FAULT_MSG,
             false,
@@ -2923,6 +2978,7 @@ pub fn handle_supervisor_refresh_displays_command<P: ActiveCapturePipeline>(
             epoch_health_opt,
             frozen_unfocused_game,
             force_rebuild,
+            deferred_refresh,
             retry_after,
             current_phase,
             last_error,
@@ -2934,8 +2990,8 @@ pub fn handle_supervisor_refresh_displays_command<P: ActiveCapturePipeline>(
         );
     } else {
         reset_phase_for_retry(current_phase, recovery_attempt, retry_after, last_error);
-        *user_requested_display_refresh = true;
-        *topology_debounce_until = Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+        *deferred_refresh =
+            DeferredDisplayRefresh::Manual(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
     }
 }
 
@@ -2959,6 +3015,7 @@ pub fn handle_supervisor_pin_current_game_command<P: ActiveCapturePipeline>(
     frozen_unfocused_game: &mut Option<String>,
     force_rebuild: &mut bool,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -2992,6 +3049,7 @@ pub fn handle_supervisor_pin_current_game_command<P: ActiveCapturePipeline>(
             epoch_health_opt,
             frozen_unfocused_game,
             force_rebuild,
+            deferred_refresh,
             retry_after,
             current_phase,
             last_error,
@@ -3032,6 +3090,7 @@ pub fn handle_supervisor_clear_pinned_game_command<P: ActiveCapturePipeline>(
     frozen_unfocused_game: &mut Option<String>,
     force_rebuild: &mut bool,
     recovery_attempt: &mut u32,
+    deferred_refresh: &mut DeferredDisplayRefresh,
     retry_after: &mut Option<Instant>,
     current_phase: &mut RuntimePhase,
     last_error: &mut Option<String>,
@@ -3056,6 +3115,7 @@ pub fn handle_supervisor_clear_pinned_game_command<P: ActiveCapturePipeline>(
             epoch_health_opt,
             frozen_unfocused_game,
             force_rebuild,
+            deferred_refresh,
             retry_after,
             current_phase,
             last_error,
@@ -3216,8 +3276,7 @@ fn run_supervisor_loop(
     let mut last_error: Option<String> = None;
     let mut recovery_attempt: u32 = 0;
     let mut retry_after: Option<Instant> = None;
-    let mut topology_debounce_until: Option<Instant> = None;
-    let mut user_requested_display_refresh = false;
+    let mut deferred_refresh = DeferredDisplayRefresh::None;
     let mut last_game_poll = Instant::now() - Duration::from_secs(1);
     let mut last_idle_check = Instant::now();
     let mut last_mem_check = Instant::now();
@@ -3325,6 +3384,7 @@ fn run_supervisor_loop(
                         &mut effective_audio_route,
                         &mut effective_mic_status,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3360,7 +3420,7 @@ fn run_supervisor_loop(
                 SupervisorCmd::DisplayTopologyChanged => {
                     // Automatic OS `WM_DISPLAYCHANGE`: debounce topology check WITHOUT resetting `recovery_attempt`
                     // or clearing `RuntimePhase::Faulted`!
-                    topology_debounce_until = Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+                    deferred_refresh.debounce_topology_change();
                 }
                 SupervisorCmd::RefreshDisplays => {
                     handle_supervisor_refresh_displays_command(
@@ -3372,10 +3432,9 @@ fn run_supervisor_loop(
                         &privacy_gate,
                         &mut epoch_health_opt,
                         &mut frozen_unfocused_game,
-                        &mut user_requested_display_refresh,
-                        &mut topology_debounce_until,
                         &mut force_rebuild,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3412,6 +3471,7 @@ fn run_supervisor_loop(
                         &mut effective_audio_route,
                         &mut effective_mic_status,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3440,6 +3500,7 @@ fn run_supervisor_loop(
                         &mut effective_audio_route,
                         &mut effective_mic_status,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3481,6 +3542,7 @@ fn run_supervisor_loop(
                         &mut frozen_unfocused_game,
                         &mut force_rebuild,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3507,6 +3569,7 @@ fn run_supervisor_loop(
                         &mut frozen_unfocused_game,
                         &mut force_rebuild,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -3561,6 +3624,7 @@ fn run_supervisor_loop(
                             next_route,
                             next_mic,
                             &mut recovery_attempt,
+                            &mut deferred_refresh,
                             &mut retry_after,
                             &mut current_phase,
                             &mut last_error,
@@ -3750,9 +3814,7 @@ fn run_supervisor_loop(
         }
 
         // 2. Debounced display topology refresh (`WM_DISPLAYCHANGE` vs manual `RefreshDisplays`):
-        if topology_debounce_until.is_some_and(|t| Instant::now() >= t) {
-            topology_debounce_until = None;
-            let user_refresh = std::mem::replace(&mut user_requested_display_refresh, false);
+        if let Some(user_refresh) = deferred_refresh.take_due(Instant::now(), &current_phase) {
             let fresh_displays = enumerate_displays();
             let active_disp_ref = pipeline_opt.as_ref().map(|p| &p.display);
 
@@ -4120,6 +4182,7 @@ fn run_supervisor_loop(
                         &mut effective_audio_route,
                         &mut effective_mic_status,
                         &mut recovery_attempt,
+                        &mut deferred_refresh,
                         &mut retry_after,
                         &mut current_phase,
                         &mut last_error,
@@ -4457,8 +4520,7 @@ fn run_supervisor_loop(
                                 Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
                                 | Ok(AcquireFrameOutcome::ItemClosed) => {
                                     keep_pipe = false;
-                                    topology_debounce_until =
-                                        Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+                                    deferred_refresh.debounce_topology_change();
                                 }
                                 Ok(AcquireFrameOutcome::DeviceLost { hr, reason_hr }) => {
                                     schedule_pipeline_recovery(
@@ -4551,8 +4613,7 @@ fn run_supervisor_loop(
                                         Ok(AcquireFrameOutcome::OutputDimensionsChanged { .. })
                                         | Ok(AcquireFrameOutcome::ItemClosed) => {
                                             keep_pipe = false;
-                                            topology_debounce_until =
-                                                Some(Instant::now() + DISPLAY_DEBOUNCE_DURATION);
+                                            deferred_refresh.debounce_topology_change();
                                         }
                                         Ok(AcquireFrameOutcome::DeviceLost { hr, reason_hr }) => {
                                             schedule_pipeline_recovery(

@@ -65,9 +65,10 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    ActiveCapturePipeline, ApplyConfigRecoveryDecision, CaptureEngine, EPOCH_EXHAUSTED_FAULT_MSG,
-    ForegroundFocusSample, MAX_RECOVERY_ATTEMPTS, RetiringAudioEpochTracker, RetiringEpochSpan,
-    admits_outcome_auto_clipboard_copy, advance_epoch, apply_privacy_boundary_epoch_reset,
+    ActiveCapturePipeline, ApplyConfigRecoveryDecision, CaptureEngine, DeferredDisplayRefresh,
+    EPOCH_EXHAUSTED_FAULT_MSG, ForegroundFocusSample, MAX_RECOVERY_ATTEMPTS,
+    RetiringAudioEpochTracker, RetiringEpochSpan, admits_outcome_auto_clipboard_copy,
+    advance_epoch, apply_privacy_boundary_epoch_reset,
     drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
     handle_supervisor_apply_config_audio_and_recovery,
@@ -5770,6 +5771,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
             &mut effective_route,
             &mut effective_mic,
             &mut recovery_attempt,
+            &mut DeferredDisplayRefresh::default(),
             &mut retry_after,
             &mut current_phase,
             &mut last_error,
@@ -5824,6 +5826,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
             &mut effective_route,
             &mut effective_mic,
             &mut recovery_attempt,
+            &mut DeferredDisplayRefresh::default(),
             &mut retry_after,
             &mut current_phase,
             &mut last_error,
@@ -5915,6 +5918,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -5950,6 +5954,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6014,6 +6019,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6051,6 +6057,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6080,6 +6087,7 @@ fn regression_p2_r9_01_pause_and_resume_never_discard_undrained_encoder_failed_a
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6212,6 +6220,7 @@ fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undra
             &mut effective_route,
             &mut effective_mic,
             &mut recovery_attempt,
+            &mut DeferredDisplayRefresh::default(),
             &mut retry_after,
             &mut current_phase,
             &mut last_error,
@@ -6282,6 +6291,7 @@ fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undra
                 &mut effective_route,
                 &mut effective_mic,
                 &mut recovery_attempt,
+                &mut DeferredDisplayRefresh::default(),
                 &mut retry_after,
                 &mut current_phase,
                 &mut last_error,
@@ -6351,6 +6361,7 @@ fn regression_p2_r9_02_apply_config_live_and_privacy_updates_never_discard_undra
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6529,6 +6540,7 @@ fn regression_p2_r10_01_non_privacy_pipeline_rebuild_registers_departing_epoch_a
             &mut effective_route,
             &mut effective_mic,
             &mut recovery_attempt,
+            &mut DeferredDisplayRefresh::default(),
             &mut retry_after,
             &mut current_phase,
             &mut last_error,
@@ -6859,6 +6871,7 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6909,6 +6922,7 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6946,6 +6960,7 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -6983,6 +6998,7 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut DeferredDisplayRefresh::default(),
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7175,12 +7191,11 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
     // 1. Trigger manual `RefreshDisplays` while `unconfirmed_fence` is NOT yet confirmed:
     let mut no_pipe: Option<MockActivePipeline> = None;
     let mut frozen_unfocused = None;
-    let mut user_refresh = false;
-    let mut debounce_until = None;
     let mut force_rebuild = false;
     current_phase = RuntimePhase::Faulted("Prior transient GPU fault".to_string());
     recovery_attempt = MAX_RECOVERY_ATTEMPTS;
 
+    let mut deferred_refresh = DeferredDisplayRefresh::None;
     handle_supervisor_refresh_displays_command(
         epoch,
         &mut no_pipe,
@@ -7190,10 +7205,9 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         &privacy_gate,
         &mut epoch_health,
         &mut frozen_unfocused,
-        &mut user_refresh,
-        &mut debounce_until,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7203,9 +7217,12 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         None,
         Duration::from_millis(20),
     );
+    assert!(matches!(
+        deferred_refresh,
+        DeferredDisplayRefresh::Manual(_)
+    ));
     assert_eq!(current_phase, RuntimePhase::Starting);
     assert_eq!(recovery_attempt, 0);
-    assert!(user_refresh);
     assert!(
         tracker.is_tracking_retiring_epoch(retiring_ep),
         "RefreshDisplays wiped unconfirmed retiring epoch before stop fence confirmation!"
@@ -7243,6 +7260,7 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7273,6 +7291,7 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7309,6 +7328,7 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         &mut frozen_unfocused,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7333,6 +7353,7 @@ fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_ret
         &mut frozen_unfocused,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7539,8 +7560,6 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         Instant::now(),
     ));
     let mut frozen_unfocused = Some("eldenring".to_string());
-    let mut user_refresh = true;
-    let mut debounce_until = Some(Instant::now() + Duration::from_secs(1));
     let mut force_rebuild = true;
     let mut recovery_attempt = 1u32;
     let mut retry_after = Some(Instant::now() + Duration::from_secs(5));
@@ -7548,6 +7567,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
     let mut last_error = None;
     rb.lock().set_paused(false);
 
+    let mut deferred_refresh = DeferredDisplayRefresh::Manual(Instant::now());
     handle_supervisor_refresh_displays_command(
         u64::MAX,
         &mut pipeline,
@@ -7557,10 +7577,9 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         &privacy_gate,
         &mut epoch_health,
         &mut frozen_unfocused,
-        &mut user_refresh,
-        &mut debounce_until,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7581,8 +7600,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
     );
     assert!(epoch_health.is_none());
     assert!(frozen_unfocused.is_none());
-    assert!(!user_refresh);
-    assert!(debounce_until.is_none());
+    assert_eq!(deferred_refresh, DeferredDisplayRefresh::None);
     assert!(!force_rebuild);
     assert!(retry_after.is_none());
     assert_eq!(
@@ -7640,6 +7658,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         &mut frozen_unfocused,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7695,6 +7714,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         &mut frozen_unfocused,
         &mut force_rebuild,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7739,6 +7759,8 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
     retry_after = Some(Instant::now() + Duration::from_secs(5));
     current_phase = RuntimePhase::Ready;
 
+    // A manual refresh queued before the final epoch must not undo this fault.
+    deferred_refresh = DeferredDisplayRefresh::Manual(Instant::now() + Duration::from_secs(1));
     let next_ep = prepare_pipeline_rebuild_epoch_with_pipeline(
         false,
         &mut pipeline_rebuild,
@@ -7753,6 +7775,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         &mut effective_route,
         &mut effective_mic,
         &mut recovery_attempt,
+        &mut deferred_refresh,
         &mut retry_after,
         &mut current_phase,
         &mut last_error,
@@ -7764,6 +7787,7 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
         &mut cancel_save,
     );
     assert_eq!(next_ep, None);
+    assert_eq!(deferred_refresh, DeferredDisplayRefresh::None);
     assert!(pipeline_rebuild.is_none() && retired_rebuild.load(Ordering::SeqCst));
     assert_eq!(audio_ctrl.command_mailbox().active_epoch(), 0);
     assert!(!force_rebuild);
@@ -7774,4 +7798,20 @@ fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pin
     );
 
     audio_ctrl.shutdown_and_join();
+}
+
+#[test]
+fn deferred_manual_refresh_cannot_retry_an_exhausted_epoch() {
+    let now = Instant::now();
+    let exhausted = RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string());
+    let mut refresh = DeferredDisplayRefresh::Manual(now);
+    assert_eq!(refresh.take_due(now, &exhausted), None);
+    assert_eq!(refresh, DeferredDisplayRefresh::None);
+
+    // Automatic topology updates and manual recovery from ordinary faults still work.
+    refresh = DeferredDisplayRefresh::Automatic(now);
+    assert_eq!(refresh.take_due(now, &exhausted), Some(false));
+    refresh = DeferredDisplayRefresh::Manual(now);
+    let recoverable = RuntimePhase::Faulted("Encoder error".into());
+    assert_eq!(refresh.take_due(now, &recoverable), Some(true));
 }
