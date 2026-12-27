@@ -297,7 +297,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for GenerationActivationHandl
 #[implement(IMMNotificationClient)]
 struct EndpointChangeMonitor {
     render_changed_flag: Arc<AtomicBool>,
-    capture_changed_flag: Arc<AtomicBool>,
+    mic_change_seq: Arc<AtomicU64>,
 }
 
 impl IMMNotificationClient_Impl for EndpointChangeMonitor_Impl {
@@ -307,18 +307,18 @@ impl IMMNotificationClient_Impl for EndpointChangeMonitor_Impl {
         _dwnewstate: DEVICE_STATE,
     ) -> windows_core::Result<()> {
         self.render_changed_flag.store(true, Ordering::Release);
-        self.capture_changed_flag.store(true, Ordering::Release);
+        self.mic_change_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
-        self.capture_changed_flag.store(true, Ordering::Release);
+        self.mic_change_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
         self.render_changed_flag.store(true, Ordering::Release);
-        self.capture_changed_flag.store(true, Ordering::Release);
+        self.mic_change_seq.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -332,7 +332,7 @@ impl IMMNotificationClient_Impl for EndpointChangeMonitor_Impl {
             if flow == eRender {
                 self.render_changed_flag.store(true, Ordering::Release);
             } else if flow == eCapture {
-                self.capture_changed_flag.store(true, Ordering::Release);
+                self.mic_change_seq.fetch_add(1, Ordering::AcqRel);
             }
         }
         Ok(())
@@ -1187,6 +1187,27 @@ pub enum AudioWorkerCmd {
         epoch: u64,
         new_default_mic_id: String,
     },
+    /// Test hook updating `WorkerMicPrivacyTracker`'s simulated default mic state (even while idle between
+    /// `StopStream` and `StartEpochWithMix`) and optionally incrementing `mic_change_seq`.
+    SimulateInjectMicNotification {
+        new_default_mic_id: Option<String>,
+        force_mic_open_failure: bool,
+        bump_mic_change_seq: bool,
+    },
+    /// Test hook simulating a default-mic change notification (`mic_change_seq` bump + `new_default_mic_id`)
+    /// arriving AFTER the pre-rebuild mic check (`1b`) and BEFORE the render-output rebuild completes.
+    SimulateMicChangeBetweenPreCheckAndRenderRebuild {
+        epoch: u64,
+        previous_active_mic_id: Option<String>,
+        new_default_mic_id: String,
+    },
+    /// Test hook emitting `PrivacyRouteChanged` for `epoch` while arming an `EncoderFailed` for `epoch`
+    /// to fire during outgoing session teardown (after `PrivacyRouteChanged` is drained and before stop completes).
+    SimulatePrivacyChangeWithLateStopEncodeFailure {
+        epoch: u64,
+        reason: String,
+        encode_error: String,
+    },
     /// Test hook simulating a default microphone present in Windows (`default_mic_id`) that repeatedly fails
     /// to open (`unavailable/denied`) across accelerated `retry_interval_ms` retry ticks.
     SimulatePersistentMicOpenFailure {
@@ -1199,6 +1220,9 @@ pub enum AudioWorkerCmd {
         error: String,
     },
     StopStream,
+    /// Stops the active audio stream AND resets the worker's default-mic privacy baseline because the supervisor
+    /// has already rotated `privacy_revision` and flushed buffered history.
+    StopStreamResetPrivacy,
     Shutdown,
 }
 
@@ -1270,8 +1294,27 @@ impl AudioControlMailbox {
         let ev_epoch = ev.epoch();
         {
             let mut q = self.events.lock();
-            // Purge stale events from superseded epochs so memory stays strictly O(1):
-            q.retain(|existing| existing.epoch() >= ev_epoch);
+            // Purge stale routine events from superseded epochs while preserving unread critical
+            // failure/privacy transitions (`EncoderFailed` / `PrivacyRouteChanged`, bounded to O(1)):
+            let critical_retained = q
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        AudioControlEvent::EncoderFailed { .. }
+                            | AudioControlEvent::PrivacyRouteChanged { .. }
+                    )
+                })
+                .count();
+            q.retain(|existing| {
+                existing.epoch() >= ev_epoch
+                    || (critical_retained <= 4
+                        && matches!(
+                            existing,
+                            AudioControlEvent::EncoderFailed { .. }
+                                | AudioControlEvent::PrivacyRouteChanged { .. }
+                        ))
+            });
 
             // Coalesce same-epoch duplicate variants without ever losing distinct control transitions:
             match &ev {
@@ -1348,13 +1391,18 @@ impl AudioControlMailbox {
 /// via in-place per-epoch command coalescing and waking `WaitForMultipleObjects` immediately via Win32 event.
 pub struct AudioCommandMailbox {
     stop_flag: AtomicBool,
+    worker_exited: AtomicBool,
     stream_enabled: AtomicBool,
+    reset_mic_privacy_requested: AtomicBool,
     active_epoch: AtomicU64,
     generation: AtomicU64,
     mic_enabled: AtomicBool,
     mic_muted: AtomicBool,
     system_gain_bits: AtomicU32,
     mic_gain_bits: AtomicU32,
+    stop_fence_requested: AtomicU64,
+    stop_fence_completed: ParkingMutex<u64>,
+    stop_fence_cvar: ParkingCondvar,
     queue: ParkingMutex<VecDeque<(u64, AudioWorkerCmd)>>,
     cvar: ParkingCondvar,
     worker_wake_event: Option<OwnedHandle>,
@@ -1369,13 +1417,18 @@ impl AudioCommandMailbox {
         };
         Arc::new(Self {
             stop_flag: AtomicBool::new(false),
+            worker_exited: AtomicBool::new(false),
             stream_enabled: AtomicBool::new(false),
+            reset_mic_privacy_requested: AtomicBool::new(false),
             active_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             mic_enabled: AtomicBool::new(false),
             mic_muted: AtomicBool::new(false),
             system_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
             mic_gain_bits: AtomicU32::new(1.0_f32.to_bits()),
+            stop_fence_requested: AtomicU64::new(0),
+            stop_fence_completed: ParkingMutex::new(0),
+            stop_fence_cvar: ParkingCondvar::new(),
             queue: ParkingMutex::new(VecDeque::with_capacity(8)),
             cvar: ParkingCondvar::new(),
             worker_wake_event,
@@ -1466,6 +1519,17 @@ impl AudioCommandMailbox {
                     q.clear();
                     q.push_back((g, AudioWorkerCmd::StopStream));
                 }
+                AudioWorkerCmd::StopStreamResetPrivacy => {
+                    self.stream_enabled.store(false, Ordering::Release);
+                    self.mic_enabled.store(false, Ordering::Release);
+                    self.mic_muted.store(true, Ordering::Release);
+                    self.active_epoch.store(0, Ordering::Release);
+                    self.reset_mic_privacy_requested
+                        .store(true, Ordering::Release);
+                    let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                    q.clear();
+                    q.push_back((g, AudioWorkerCmd::StopStreamResetPrivacy));
+                }
                 AudioWorkerCmd::StartEpoch { epoch, mode, .. } => {
                     self.active_epoch.store(*epoch, Ordering::Release);
                     self.stream_enabled
@@ -1477,7 +1541,9 @@ impl AudioCommandMailbox {
                     self.mic_gain_bits
                         .store(1.0_f32.to_bits(), Ordering::Release);
                     let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    q.clear();
+                    q.retain(|(_, existing)| {
+                        matches!(existing, AudioWorkerCmd::SimulateInjectMicNotification { .. })
+                    });
                     q.push_back((g, cmd));
                 }
                 AudioWorkerCmd::StartEpochWithMix {
@@ -1497,7 +1563,9 @@ impl AudioCommandMailbox {
                     self.mic_gain_bits
                         .store(mic.mic_gain.to_bits(), Ordering::Release);
                     let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-                    q.clear();
+                    q.retain(|(_, existing)| {
+                        matches!(existing, AudioWorkerCmd::SimulateInjectMicNotification { .. })
+                    });
                     q.push_back((g, cmd));
                 }
                 AudioWorkerCmd::UpdateMixParams {
@@ -1556,6 +1624,86 @@ impl AudioCommandMailbox {
 
     fn pop_front(&self) -> Option<(u64, AudioWorkerCmd)> {
         self.queue.lock().pop_front()
+    }
+
+    #[inline]
+    fn take_mic_privacy_reset_requested(&self) -> bool {
+        self.reset_mic_privacy_requested
+            .swap(false, Ordering::AcqRel)
+    }
+
+    fn request_stop_fence(&self, reset_privacy: bool) -> u64 {
+        let fence_seq;
+        {
+            let mut q = self.queue.lock();
+            if self.is_stopped() {
+                return self.stop_fence_requested.load(Ordering::Acquire);
+            }
+            self.stream_enabled.store(false, Ordering::Release);
+            self.mic_enabled.store(false, Ordering::Release);
+            self.mic_muted.store(true, Ordering::Release);
+            self.active_epoch.store(0, Ordering::Release);
+            if reset_privacy {
+                self.reset_mic_privacy_requested
+                    .store(true, Ordering::Release);
+            }
+            let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            q.clear();
+            q.push_back((
+                g,
+                if reset_privacy {
+                    AudioWorkerCmd::StopStreamResetPrivacy
+                } else {
+                    AudioWorkerCmd::StopStream
+                },
+            ));
+            fence_seq = self.stop_fence_requested.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        self.cvar.notify_all();
+        if let Some(ref ev) = self.worker_wake_event {
+            unsafe {
+                let _ = SetEvent(ev.raw());
+            }
+        }
+        fence_seq
+    }
+
+    fn complete_latest_stop_fences(&self) {
+        let seq = self.stop_fence_requested.load(Ordering::Acquire);
+        if seq == 0 {
+            return;
+        }
+        let mut done = self.stop_fence_completed.lock();
+        if *done < seq {
+            *done = seq;
+            self.stop_fence_cvar.notify_all();
+        }
+    }
+
+    fn mark_worker_exited(&self) {
+        self.worker_exited.store(true, Ordering::Release);
+        let latest = self.stop_fence_requested.load(Ordering::Acquire);
+        let mut done = self.stop_fence_completed.lock();
+        if *done < latest {
+            *done = latest;
+        }
+        self.stop_fence_cvar.notify_all();
+    }
+
+    fn wait_for_stop_fence(&self, target_seq: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut done = self.stop_fence_completed.lock();
+        while *done < target_seq && !self.worker_exited.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_res = self.stop_fence_cvar.wait_for(&mut done, deadline - now);
+            if wait_res.timed_out() && *done < target_seq {
+                return false;
+            }
+        }
+        true
     }
 
     /// Drains all queued `(generation, AudioWorkerCmd)` entries in FIFO order (for deterministic unit/regression tests).
@@ -1630,6 +1778,13 @@ impl AudioCaptureController {
         self.cmd_mailbox.push(cmd);
     }
 
+    /// Stops the outgoing audio session on the worker thread and waits up to `timeout` for outgoing teardown
+    /// to complete so any late `EncoderFailed` emitted by the retiring epoch before exit is ready to drain.
+    pub fn stop_stream_and_wait(&self, reset_privacy: bool, timeout: Duration) -> bool {
+        let target_seq = self.cmd_mailbox.request_stop_fence(reset_privacy);
+        self.cmd_mailbox.wait_for_stop_fence(target_seq, timeout)
+    }
+
     /// Signals atomic stop, invalidates active audio epoch/generation, and joins the worker thread cleanly.
     pub fn shutdown_and_join(&mut self) {
         self.cmd_mailbox.push(AudioWorkerCmd::Shutdown);
@@ -1646,13 +1801,22 @@ impl Drop for AudioCaptureController {
 }
 
 /// Publishes a control/status transition to the dedicated lossless `AudioControlMailbox` (never blocked or dropped by packet congestion).
+/// Critical failure/privacy events (`EncoderFailed` / `PrivacyRouteChanged`) from an outgoing session are still delivered
+/// even if `active_epoch` was concurrently zeroed/advanced by `StopStream`, provided the worker is not shutting down.
 fn emit_control_event(
     mailbox: &AudioControlMailbox,
     cmd_mailbox: &AudioCommandMailbox,
     ev_epoch: u64,
     ev: AudioControlEvent,
 ) {
-    if cmd_mailbox.is_stopped() || cmd_mailbox.active_epoch() != ev_epoch {
+    if cmd_mailbox.is_stopped() {
+        return;
+    }
+    let allow_retiring_epoch_delivery = matches!(
+        ev,
+        AudioControlEvent::EncoderFailed { .. } | AudioControlEvent::PrivacyRouteChanged { .. }
+    );
+    if !allow_retiring_epoch_delivery && cmd_mailbox.active_epoch() != ev_epoch {
         return;
     }
     mailbox.publish(ev);
@@ -1674,6 +1838,29 @@ fn emit_audio_packet(
     });
 }
 
+/// Persistent worker-level default-microphone privacy tracker preserved across non-privacy render-output rebuilds.
+/// Uses monotonic `mic_change_seq` so a default-mic switch arriving between the pre-rebuild check and the
+/// render-output rebuild can NEVER be cleared or lost, while avoiding false positives when no mic was active.
+#[derive(Default)]
+struct WorkerMicPrivacyTracker {
+    /// Endpoint ID of the default microphone that actually opened and was active under the current
+    /// `privacy_revision` (`None` if no default microphone has been active since the last privacy boundary).
+    last_active_mic_endpoint_id: Option<String>,
+    /// Highest `mic_change_seq` value that has been compared against `last_active_mic_endpoint_id`.
+    observed_mic_change_seq: u64,
+    /// Optional test-injected live default capture endpoint ID, preserved across non-privacy render rebuilds.
+    simulated_default_mic_id: Option<String>,
+    /// Optional test-injected persistent mic open failure flag, preserved across non-privacy render rebuilds.
+    force_mic_open_failure: bool,
+}
+
+impl WorkerMicPrivacyTracker {
+    fn reset_for_privacy_boundary(&mut self, mic_change_seq: &AtomicU64) {
+        self.last_active_mic_endpoint_id = None;
+        self.observed_mic_change_seq = mic_change_seq.load(Ordering::Acquire);
+    }
+}
+
 struct EpochAudioSession {
     epoch: u64,
     mode: AudioMode,
@@ -1682,14 +1869,17 @@ struct EpochAudioSession {
     mic_spec: MicSessionSpec,
     mic_stream: Option<ActiveWasapiStream>,
     mic_status: EffectiveMicStatus,
-    /// Endpoint ID of the most recent microphone that **actually opened and was active** in this epoch (`None` if mic never opened).
-    last_active_mic_endpoint_id: Option<String>,
     last_mic_retry: Instant,
     mic_retry_interval: Duration,
-    simulated_default_mic_id: Option<String>,
     /// Test-only pending mic switch armed to fire right before the render-output check in `1b`.
     pending_race_mic_id_before_render: Option<String>,
-    force_mic_open_failure: bool,
+    /// Test-only pending mic switch armed to fire right AFTER the pre-rebuild mic check in `1b`
+    /// and BEFORE the render-output rebuild completes.
+    pending_mic_change_after_pre_rebuild_check: Option<String>,
+    /// Test-only flag allowing render-endpoint invalidation simulation even on headless machines without speakers.
+    force_simulated_render_switch: bool,
+    /// Test-only late `EncoderFailed` error emitted during outgoing session teardown before stop fence completes.
+    emit_encode_failure_on_teardown: Option<String>,
     aac_encoder: Option<AudioAacEncoder>,
     mixer: RealTimeAudioMixer,
     origin_qpc_hns: Option<i64>,
@@ -1702,6 +1892,27 @@ struct EpochAudioSession {
     last_discord_rescan: Instant,
     route_invalidated_sent: bool,
     privacy_route_changed_sent: bool,
+}
+
+fn teardown_epoch_session(
+    session_opt: &mut Option<EpochAudioSession>,
+    control_mailbox: &AudioControlMailbox,
+    cmd_mailbox: &AudioCommandMailbox,
+) {
+    if let Some(mut old_sess) = session_opt.take()
+        && let Some(err) = old_sess.emit_encode_failure_on_teardown.take()
+    {
+        emit_control_event(
+            control_mailbox,
+            cmd_mailbox,
+            old_sess.epoch,
+            AudioControlEvent::EncoderFailed {
+                epoch: old_sess.epoch,
+                error: err,
+            },
+        );
+    }
+    cmd_mailbox.complete_latest_stop_fences();
 }
 
 /// Applies an ordered `SetFocusGracePaused` transition to an epoch's pause state and cumulative paused duration.
@@ -1718,13 +1929,13 @@ pub fn apply_focus_grace_pause_transition(
     }
 }
 
-/// Atomically checks whether an active default microphone switched underneath `sess` (consuming `capture_endpoint_changed`,
-/// and optionally re-verifying the live default endpoint ID right before any render/output rebuild commits).
-/// When an active default mic changed, immediately tears down streams and emits `AudioControlEvent::PrivacyRouteChanged`
-/// so an output-device rebuild can NEVER race ahead of or mask a concurrent/late microphone privacy change!
+/// Atomically checks whether an active default microphone switched underneath `sess` using the monotonic
+/// `mic_change_seq` counter (advancing `observed_mic_change_seq` ONLY AFTER comparing the live default capture
+/// endpoint ID against `last_active_mic_endpoint_id` and emitting `PrivacyRouteChanged` if an active mic changed).
 fn check_and_emit_active_default_mic_privacy_change(
     sess: &mut EpochAudioSession,
-    capture_endpoint_changed: &AtomicBool,
+    mic_privacy: &mut WorkerMicPrivacyTracker,
+    mic_change_seq: &AtomicU64,
     control_mailbox: &AudioControlMailbox,
     cmd_mailbox: &AudioCommandMailbox,
     force_live_verify_before_rebuild: bool,
@@ -1738,8 +1949,9 @@ fn check_and_emit_active_default_mic_privacy_change(
         return false;
     }
 
-    let cap_changed = capture_endpoint_changed.swap(false, Ordering::AcqRel);
-    if !cap_changed && !force_live_verify_before_rebuild {
+    let current_seq = mic_change_seq.load(Ordering::Acquire);
+    let seq_changed = current_seq != mic_privacy.observed_mic_change_seq;
+    if !seq_changed && !force_live_verify_before_rebuild {
         return false;
     }
 
@@ -1748,27 +1960,24 @@ fn check_and_emit_active_default_mic_privacy_change(
         .as_ref()
         .filter(|s| s.uses_default_endpoint)
         .and_then(|s| s.opened_endpoint_id.as_ref())
-        .or(sess.last_active_mic_endpoint_id.as_ref());
+        .or(mic_privacy.last_active_mic_endpoint_id.as_ref())
+        .cloned();
 
-    let uses_default_active = sess
-        .mic_stream
-        .as_ref()
-        .is_some_and(|s| s.uses_default_endpoint)
-        || prev_active_id.is_some();
-
-    if !uses_default_active {
+    let Some(prev_id) = prev_active_id else {
+        // No default microphone was active previously under this privacy revision:
+        // advance `observed_mic_change_seq` with zero false-positive `PrivacyRouteChanged`.
+        mic_privacy.observed_mic_change_seq = current_seq;
         return false;
-    }
+    };
 
-    let cur_default_id = sess
+    let cur_default_id = mic_privacy
         .simulated_default_mic_id
         .clone()
         .or_else(query_default_mic_endpoint_id);
 
-    let actually_switched = match (prev_active_id, &cur_default_id) {
-        (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
-        (None, Some(_)) | (Some(_), None) => true,
-        (None, None) => false,
+    let actually_switched = match cur_default_id.as_deref() {
+        Some(now) => !prev_id.eq_ignore_ascii_case(now),
+        None => true,
     };
 
     if actually_switched {
@@ -1776,6 +1985,8 @@ fn check_and_emit_active_default_mic_privacy_change(
         sess.route_invalidated_sent = true;
         sess.mic_stream = None;
         sess.stream = None;
+        mic_privacy.last_active_mic_endpoint_id = None;
+        mic_privacy.observed_mic_change_seq = current_seq;
         emit_control_event(
             control_mailbox,
             cmd_mailbox,
@@ -1787,6 +1998,7 @@ fn check_and_emit_active_default_mic_privacy_change(
         );
         true
     } else {
+        mic_privacy.observed_mic_change_seq = current_seq;
         false
     }
 }
@@ -1829,17 +2041,22 @@ fn start_new_audio_epoch_session(
     pinned_exe_stem: Option<String>,
     mut mic: MicSessionSpec,
     session_opt: &mut Option<EpochAudioSession>,
+    mic_privacy: &mut WorkerMicPrivacyTracker,
     render_endpoint_changed: &AtomicBool,
-    capture_endpoint_changed: &AtomicBool,
+    mic_change_seq: &AtomicU64,
     control_mailbox: &AudioControlMailbox,
     cmd_mailbox: &AudioCommandMailbox,
 ) {
-    // Drop old streams BEFORE opening new routes!
-    *session_opt = None;
+    // Drop old streams BEFORE opening new routes — NEVER clear `mic_change_seq` or `mic_privacy.last_active_mic_endpoint_id`
+    // across non-privacy render-output rebuilds!
+    teardown_epoch_session(session_opt, control_mailbox, cmd_mailbox);
     render_endpoint_changed.store(false, Ordering::Release);
-    capture_endpoint_changed.store(false, Ordering::Release);
+    if cmd_mailbox.take_mic_privacy_reset_requested() {
+        mic_privacy.reset_for_privacy_boundary(mic_change_seq);
+    }
 
     if mode == AudioMode::VideoOnly {
+        mic_privacy.reset_for_privacy_boundary(mic_change_seq);
         emit_control_event(
             control_mailbox,
             cmd_mailbox,
@@ -1901,12 +2118,100 @@ fn start_new_audio_epoch_session(
     mic.system_gain = cmd_mailbox.system_gain();
     mic.mic_gain = cmd_mailbox.mic_gain();
 
-    let (mic_stream, mic_status) =
-        open_mic_stream_guarded(&mic, cmd_mailbox, epoch, cmd_generation);
+    // Snapshot monotonic `mic_change_seq` BEFORE checking/opening default microphone so no change can slip by:
+    let seq_before_mic = mic_change_seq.load(Ordering::Acquire);
+    let default_mic_mode =
+        mic.enabled && cmd_mailbox.is_mic_enabled() && mic.endpoint_id.trim().is_empty();
+
+    if !default_mic_mode {
+        mic_privacy.last_active_mic_endpoint_id = None;
+        mic_privacy.observed_mic_change_seq = seq_before_mic;
+    } else if let Some(prev_id) = mic_privacy.last_active_mic_endpoint_id.clone() {
+        // An active default microphone previously recorded under this `privacy_revision`:
+        // compare the live default capture endpoint ID against `prev_id` BEFORE advancing `observed_mic_change_seq`!
+        let cur_default_id = mic_privacy
+            .simulated_default_mic_id
+            .clone()
+            .or_else(query_default_mic_endpoint_id);
+        let switched_during_rebuild = match cur_default_id.as_deref() {
+            Some(now) => !prev_id.eq_ignore_ascii_case(now),
+            None => true,
+        };
+        if switched_during_rebuild {
+            drop(stream);
+            mic_privacy.last_active_mic_endpoint_id = None;
+            mic_privacy.observed_mic_change_seq = seq_before_mic;
+            emit_control_event(
+                control_mailbox,
+                cmd_mailbox,
+                epoch,
+                AudioControlEvent::PrivacyRouteChanged {
+                    epoch,
+                    reason: "Default microphone changed during audio route rebuild".to_string(),
+                },
+            );
+            return;
+        }
+    }
+
+    let (mic_stream, mic_status) = if mic_privacy.force_mic_open_failure {
+        (
+            None,
+            EffectiveMicStatus::Unavailable {
+                reason: "Microphone access denied".to_string(),
+            },
+        )
+    } else {
+        open_mic_stream_guarded(&mic, cmd_mailbox, epoch, cmd_generation)
+    };
     if !cmd_mailbox.is_epoch_live(epoch) {
         drop(mic_stream);
         drop(stream);
         return;
+    }
+
+    if default_mic_mode {
+        if let Some(ref prev_id) = mic_privacy.last_active_mic_endpoint_id {
+            // Also verify the actually opened default endpoint ID (when not using a simulated override):
+            if mic_privacy.simulated_default_mic_id.is_none()
+                && let Some(opened_id) = mic_stream
+                    .as_ref()
+                    .filter(|s| s.uses_default_endpoint)
+                    .and_then(|s| s.opened_endpoint_id.as_deref())
+                && !prev_id.eq_ignore_ascii_case(opened_id)
+            {
+                drop(mic_stream);
+                drop(stream);
+                mic_privacy.last_active_mic_endpoint_id = None;
+                mic_privacy.observed_mic_change_seq = seq_before_mic;
+                emit_control_event(
+                    control_mailbox,
+                    cmd_mailbox,
+                    epoch,
+                    AudioControlEvent::PrivacyRouteChanged {
+                        epoch,
+                        reason: "Default microphone switched during audio stream activation"
+                            .to_string(),
+                    },
+                );
+                return;
+            }
+        } else if !mic_privacy.force_mic_open_failure
+            && (mic_stream
+                .as_ref()
+                .is_some_and(|s| s.uses_default_endpoint)
+                || mic_privacy.simulated_default_mic_id.is_some())
+        {
+            mic_privacy.last_active_mic_endpoint_id = mic_privacy
+                .simulated_default_mic_id
+                .clone()
+                .or_else(|| {
+                    mic_stream
+                        .as_ref()
+                        .and_then(|s| s.opened_endpoint_id.clone())
+                });
+        }
+        mic_privacy.observed_mic_change_seq = seq_before_mic;
     }
 
     let mic_rate = mic_stream
@@ -1944,10 +2249,6 @@ fn start_new_audio_epoch_session(
         mic.muted,
     );
 
-    let initial_active_mic_id = mic_stream
-        .as_ref()
-        .and_then(|s| s.opened_endpoint_id.clone());
-
     *session_opt = Some(EpochAudioSession {
         epoch,
         mode,
@@ -1956,12 +2257,12 @@ fn start_new_audio_epoch_session(
         mic_spec: mic,
         mic_stream,
         mic_status,
-        last_active_mic_endpoint_id: initial_active_mic_id,
         last_mic_retry: Instant::now(),
         mic_retry_interval: Duration::from_secs(2),
-        simulated_default_mic_id: None,
         pending_race_mic_id_before_render: None,
-        force_mic_open_failure: false,
+        pending_mic_change_after_pre_rebuild_check: None,
+        force_simulated_render_switch: false,
+        emit_encode_failure_on_teardown: None,
         aac_encoder: Some(aac_encoder),
         mixer,
         origin_qpc_hns: None,
@@ -2060,7 +2361,7 @@ fn run_audio_worker(
     control_mailbox: Arc<AudioControlMailbox>,
 ) {
     let render_endpoint_changed = Arc::new(AtomicBool::new(false));
-    let capture_endpoint_changed = Arc::new(AtomicBool::new(false));
+    let mic_change_seq = Arc::new(AtomicU64::new(0));
     let mut notif_enumerator: Option<(IMMDeviceEnumerator, IMMNotificationClient)> = None;
     unsafe {
         if let Ok(en) =
@@ -2068,7 +2369,7 @@ fn run_audio_worker(
         {
             let client: IMMNotificationClient = EndpointChangeMonitor {
                 render_changed_flag: Arc::clone(&render_endpoint_changed),
-                capture_changed_flag: Arc::clone(&capture_endpoint_changed),
+                mic_change_seq: Arc::clone(&mic_change_seq),
             }
             .into();
             if en.RegisterEndpointNotificationCallback(&client).is_ok() {
@@ -2078,6 +2379,7 @@ fn run_audio_worker(
     }
 
     let mut session_opt: Option<EpochAudioSession> = None;
+    let mut mic_privacy = WorkerMicPrivacyTracker::default();
 
     while !cmd_mailbox.is_stopped() {
         // Process all pending lossless commands first:
@@ -2087,11 +2389,17 @@ fn run_audio_worker(
             }
             match cmd {
                 AudioWorkerCmd::Shutdown => {
-                    session_opt = None;
+                    teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
+                    mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
                     break;
                 }
                 AudioWorkerCmd::StopStream => {
-                    session_opt = None;
+                    teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
+                }
+                AudioWorkerCmd::StopStreamResetPrivacy => {
+                    let _ = cmd_mailbox.take_mic_privacy_reset_requested();
+                    teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
+                    mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
                 }
                 AudioWorkerCmd::StartEpoch {
                     epoch,
@@ -2109,8 +2417,9 @@ fn run_audio_worker(
                         pinned_exe_stem,
                         MicSessionSpec::default(),
                         &mut session_opt,
+                        &mut mic_privacy,
                         &render_endpoint_changed,
-                        &capture_endpoint_changed,
+                        &mic_change_seq,
                         &control_mailbox,
                         &cmd_mailbox,
                     );
@@ -2132,8 +2441,9 @@ fn run_audio_worker(
                         pinned_exe_stem,
                         mic,
                         &mut session_opt,
+                        &mut mic_privacy,
                         &render_endpoint_changed,
-                        &capture_endpoint_changed,
+                        &mic_change_seq,
                         &control_mailbox,
                         &cmd_mailbox,
                     );
@@ -2280,6 +2590,7 @@ fn run_audio_worker(
                         sess.route_invalidated_sent = true;
                         sess.mic_stream = None;
                         sess.stream = None;
+                        mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
                         emit_control_event(
                             &control_mailbox,
                             &cmd_mailbox,
@@ -2296,9 +2607,9 @@ fn run_audio_worker(
                         && sess.epoch == epoch
                     {
                         // Ensure an active default mic ID is recorded (even on CI/machines without a physical mic)
-                        // and fire BOTH render and capture change flags simultaneously!
-                        if sess.last_active_mic_endpoint_id.is_none() {
-                            sess.last_active_mic_endpoint_id =
+                        // and fire BOTH render and monotonic `mic_change_seq` simultaneously!
+                        if mic_privacy.last_active_mic_endpoint_id.is_none() {
+                            mic_privacy.last_active_mic_endpoint_id =
                                 Some("simulated_active_default_mic_old".to_string());
                         }
                         if let Some(ref mut st) = sess.stream {
@@ -2311,9 +2622,10 @@ fn run_audio_worker(
                                     Some("simulated_active_default_mic_old".to_string());
                             }
                         }
-                        sess.simulated_default_mic_id = Some(new_default_mic_id);
+                        mic_privacy.simulated_default_mic_id = Some(new_default_mic_id);
+                        sess.force_simulated_render_switch = true;
                         render_endpoint_changed.store(true, Ordering::Release);
-                        capture_endpoint_changed.store(true, Ordering::Release);
+                        mic_change_seq.fetch_add(1, Ordering::AcqRel);
                     }
                 }
                 AudioWorkerCmd::SimulateMicChangeRightBeforeRenderRebuild {
@@ -2323,8 +2635,8 @@ fn run_audio_worker(
                     if let Some(ref mut sess) = session_opt
                         && sess.epoch == epoch
                     {
-                        if sess.last_active_mic_endpoint_id.is_none() {
-                            sess.last_active_mic_endpoint_id =
+                        if mic_privacy.last_active_mic_endpoint_id.is_none() {
+                            mic_privacy.last_active_mic_endpoint_id =
                                 Some("simulated_active_default_mic_old".to_string());
                         }
                         if let Some(ref mut st) = sess.stream {
@@ -2337,13 +2649,82 @@ fn run_audio_worker(
                                     Some("simulated_active_default_mic_old".to_string());
                             }
                         }
-                        // Intentionally keep `capture_endpoint_changed == false` and old mic ID during `1a`,
-                        // then flip `simulated_default_mic_id` + `capture_endpoint_changed = true` right before `1b`!
-                        sess.simulated_default_mic_id =
+                        // Intentionally keep `observed_mic_change_seq == mic_change_seq` and old mic ID during `1a`,
+                        // then flip `simulated_default_mic_id` + bump `mic_change_seq` right before `1b`!
+                        mic_privacy.simulated_default_mic_id =
                             Some("simulated_active_default_mic_old".to_string());
+                        mic_privacy.observed_mic_change_seq =
+                            mic_change_seq.load(Ordering::Acquire);
                         sess.pending_race_mic_id_before_render = Some(new_default_mic_id);
-                        capture_endpoint_changed.store(false, Ordering::Release);
+                        sess.force_simulated_render_switch = true;
                         render_endpoint_changed.store(true, Ordering::Release);
+                    }
+                }
+                AudioWorkerCmd::SimulateInjectMicNotification {
+                    new_default_mic_id,
+                    force_mic_open_failure,
+                    bump_mic_change_seq,
+                } => {
+                    mic_privacy.simulated_default_mic_id = new_default_mic_id;
+                    mic_privacy.force_mic_open_failure = force_mic_open_failure;
+                    if bump_mic_change_seq {
+                        mic_change_seq.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                AudioWorkerCmd::SimulateMicChangeBetweenPreCheckAndRenderRebuild {
+                    epoch,
+                    previous_active_mic_id,
+                    new_default_mic_id,
+                } => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                    {
+                        if let Some(prev_id) = previous_active_mic_id {
+                            mic_privacy.force_mic_open_failure = false;
+                            mic_privacy.last_active_mic_endpoint_id = Some(prev_id.clone());
+                            mic_privacy.simulated_default_mic_id = Some(prev_id.clone());
+                            if let Some(ref mut ms) = sess.mic_stream {
+                                ms.uses_default_endpoint = true;
+                                ms.opened_endpoint_id = Some(prev_id);
+                            }
+                        } else {
+                            sess.mic_stream = None;
+                            mic_privacy.force_mic_open_failure = true;
+                            mic_privacy.last_active_mic_endpoint_id = None;
+                            mic_privacy.simulated_default_mic_id =
+                                Some("simulated_unopened_default_mic_old".to_string());
+                        }
+                        if let Some(ref mut st) = sess.stream {
+                            st.uses_default_endpoint = true;
+                        }
+                        mic_privacy.observed_mic_change_seq =
+                            mic_change_seq.load(Ordering::Acquire);
+                        sess.pending_mic_change_after_pre_rebuild_check = Some(new_default_mic_id);
+                        sess.force_simulated_render_switch = true;
+                        render_endpoint_changed.store(true, Ordering::Release);
+                    }
+                }
+                AudioWorkerCmd::SimulatePrivacyChangeWithLateStopEncodeFailure {
+                    epoch,
+                    reason,
+                    encode_error,
+                } => {
+                    if let Some(ref mut sess) = session_opt
+                        && sess.epoch == epoch
+                        && !sess.privacy_route_changed_sent
+                    {
+                        sess.privacy_route_changed_sent = true;
+                        sess.route_invalidated_sent = true;
+                        sess.mic_stream = None;
+                        sess.stream = None;
+                        sess.emit_encode_failure_on_teardown = Some(encode_error);
+                        mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
+                        emit_control_event(
+                            &control_mailbox,
+                            &cmd_mailbox,
+                            epoch,
+                            AudioControlEvent::PrivacyRouteChanged { epoch, reason },
+                        );
                     }
                 }
                 AudioWorkerCmd::SimulatePersistentMicOpenFailure {
@@ -2355,9 +2736,9 @@ fn run_audio_worker(
                         && sess.epoch == epoch
                     {
                         sess.mic_stream = None;
-                        sess.last_active_mic_endpoint_id = None;
-                        sess.force_mic_open_failure = true;
-                        sess.simulated_default_mic_id = Some(default_mic_id);
+                        mic_privacy.last_active_mic_endpoint_id = None;
+                        mic_privacy.force_mic_open_failure = true;
+                        mic_privacy.simulated_default_mic_id = Some(default_mic_id);
                         sess.mic_retry_interval = Duration::from_millis(retry_interval_ms.max(10));
                         sess.last_mic_retry =
                             Instant::now() - sess.mic_retry_interval - Duration::from_millis(5);
@@ -2396,10 +2777,17 @@ fn run_audio_worker(
             .as_ref()
             .is_some_and(|s| !cmd_mailbox.is_epoch_live(s.epoch))
         {
-            session_opt = None;
+            if cmd_mailbox.take_mic_privacy_reset_requested() {
+                mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
+            }
+            teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
         }
 
         let Some(ref mut sess) = session_opt else {
+            if cmd_mailbox.take_mic_privacy_reset_requested() {
+                mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
+            }
+            cmd_mailbox.complete_latest_stop_fences();
             if let Some((cmd_gen, cmd)) = cmd_mailbox.wait_for_cmd(Duration::from_millis(25)) {
                 if matches!(cmd, AudioWorkerCmd::Shutdown) {
                     break;
@@ -2408,8 +2796,9 @@ fn run_audio_worker(
                     cmd_gen,
                     cmd,
                     &mut session_opt,
+                    &mut mic_privacy,
                     &render_endpoint_changed,
-                    &capture_endpoint_changed,
+                    &mic_change_seq,
                     &control_mailbox,
                     &cmd_mailbox,
                 );
@@ -2435,7 +2824,8 @@ fn run_audio_worker(
         // 1a. Check microphone default-device privacy isolation FIRST:
         if check_and_emit_active_default_mic_privacy_change(
             sess,
-            &capture_endpoint_changed,
+            &mut mic_privacy,
+            &mic_change_seq,
             &control_mailbox,
             &cmd_mailbox,
             false,
@@ -2457,7 +2847,7 @@ fn run_audio_worker(
         {
             sess.last_mic_retry = Instant::now();
             let snap_gen = cmd_mailbox.current_generation();
-            let (new_mic, new_status) = if sess.force_mic_open_failure {
+            let (new_mic, new_status) = if mic_privacy.force_mic_open_failure {
                 (
                     None,
                     EffectiveMicStatus::Unavailable {
@@ -2469,11 +2859,12 @@ fn run_audio_worker(
             };
 
             if let Some(opened_mic) = new_mic {
+                let candidate_id = mic_privacy
+                    .simulated_default_mic_id
+                    .clone()
+                    .or_else(|| opened_mic.opened_endpoint_id.clone());
                 let switched_active_device = sess.mic_spec.endpoint_id.trim().is_empty()
-                    && match (
-                        &sess.last_active_mic_endpoint_id,
-                        &opened_mic.opened_endpoint_id,
-                    ) {
+                    && match (&mic_privacy.last_active_mic_endpoint_id, &candidate_id) {
                         (Some(prev), Some(now)) => !prev.eq_ignore_ascii_case(now),
                         (Some(_), None) => true,
                         (None, _) => false,
@@ -2484,6 +2875,7 @@ fn run_audio_worker(
                     sess.privacy_route_changed_sent = true;
                     sess.route_invalidated_sent = true;
                     sess.stream = None;
+                    mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
                     emit_control_event(
                         &control_mailbox,
                         &cmd_mailbox,
@@ -2496,8 +2888,8 @@ fn run_audio_worker(
                     continue;
                 }
 
-                if opened_mic.opened_endpoint_id.is_some() {
-                    sess.last_active_mic_endpoint_id = opened_mic.opened_endpoint_id.clone();
+                if candidate_id.is_some() {
+                    mic_privacy.last_active_mic_endpoint_id = candidate_id;
                 }
                 sess.mixer.reset_mic_track(opened_mic.fmt.sample_rate);
                 sess.mic_stream = Some(opened_mic);
@@ -2527,8 +2919,8 @@ fn run_audio_worker(
 
         // Inject late mic-notification race right between `1a` and `1b` when armed by regression tests:
         if let Some(late_mic_id) = sess.pending_race_mic_id_before_render.take() {
-            sess.simulated_default_mic_id = Some(late_mic_id);
-            capture_endpoint_changed.store(true, Ordering::Release);
+            mic_privacy.simulated_default_mic_id = Some(late_mic_id);
+            mic_change_seq.fetch_add(1, Ordering::AcqRel);
         }
 
         // 1b. Check watched PID exit/restart, render endpoint changes, & rescan Discord every 2 seconds.
@@ -2543,7 +2935,8 @@ fn run_audio_worker(
             if let Some(pid) = watched_exited {
                 if check_and_emit_active_default_mic_privacy_change(
                     sess,
-                    &capture_endpoint_changed,
+                    &mut mic_privacy,
+                    &mic_change_seq,
                     &control_mailbox,
                     &cmd_mailbox,
                     true,
@@ -2565,21 +2958,31 @@ fn run_audio_worker(
                 continue;
             }
 
-            let render_switched = sess
+            let render_switched = (sess
                 .stream
                 .as_ref()
                 .is_some_and(|s| s.uses_default_endpoint)
+                || std::mem::take(&mut sess.force_simulated_render_switch))
                 && render_endpoint_changed.swap(false, Ordering::AcqRel);
             if render_switched {
                 if check_and_emit_active_default_mic_privacy_change(
                     sess,
-                    &capture_endpoint_changed,
+                    &mut mic_privacy,
+                    &mic_change_seq,
                     &control_mailbox,
                     &cmd_mailbox,
                     true,
                     "Default microphone and render output changed",
                 ) {
                     continue;
+                }
+                // Inject post-precheck mic notification race (`mic_change_seq` bump + new default mic ID
+                // arriving AFTER the pre-rebuild mic check above and BEFORE the render-output rebuild completes!):
+                if let Some(after_precheck_mic_id) =
+                    sess.pending_mic_change_after_pre_rebuild_check.take()
+                {
+                    mic_privacy.simulated_default_mic_id = Some(after_precheck_mic_id);
+                    mic_change_seq.fetch_add(1, Ordering::AcqRel);
                 }
                 sess.route_invalidated_sent = true;
                 sess.stream = None;
@@ -2611,7 +3014,8 @@ fn run_audio_worker(
                     ) => {
                         if check_and_emit_active_default_mic_privacy_change(
                             sess,
-                            &capture_endpoint_changed,
+                            &mut mic_privacy,
+                            &mic_change_seq,
                             &control_mailbox,
                             &cmd_mailbox,
                             true,
@@ -2636,7 +3040,8 @@ fn run_audio_worker(
                     (EffectiveAudioRoute::ExcludingDiscord { .. }, _other) => {
                         if check_and_emit_active_default_mic_privacy_change(
                             sess,
-                            &capture_endpoint_changed,
+                            &mut mic_privacy,
+                            &mic_change_seq,
                             &control_mailbox,
                             &cmd_mailbox,
                             true,
@@ -2695,7 +3100,10 @@ fn run_audio_worker(
 
         // Immediately abort iteration if a lossless StopStream / Shutdown / epoch rotation arrived during wait!
         if !cmd_mailbox.is_epoch_live(sess.epoch) {
-            session_opt = None;
+            if cmd_mailbox.take_mic_privacy_reset_requested() {
+                mic_privacy.reset_for_privacy_boundary(&mic_change_seq);
+            }
+            teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
             continue;
         }
 
@@ -2748,7 +3156,8 @@ fn run_audio_worker(
         if render_invalidated && !sess.route_invalidated_sent {
             if check_and_emit_active_default_mic_privacy_change(
                 sess,
-                &capture_endpoint_changed,
+                &mut mic_privacy,
+                &mic_change_seq,
                 &control_mailbox,
                 &cmd_mailbox,
                 true,
@@ -2862,7 +3271,8 @@ fn run_audio_worker(
         }
     }
 
-    drop(session_opt);
+    teardown_epoch_session(&mut session_opt, &control_mailbox, &cmd_mailbox);
+    cmd_mailbox.mark_worker_exited();
     if let Some((en, client)) = notif_enumerator.take() {
         unsafe {
             let _ = en.UnregisterEndpointNotificationCallback(&client);
@@ -2870,16 +3280,37 @@ fn run_audio_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_deferred_idle_cmd(
     cmd_gen: u64,
     cmd: AudioWorkerCmd,
     session_opt: &mut Option<EpochAudioSession>,
+    mic_privacy: &mut WorkerMicPrivacyTracker,
     render_endpoint_changed: &AtomicBool,
-    capture_endpoint_changed: &AtomicBool,
+    mic_change_seq: &AtomicU64,
     control_mailbox: &AudioControlMailbox,
     cmd_mailbox: &AudioCommandMailbox,
 ) {
     match cmd {
+        AudioWorkerCmd::StopStream => {
+            teardown_epoch_session(session_opt, control_mailbox, cmd_mailbox);
+        }
+        AudioWorkerCmd::StopStreamResetPrivacy => {
+            let _ = cmd_mailbox.take_mic_privacy_reset_requested();
+            teardown_epoch_session(session_opt, control_mailbox, cmd_mailbox);
+            mic_privacy.reset_for_privacy_boundary(mic_change_seq);
+        }
+        AudioWorkerCmd::SimulateInjectMicNotification {
+            new_default_mic_id,
+            force_mic_open_failure,
+            bump_mic_change_seq,
+        } => {
+            mic_privacy.simulated_default_mic_id = new_default_mic_id;
+            mic_privacy.force_mic_open_failure = force_mic_open_failure;
+            if bump_mic_change_seq {
+                mic_change_seq.fetch_add(1, Ordering::AcqRel);
+            }
+        }
         AudioWorkerCmd::StartEpoch {
             epoch,
             mode,
@@ -2896,8 +3327,9 @@ fn handle_deferred_idle_cmd(
                 pinned_exe_stem,
                 MicSessionSpec::default(),
                 session_opt,
+                mic_privacy,
                 render_endpoint_changed,
-                capture_endpoint_changed,
+                mic_change_seq,
                 control_mailbox,
                 cmd_mailbox,
             );
@@ -2919,8 +3351,9 @@ fn handle_deferred_idle_cmd(
                 pinned_exe_stem,
                 mic,
                 session_opt,
+                mic_privacy,
                 render_endpoint_changed,
-                capture_endpoint_changed,
+                mic_change_seq,
                 control_mailbox,
                 cmd_mailbox,
             );

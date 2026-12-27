@@ -59,10 +59,12 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    CaptureEngine, ForegroundFocusSample, admits_outcome_auto_clipboard_copy,
-    apply_privacy_boundary_epoch_reset, drain_trim_ui_events, is_eligible_game_vetoing_idle,
-    process_drained_audio_control_batch, reconcile_foreground_game_poll, reset_phase_for_retry,
-    resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
+    CaptureEngine, ForegroundFocusSample, RetiringAudioEpochTracker,
+    admits_outcome_auto_clipboard_copy, apply_privacy_boundary_epoch_reset,
+    drain_and_process_audio_control_with_stop_fence, drain_trim_ui_events,
+    is_eligible_game_vetoing_idle, process_drained_audio_control_batch,
+    process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
+    reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -3100,4 +3102,733 @@ fn regression_p2_final_04_switching_to_non_game_exes_app_clears_identity_stops_g
         assert!(active_id.is_none());
     }
     assert_eq!(rb.lock().gop_count(), 2);
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 3 Regressions (6ff3ea5..8c2616a Fixes 1 ..= 3)
+// ============================================================================
+
+/// Round-3 Sign-Off Fix #1 (P1): `EncoderFailed` published for `prev_epoch` AFTER draining `PrivacyRouteChanged`
+/// and BEFORE the outgoing audio worker finishes stopping is still honored: increments `recovery_attempt`,
+/// respects backoff (`!force_rebuild`), and escalates to `RuntimePhase::Faulted` under persistent failures
+/// with ZERO double-counting.
+#[test]
+fn regression_p2_r4_01_post_privacy_drain_retiring_epoch_encoder_failed_escalates_to_faulted_without_double_count()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
+
+    let mut retiring_tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 1u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after: Option<Instant> = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error: Option<String> = None;
+
+    // 1. Live multi-threaded audio worker race across 8 consecutive epochs:
+    // In every step, `PrivacyRouteChanged` is published and ready in `AudioControlMailbox` FIRST,
+    // while `EncoderFailed` for `prev_epoch` is emitted ONLY during outgoing session teardown
+    // (AFTER `PrivacyRouteChanged` has been drained and bumped `epoch` to `prev_epoch + 1`, and
+    // BEFORE the outgoing audio session finishes stopping!).
+    for step in 1..=8u32 {
+        let prev_epoch = epoch;
+        let pre_rev = active_privacy_rev;
+
+        audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+            epoch: prev_epoch,
+            mode: AudioMode::IncludeAll,
+            bitrate_bps: 160_000,
+            game_target: None,
+            pinned_exe_stem: None,
+            mic: MicSessionSpec {
+                enabled: true,
+                muted: false,
+                endpoint_id: String::new(),
+                system_gain: 1.0,
+                mic_gain: 1.0,
+            },
+        });
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        let mut epoch_ready = false;
+        while Instant::now() < start_deadline && !epoch_ready {
+            for ev in audio_ctrl.drain_control_events() {
+                if matches!(ev, AudioControlEvent::EpochFormat { epoch: ep, .. } if ep == prev_epoch)
+                {
+                    epoch_ready = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(epoch_ready, "Audio epoch #{prev_epoch} failed to start");
+
+        // Seed buffered GOP in `rb` for `prev_epoch` to prove privacy flush still clears RAM:
+        {
+            let mut g = rb.lock();
+            g.start_new_epoch_with_privacy(
+                prev_epoch,
+                pre_rev,
+                Some(sample_video_cfg()),
+                Some(sample_audio_cfg()),
+                "Apex",
+            );
+            assert!(g.push_video_packet_epoch(
+                prev_epoch,
+                EncodedPacket {
+                    data: Arc::from(&[0, 0, 0, 1, 0x65, step as u8][..]),
+                    pts_hns: 0,
+                    duration_hns: HNS_PER_SEC,
+                    is_keyframe: true,
+                }
+            ));
+        }
+
+        // Arm `PrivacyRouteChanged` immediately + late `EncoderFailed` firing ONLY on outgoing `StopStream` teardown!
+        audio_ctrl.send(
+            AudioWorkerCmd::SimulatePrivacyChangeWithLateStopEncodeFailure {
+                epoch: prev_epoch,
+                reason: "Default mic switched".to_string(),
+                encode_error: format!("Late outgoing AAC teardown failure #{step}"),
+            },
+        );
+
+        // Wait until `PrivacyRouteChanged` is published into `AudioControlMailbox` (without draining it yet!):
+        // Give the worker 15ms to process `SimulatePrivacyChangeWithLateStopEncodeFailure`.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let out = drain_and_process_audio_control_with_stop_fence(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+
+        // Privacy boundary invariants MUST hold:
+        assert_eq!(epoch, prev_epoch + 1);
+        assert!(active_privacy_rev > pre_rev);
+        assert!(!privacy_gate.admits_clipboard_copy(pre_rev));
+        assert_eq!(rb.lock().gop_count(), 0);
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+        // Late outgoing `EncoderFailed` for `prev_epoch` MUST ALSO be honored:
+        assert_eq!(
+            recovery_attempt, step,
+            "Late EncoderFailed for retiring epoch #{prev_epoch} was dropped at step #{step}!"
+        );
+        assert!(out.encoder_failed_handled);
+        assert!(
+            !out.force_rebuild,
+            "Backoff / Faulted must be respected (force_rebuild must be false) on late EncoderFailed!"
+        );
+
+        if step < 8 {
+            assert!(
+                retry_after.is_some(),
+                "Expected backoff timer armed at recovery attempt #{step}"
+            );
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == step
+            ));
+        } else {
+            assert!(
+                retry_after.is_none(),
+                "Faulted terminal state must clear retry_after"
+            );
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("Late outgoing AAC teardown failure #8")),
+                "Expected RuntimePhase::Faulted after 8th retiring-epoch failure, got {current_phase:?}"
+            );
+        }
+    }
+
+    // 2. Verify ZERO double-counting if `EncoderFailed` for `prev_epoch` was ALREADY counted in the first batch
+    // AND another `EncoderFailed` for that same `prev_epoch` arrives before stop completes:
+    reset_phase_for_retry(
+        &mut current_phase,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut last_error,
+    );
+    let dup_epoch = 100u64;
+    epoch = dup_epoch;
+    let first_dup_out = process_drained_audio_control_batch_with_tracker(
+        vec![
+            AudioControlEvent::PrivacyRouteChanged {
+                epoch: dup_epoch,
+                reason: "Mic switch".to_string(),
+            },
+            AudioControlEvent::EncoderFailed {
+                epoch: dup_epoch,
+                error: "First failure in initial batch".to_string(),
+            },
+        ],
+        &mut retiring_tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert_eq!(epoch, dup_epoch + 1);
+    assert_eq!(recovery_attempt, 1);
+    assert!(first_dup_out.encoder_failed_handled);
+
+    // Second post-stop batch carrying a duplicate `EncoderFailed` for the exact same `dup_epoch`:
+    let second_dup_out = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::EncoderFailed {
+            epoch: dup_epoch,
+            error: "Duplicate failure during teardown".to_string(),
+        }],
+        &mut retiring_tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert_eq!(
+        recovery_attempt, 1,
+        "Post-stop drain double-counted an EncoderFailed already handled in the first batch!"
+    );
+    assert!(!second_dup_out.encoder_failed_handled);
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-3 Sign-Off Fix #2 (P1): A mic-change notification (`mic_change_seq` bump + new default mic ID)
+/// arriving AFTER the pre-rebuild mic check and BEFORE the render-output rebuild completes is NOT lost
+/// and still emits `PrivacyRouteChanged` (while staying silent with zero false positives if no mic was previously active).
+#[test]
+fn regression_p2_r4_02_mic_change_seq_between_pre_rebuild_check_and_render_rebuild_emits_privacy_route_changed()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let mic_spec = MicSessionSpec {
+        enabled: true,
+        muted: false,
+        endpoint_id: String::new(),
+        system_gain: 1.0,
+        mic_gain: 1.0,
+    };
+
+    // =========================================================================
+    // Part A: NO mic was previously active (`previous_active_mic_id: None`) ->
+    // `mic_change_seq` bump during render-output rebuild MUST stay silent (zero false positives!).
+    // =========================================================================
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 1,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec.clone(),
+    });
+    let init_a_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started_a = false;
+    while Instant::now() < init_a_deadline && !started_a {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 1, .. }) {
+                started_a = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started_a);
+
+    audio_ctrl.send(
+        AudioWorkerCmd::SimulateMicChangeBetweenPreCheckAndRenderRebuild {
+            epoch: 1,
+            previous_active_mic_id: None,
+            new_default_mic_id: "unopened_mic_after_precheck".to_string(),
+        },
+    );
+
+    let mut saw_route_inv_a = false;
+    let mut saw_privacy_a = false;
+    let inv_a_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < inv_a_deadline && !saw_route_inv_a {
+        for ev in audio_ctrl.drain_control_events() {
+            match ev {
+                AudioControlEvent::RouteInvalidated { epoch: 1, .. } => saw_route_inv_a = true,
+                AudioControlEvent::PrivacyRouteChanged { .. } => saw_privacy_a = true,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_route_inv_a);
+    assert!(!saw_privacy_a);
+
+    // Perform the supervisor's non-privacy render-output rebuild (`StopStream` + `StartEpochWithMix(2)`):
+    audio_ctrl.send(AudioWorkerCmd::StopStream);
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 2,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec.clone(),
+    });
+
+    let mut started_ep2 = false;
+    let ep2_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < ep2_deadline && !started_ep2 {
+        for ev in audio_ctrl.drain_control_events() {
+            match ev {
+                AudioControlEvent::EpochFormat { epoch: 2, .. } => started_ep2 = true,
+                AudioControlEvent::PrivacyRouteChanged { .. } => saw_privacy_a = true,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Settle briefly across a few worker polls to confirm zero false-positive `PrivacyRouteChanged`:
+    std::thread::sleep(Duration::from_millis(50));
+    for ev in audio_ctrl.drain_control_events() {
+        if matches!(ev, AudioControlEvent::PrivacyRouteChanged { .. }) {
+            saw_privacy_a = true;
+        }
+    }
+    assert!(started_ep2);
+    assert!(
+        !saw_privacy_a,
+        "False-positive PrivacyRouteChanged emitted when no microphone was previously active!"
+    );
+
+    // Reset privacy baseline cleanly before Part B:
+    let _ = audio_ctrl.stop_stream_and_wait(true, Duration::from_millis(250));
+    let _ = audio_ctrl.drain_control_events();
+
+    // =========================================================================
+    // Part B1: Active default mic WAS open (`previous_active_mic_id: Some("active_mic_a")`) ->
+    // `mic_change_seq` bump + `"switched_mic_b"` arriving right AFTER the pre-rebuild check in epoch 10
+    // is caught by monotonic `mic_change_seq` (upgrading to `PrivacyRouteChanged` on epoch 10 or 11).
+    // =========================================================================
+    audio_ctrl.send(AudioWorkerCmd::SimulateInjectMicNotification {
+        new_default_mic_id: Some("active_mic_a".to_string()),
+        force_mic_open_failure: false,
+        bump_mic_change_seq: false,
+    });
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 10,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec.clone(),
+    });
+    let init_b_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started_b = false;
+    while Instant::now() < init_b_deadline && !started_b {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 10, .. }) {
+                started_b = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started_b);
+
+    audio_ctrl.send(
+        AudioWorkerCmd::SimulateMicChangeBetweenPreCheckAndRenderRebuild {
+            epoch: 10,
+            previous_active_mic_id: Some("active_mic_a".to_string()),
+            new_default_mic_id: "switched_mic_b".to_string(),
+        },
+    );
+
+    let mut saw_privacy_b1 = false;
+    let mut rebuilt_to_11 = false;
+    let b1_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < b1_deadline && !saw_privacy_b1 {
+        for ev in audio_ctrl.drain_control_events() {
+            match ev {
+                AudioControlEvent::PrivacyRouteChanged { epoch: 10 | 11, .. } => {
+                    saw_privacy_b1 = true;
+                }
+                AudioControlEvent::RouteInvalidated { epoch: 10, .. } if !rebuilt_to_11 => {
+                    rebuilt_to_11 = true;
+                    audio_ctrl.send(AudioWorkerCmd::StopStream);
+                    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+                        epoch: 11,
+                        mode: AudioMode::IncludeAll,
+                        bitrate_bps: 160_000,
+                        game_target: None,
+                        pinned_exe_stem: None,
+                        mic: mic_spec.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_privacy_b1,
+        "Mic change right after pre-rebuild check in epoch 10 failed to emit PrivacyRouteChanged!"
+    );
+
+    let _ = audio_ctrl.stop_stream_and_wait(true, Duration::from_millis(250));
+    let _ = audio_ctrl.drain_control_events();
+
+    // =========================================================================
+    // Part B2 (Exact Rebuild Flag-Clear Window):
+    // Epoch 20 runs with active default mic `"active_mic_a"`, emits `RouteInvalidated(20)` for a render
+    // output switch while mic is still `"active_mic_a"`, stops for the render rebuild (`StopStream`),
+    // and THEN `mic_change_seq` bumps + default mic changes to `"switched_mic_c"` RIGHT BEFORE
+    // `StartEpochWithMix(21)` runs `start_new_audio_epoch_session`!
+    // Must emit `PrivacyRouteChanged { epoch: 21 }` instead of losing the notification on rebuild!
+    // =========================================================================
+    audio_ctrl.send(AudioWorkerCmd::SimulateInjectMicNotification {
+        new_default_mic_id: Some("active_mic_a".to_string()),
+        force_mic_open_failure: false,
+        bump_mic_change_seq: false,
+    });
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 20,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec.clone(),
+    });
+    let init_b2_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started_b2 = false;
+    while Instant::now() < init_b2_deadline && !started_b2 {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 20, .. }) {
+                started_b2 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started_b2);
+
+    // Render output invalidates while default mic is STILL `"active_mic_a"`:
+    audio_ctrl.send(AudioWorkerCmd::SimulateRouteInvalidated {
+        epoch: 20,
+        reason: "Default render audio endpoint changed".to_string(),
+    });
+    let mut saw_route_inv_20 = false;
+    let inv20_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < inv20_deadline && !saw_route_inv_20 {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::RouteInvalidated { epoch: 20, .. }) {
+                saw_route_inv_20 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_route_inv_20);
+
+    // Supervisor stops stream for non-privacy render rebuild, and right before `StartEpochWithMix(21)` completes,
+    // `IMMNotificationClient` increments `mic_change_seq` and default mic switches to `"switched_mic_c"`:
+    let _ = audio_ctrl.stop_stream_and_wait(false, Duration::from_millis(250));
+    audio_ctrl.send(AudioWorkerCmd::SimulateInjectMicNotification {
+        new_default_mic_id: Some("switched_mic_c".to_string()),
+        force_mic_open_failure: false,
+        bump_mic_change_seq: true,
+    });
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 21,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec,
+    });
+
+    let mut saw_privacy_21 = false;
+    let priv21_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < priv21_deadline && !saw_privacy_21 {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::PrivacyRouteChanged { epoch: 21, .. }) {
+                saw_privacy_21 = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_privacy_21,
+        "Mic change arriving during render-output rebuild (before StartEpochWithMix(21)) was lost!"
+    );
+
+    // Confirm supervisor privacy reset bumps `privacy_revision` and purges buffered history:
+    let gate = PrivacyClipboardGate::new();
+    let mut sup_epoch = 21u64;
+    let mut sup_priv = gate.current_revision();
+    let pre_priv = sup_priv;
+    let mut retiring_tracker = RetiringAudioEpochTracker::new();
+    let mut health = None;
+    let mut route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_st = EffectiveMicStatus::Off;
+    let mut rec = 0;
+    let mut retry = None;
+    let mut phase = RuntimePhase::Ready;
+    let mut last_err = None;
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(8);
+
+    let out = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::PrivacyRouteChanged {
+            epoch: 21,
+            reason: "Default microphone changed during audio route rebuild".to_string(),
+        }],
+        &mut retiring_tracker,
+        &mut sup_epoch,
+        &mut sup_priv,
+        &gate,
+        &mut health,
+        &mut route,
+        &mut mic_st,
+        &mut rec,
+        &mut retry,
+        &mut phase,
+        &mut last_err,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out.force_rebuild && out.stop_reset_privacy);
+    assert_eq!(sup_epoch, 22);
+    assert!(sup_priv > pre_priv);
+    assert!(!gate.admits_clipboard_copy(pre_priv));
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-3 Sign-Off Fix #3 (P1): In `MonitorMode::ActiveGame` with NO active pipeline (`active_pipeline_monitor == None`),
+/// leaving a game to a non-transient desktop app clears `accepted_game` and disables Idle `Gamepad Veto` so desktop
+/// `idle_minutes` auto-pause engages reliably (while transient tray clicks still preserve `accepted_game` & veto).
+#[test]
+fn regression_p2_r4_03_active_game_without_pipeline_leaving_to_desktop_clears_accepted_game_and_unblocks_idle()
+{
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let mut tracker = ActiveGameTracker::new();
+    let mut frozen_unfocused: Option<String> = None;
+    let mut active_id: Option<GameIdentity> = None;
+    let configured_game_exes = vec!["eldenring.exe".to_string()];
+    let t0 = Instant::now();
+
+    let eldenring = EligibleGameWindow {
+        hwnd_raw: 0xA101,
+        pid: 7788,
+        create_time_100ns: 133_900_000_000_000_000,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 0x2001,
+    };
+    let blender = EligibleGameWindow {
+        hwnd_raw: 0xA102,
+        pid: 8899,
+        create_time_100ns: 133_950_000_000_000_000,
+        exe_stem: "blender".to_string(),
+        game_name: "blender".to_string(),
+        hmonitor_raw: 0x2001,
+    };
+
+    // 1. Accept `eldenring` in `ActiveGame` while NO pipeline is running (`active_pipeline_monitor = None`):
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0,
+        ForegroundFocusSample::EligibleGame(eldenring.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let d_accept = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(800),
+        ForegroundFocusSample::EligibleGame(eldenring.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(d_accept.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&eldenring));
+    assert_eq!(active_id, Some(eldenring.identity()));
+    assert!(is_eligible_game_vetoing_idle(
+        &mut active_id,
+        tracker.accepted_game(),
+        &frozen_unfocused,
+        false,
+        |_, _| true,
+    ));
+
+    // 2. Transient tray/taskbar click (`TransientShellOrSelf`) while `pipeline == None` MUST NOT clear `accepted_game`:
+    let d_tray = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(1050),
+        ForegroundFocusSample::TransientShellOrSelf,
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!d_tray.rebuild_epoch);
+    assert_eq!(tracker.accepted_game(), Some(&eldenring));
+    assert_eq!(active_id, Some(eldenring.identity()));
+    assert!(is_eligible_game_vetoing_idle(
+        &mut active_id,
+        tracker.accepted_game(),
+        &frozen_unfocused,
+        false,
+        |_, _| true,
+    ));
+
+    // 3. User switches focus to a non-transient desktop app (`NonGameDesktopApp`) while `pipeline == None`
+    // and `eldenring` stays alive in the background (`is_alive == true`):
+    let d_desktop = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(1300),
+        ForegroundFocusSample::NonGameDesktopApp,
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert!(!d_desktop.rebuild_epoch);
+    assert!(
+        active_id.is_none(),
+        "active_game_identity must be cleared when leaving game to desktop"
+    );
+    assert!(
+        tracker.accepted_game().is_none(),
+        "Stale accepted_game remained populated in ActiveGame without pipeline after leaving to desktop!"
+    );
+
+    let veto_on_desktop = is_eligible_game_vetoing_idle(
+        &mut active_id,
+        tracker.accepted_game(),
+        &frozen_unfocused,
+        false,
+        |_, _| true,
+    );
+    assert!(
+        !veto_on_desktop,
+        "Background game kept Idle Gamepad Veto active after leaving to desktop!"
+    );
+    assert_eq!(
+        evaluate_idle_auto_pause_for_phase(5, 6 * 60_000, false, false, false, veto_on_desktop),
+        IdleTransition::EnterIdlePause
+    );
+
+    // 4. Re-accept `eldenring` (`pipeline == None`), then switch to a non-transient app outside `game_exes` (`blender`):
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(2000),
+        ForegroundFocusSample::EligibleGame(eldenring.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    let _ = reconcile_foreground_game_poll(
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &configured_game_exes,
+        t0 + Duration::from_millis(2800),
+        ForegroundFocusSample::EligibleGame(eldenring.clone()),
+        None,
+        false,
+        &mut active_id,
+        &mut frozen_unfocused,
+        &mut tracker,
+        &rb,
+    );
+    assert_eq!(tracker.accepted_game(), Some(&eldenring));
+
+    for step in 0..10u64 {
+        let dec = reconcile_foreground_game_poll(
+            MonitorMode::ActiveGame,
+            AudioMode::GameOnly,
+            &configured_game_exes,
+            t0 + Duration::from_millis(3100 + step * 250),
+            ForegroundFocusSample::EligibleGame(blender.clone()),
+            None,
+            false,
+            &mut active_id,
+            &mut frozen_unfocused,
+            &mut tracker,
+            &rb,
+        );
+        assert!(!dec.rebuild_epoch && !dec.request_keyframe);
+        assert!(active_id.is_none());
+        assert!(tracker.accepted_game().is_none());
+    }
+
+    // Also verify `is_eligible_game_vetoing_idle` NEVER falls back to a background `accepted_game` when `active_id` is `None`:
+    assert!(!is_eligible_game_vetoing_idle(
+        &mut active_id,
+        Some(&eldenring),
+        &frozen_unfocused,
+        false,
+        |_, _| true,
+    ));
 }
