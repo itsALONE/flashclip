@@ -35,8 +35,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::WinRT::RO_INIT_MULTITHREADED;
 
 use crate::audio::{
-    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd, GameAudioTarget,
-    MicSessionSpec, is_process_still_alive_with_creation_time,
+    AudioCaptureController, AudioControlEvent, AudioPacketMsg, AudioWorkerCmd,
+    EncoderFailureOverflow, GameAudioTarget, MicSessionSpec,
+    is_process_still_alive_with_creation_time,
 };
 use crate::budget::{
     BudgetTracker, ReplayBudgetPlan, SystemMemorySnapshot, plan_replay_budget, probe_system_memory,
@@ -901,6 +902,32 @@ pub fn apply_privacy_boundary_epoch_reset(
 }
 
 const MAX_TRACKED_RETIRING_EPOCHS: usize = 16;
+const MAX_COUNTED_OVERFLOW_RANGES: usize = 32;
+
+/// Merges arbitrary `(min_epoch, max_epoch)` pairs (ignoring `0`) into sorted, strictly disjoint inclusive ranges.
+fn merge_disjoint_epoch_intervals(mut raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    raw.retain(|(lo, hi)| *hi != 0 && *lo <= *hi);
+    for (lo, _hi) in &mut raw {
+        if *lo == 0 {
+            *lo = 1;
+        }
+    }
+    if raw.is_empty() {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
 
 /// Monotonic retiring-epoch range `[min_epoch..=max_epoch]` awaiting confirmation of `fence_seq`
 /// (`0` while unbound before `bind_pending_stop_fence` assigns a non-zero stop fence) plus one subsequent
@@ -942,6 +969,9 @@ impl RetiringEpochSpan {
 pub struct RetiringAudioEpochTracker {
     retiring_spans: std::collections::VecDeque<RetiringEpochSpan>,
     counted_failed_epochs: std::collections::BTreeSet<u64>,
+    /// Bounded records `(min_epoch, max_epoch, overflow_failures_counted)` tracking overflow failure credits
+    /// already attributed within `[min_epoch..=max_epoch]` so overflow/duplicate spans never over-count.
+    counted_overflow_ranges: std::collections::VecDeque<(u64, u64, u64)>,
     last_handled_privacy_event_seq: u64,
 }
 
@@ -1105,8 +1135,8 @@ impl RetiringAudioEpochTracker {
         }
     }
 
-    /// Prunes `counted_failed_epochs` strictly for epochs `< min(current_epoch, oldest_unconfirmed_min_epoch)`
-    /// (never evicting ANY epoch `>= oldest_unconfirmed_min_epoch`).
+    /// Prunes `counted_failed_epochs` and `counted_overflow_ranges` strictly for epochs
+    /// `< min(current_epoch, oldest_unconfirmed_min_epoch)` (never evicting ANY epoch `>= oldest_unconfirmed_min_epoch`).
     pub fn prune_counted_failures(&mut self, current_epoch: u64) {
         let floor = match self.oldest_unconfirmed_min_epoch() {
             Some(oldest_min) => current_epoch.min(oldest_min),
@@ -1114,6 +1144,8 @@ impl RetiringAudioEpochTracker {
         };
         if floor > 0 {
             self.counted_failed_epochs = self.counted_failed_epochs.split_off(&floor);
+            self.counted_overflow_ranges
+                .retain(|&(_lo, hi, count)| hi >= floor && count > 0);
         }
     }
 
@@ -1129,10 +1161,29 @@ impl RetiringAudioEpochTracker {
         self.counted_failed_epochs.contains(&ev_epoch)
     }
 
+    /// Returns `true` if `ev_epoch` falls inside an already-saturated overflow sub-span `[lo..=hi]`
+    /// where `exact_counted_in_span + overflow_counted_in_span >= (hi - lo + 1)`.
+    pub fn is_epoch_saturated_by_overflow(&self, ev_epoch: u64) -> bool {
+        if ev_epoch == 0 {
+            return true;
+        }
+        for &(lo, hi, oc) in &self.counted_overflow_ranges {
+            if ev_epoch >= lo && ev_epoch <= hi {
+                let seg_len = (hi as u128) - (lo as u128) + 1;
+                let exact_in_seg = self.counted_failed_epochs.range(lo..=hi).count() as u128;
+                if exact_in_seg.saturating_add(oc as u128) >= seg_len {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     pub fn can_count_failure_for_epoch(&self, ev_epoch: u64, batch_epoch: u64) -> bool {
         ev_epoch != 0
             && !self.has_counted_failure(ev_epoch)
+            && !self.is_epoch_saturated_by_overflow(ev_epoch)
             && (ev_epoch == batch_epoch || self.is_tracking_retiring_epoch(ev_epoch))
     }
 
@@ -1144,6 +1195,110 @@ impl RetiringAudioEpochTracker {
         }
         self.counted_failed_epochs.insert(ev_epoch);
         self.prune_counted_failures(current_epoch);
+    }
+
+    fn prior_overflow_counted_overlapping(&self, inter_lo: u64, inter_hi: u64) -> u128 {
+        let mut sum: u128 = 0;
+        for &(olo, ohi, oc) in &self.counted_overflow_ranges {
+            let lap_lo = inter_lo.max(olo);
+            let lap_hi = inter_hi.min(ohi);
+            if lap_lo <= lap_hi {
+                let lap_len = (lap_hi as u128) - (lap_lo as u128) + 1;
+                sum = sum.saturating_add((oc as u128).min(lap_len));
+            }
+        }
+        sum
+    }
+
+    fn record_overflow_counted(
+        &mut self,
+        inter_lo: u64,
+        inter_hi: u64,
+        added_count: u64,
+        current_epoch: u64,
+    ) {
+        if added_count == 0 || inter_hi == 0 || inter_lo > inter_hi {
+            return;
+        }
+        if let Some(existing) = self
+            .counted_overflow_ranges
+            .iter_mut()
+            .find(|(lo, hi, _)| *lo == inter_lo && *hi == inter_hi)
+        {
+            existing.2 = existing.2.saturating_add(added_count);
+        } else {
+            while self.counted_overflow_ranges.len() >= MAX_COUNTED_OVERFLOW_RANGES {
+                let a = self
+                    .counted_overflow_ranges
+                    .pop_front()
+                    .expect("overflow ranges len >= 2");
+                let b = self
+                    .counted_overflow_ranges
+                    .pop_front()
+                    .expect("overflow ranges len >= 2");
+                self.counted_overflow_ranges.push_front((
+                    a.0.min(b.0),
+                    a.1.max(b.1),
+                    a.2.saturating_add(b.2),
+                ));
+            }
+            self.counted_overflow_ranges
+                .push_back((inter_lo, inter_hi, added_count));
+        }
+        self.prune_counted_failures(current_epoch);
+    }
+
+    /// Computes how many overflowed failures from `ov` legitimately intersect `eligible_intervals`
+    /// after subtracting all already-counted exact and overflow failures in each intersecting eligible sub-span,
+    /// recording the admitted credits so stale or duplicate overflow ranges can NEVER over-count.
+    fn admit_overflow_failures(
+        &mut self,
+        ov: &EncoderFailureOverflow,
+        eligible_intervals: &[(u64, u64)],
+        current_epoch: u64,
+    ) -> u64 {
+        if ov.count == 0 || ov.max_epoch == 0 || ov.min_epoch > ov.max_epoch {
+            return 0;
+        }
+        let ov_lo = ov.min_epoch.max(1);
+        let ov_hi = ov.max_epoch;
+        if ov_lo > ov_hi {
+            return 0;
+        }
+
+        let mut remaining_to_admit = ov.count as u128;
+        let mut admitted_total: u64 = 0;
+
+        for &(elig_lo, elig_hi) in eligible_intervals {
+            if remaining_to_admit == 0 {
+                break;
+            }
+            let inter_lo = elig_lo.max(ov_lo);
+            let inter_hi = elig_hi.min(ov_hi);
+            if inter_lo > inter_hi {
+                continue;
+            }
+            let subspan_len = (inter_hi as u128) - (inter_lo as u128) + 1;
+            let exact_counted = self
+                .counted_failed_epochs
+                .range(inter_lo..=inter_hi)
+                .count() as u128;
+            let prior_overflow = self.prior_overflow_counted_overlapping(inter_lo, inter_hi);
+            let already_counted = exact_counted.saturating_add(prior_overflow);
+            let avail = subspan_len.saturating_sub(already_counted);
+            if avail == 0 {
+                continue;
+            }
+            let take_u128 = remaining_to_admit.min(avail);
+            let take = take_u128.min(u64::MAX as u128) as u64;
+            if take > 0 {
+                self.record_overflow_counted(inter_lo, inter_hi, take, current_epoch);
+                remaining_to_admit -= take as u128;
+                admitted_total = admitted_total.saturating_add(take);
+            }
+        }
+
+        admitted_total
     }
 }
 
@@ -1227,6 +1382,7 @@ fn process_drained_audio_control_batch_with_confirmed_fences(
     let mut privacy_change_reason: Option<String> = None;
     let mut route_invalidated_reason: Option<String> = None;
     let mut raw_encoder_failures: Vec<(u64, String)> = Vec::new();
+    let mut raw_encoder_overflows: Vec<EncoderFailureOverflow> = Vec::new();
 
     for ctrl_ev in drained_events {
         match ctrl_ev {
@@ -1287,21 +1443,65 @@ fn process_drained_audio_control_batch_with_confirmed_fences(
                     raw_encoder_failures.push((ev_ep, error));
                 }
             }
+            AudioControlEvent::EncoderFailedOverflow(ov) => {
+                if ov.count > 0 && ov.max_epoch > 0 && ov.min_epoch <= ov.max_epoch {
+                    raw_encoder_overflows.push(ov);
+                }
+            }
         }
     }
 
-    // 1. Evaluate ALL distinct eligible `EncoderFailed` epochs in this drained batch BEFORE pruning
-    // `confirmed_fences_before_drain` (so any final failure from a fence confirmed before this drain is counted!):
+    // 1. Snapshot all eligible epoch intervals (`retiring_spans` + `batch_epoch` + `privacy_retiring_epochs`)
+    // BEFORE pruning `confirmed_fences_before_drain` so any final failure from a fence confirmed right
+    // before this drain is still honored in this final post-confirmation drain:
+    let mut raw_eligible_intervals: Vec<(u64, u64)> = Vec::with_capacity(
+        retiring_tracker.retiring_spans().len() + privacy_retiring_epochs.len() + 1,
+    );
+    for span in retiring_tracker.retiring_spans() {
+        raw_eligible_intervals.push((span.min_epoch, span.max_epoch));
+    }
+    if batch_epoch != 0 {
+        raw_eligible_intervals.push((batch_epoch, batch_epoch));
+    }
+    for &pep in &privacy_retiring_epochs {
+        if pep != 0 {
+            raw_eligible_intervals.push((pep, pep));
+        }
+    }
+    let eligible_intervals = merge_disjoint_epoch_intervals(raw_eligible_intervals);
+
+    // 1a. Evaluate ALL distinct eligible explicit `EncoderFailed` epochs FIRST and record them in
+    // `counted_failed_epochs` so `admit_overflow_failures` sees them as already counted:
     let distinct_eligible_failures: Vec<(u64, String)> = raw_encoder_failures
         .into_iter()
         .filter(|(ev_ep, _)| {
             *ev_ep != 0
                 && !retiring_tracker.has_counted_failure(*ev_ep)
-                && (*ev_ep == batch_epoch
-                    || retiring_tracker.is_tracking_retiring_epoch(*ev_ep)
-                    || privacy_retiring_epochs.contains(ev_ep))
+                && !retiring_tracker.is_epoch_saturated_by_overflow(*ev_ep)
+                && eligible_intervals
+                    .iter()
+                    .any(|&(lo, hi)| *ev_ep >= lo && *ev_ep <= hi)
         })
         .collect();
+    for &(failed_ep, _) in &distinct_eligible_failures {
+        retiring_tracker.mark_failure_counted(failed_ep, *epoch);
+    }
+
+    // 1b. Honor `EncoderFailedOverflow` summaries across `eligible_intervals`, bounded strictly by each
+    // intersecting eligible span's length minus already-counted failures in that span:
+    let mut admitted_overflow_batches: Vec<(u64, u64, u64, String)> = Vec::new();
+    for ov in &raw_encoder_overflows {
+        let admitted =
+            retiring_tracker.admit_overflow_failures(ov, &eligible_intervals, *epoch);
+        if admitted > 0 {
+            admitted_overflow_batches.push((
+                ov.min_epoch,
+                ov.max_epoch,
+                admitted,
+                ov.reason.clone(),
+            ));
+        }
+    }
 
     // 2. Prune spans whose stop fences were ALREADY confirmed before this drain BEFORE registering new spans:
     if !confirmed_fences_before_drain.is_empty() {
@@ -1347,10 +1547,32 @@ fn process_drained_audio_control_batch_with_confirmed_fences(
         );
     }
 
-    // 4. Escalate `recovery_attempt` for EVERY distinct eligible failed epoch in this batch:
-    if !distinct_eligible_failures.is_empty() {
+    // 4. Escalate `recovery_attempt` deterministically for EVERY distinct eligible explicit AND overflow failure:
+    let any_failure_admitted =
+        !distinct_eligible_failures.is_empty() || !admitted_overflow_batches.is_empty();
+    if any_failure_admitted {
+        for (min_ep, max_ep, admitted_count, reason) in admitted_overflow_batches {
+            if let Some(h) = epoch_health_opt.as_mut()
+                && batch_epoch >= min_ep
+                && batch_epoch <= max_ep
+            {
+                h.on_error(batch_epoch);
+            }
+            for _ in 0..admitted_count {
+                if matches!(*current_phase, RuntimePhase::Faulted(_)) {
+                    *retry_after = None;
+                    break;
+                }
+                schedule_pipeline_recovery(
+                    format!("Audio encoder failure (epochs {min_ep}..={max_ep}): {reason}"),
+                    recovery_attempt,
+                    retry_after,
+                    current_phase,
+                    last_error,
+                );
+            }
+        }
         for (failed_ep, err) in distinct_eligible_failures {
-            retiring_tracker.mark_failure_counted(failed_ep, *epoch);
             if let Some(h) = epoch_health_opt.as_mut() {
                 h.on_error(failed_ep);
             }
@@ -1366,6 +1588,7 @@ fn process_drained_audio_control_batch_with_confirmed_fences(
                 );
             }
         }
+        retiring_tracker.prune_counted_failures(*epoch);
         *epoch_health_opt = None;
         outcome.retire_pipeline = true;
         outcome.stop_audio_stream = true;

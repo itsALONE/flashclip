@@ -21,7 +21,7 @@ use windows_core::HSTRING;
 
 use flashclip::audio::{
     AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioControlMailbox,
-    AudioPacketMsg, AudioWorkerCmd, MicSessionSpec, StopFenceWaitResult,
+    AudioPacketMsg, AudioWorkerCmd, EncoderFailureOverflow, MicSessionSpec, StopFenceWaitResult,
     apply_focus_grace_pause_transition, next_privacy_event_seq, should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
@@ -5001,4 +5001,293 @@ fn regression_p2_r6_03_clipboard_guarded_eliminates_privacy_revision_toctou_at_a
     assert_eq!(files_on_clip, vec![normalize_win32_hdrop_path(&clip_file)]);
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 6 Regressions (bbcece0..b978bb2 Fix #1)
+// ============================================================================
+
+/// Round-6 Sign-Off Test #1 (P1): Publishing 1 `EncoderFailed` followed by 120+ `RouteInvalidated`
+/// and other routine/privacy control events before `drain()` NEVER evicts the unconsumed `EncoderFailed`
+/// (or `PrivacyRouteChanged`) and still counts it toward `recovery_attempt` / `RuntimePhase::Faulted`.
+#[test]
+fn regression_p2_r7_01_burst_of_100_plus_non_failure_control_events_never_evicts_encoder_failed() {
+    let mailbox = AudioControlMailbox::new(None);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(64);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 1u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    for step in 1..=8u32 {
+        let failed_ep = (step as u64) * 1000;
+        tracker.record_retiring_epoch_with_fence(failed_ep, 800 + step as u64);
+
+        // Publish 1 `EncoderFailed` for `failed_ep`, followed by 130 `RouteInvalidated` / `EpochFormat` /
+        // `MicStatusChanged` / `PrivacyRouteChanged` events BEFORE draining:
+        mailbox.publish(AudioControlEvent::EncoderFailed {
+            epoch: failed_ep,
+            error: format!("AAC runtime failure under control storm #{step}"),
+        });
+        for noise_idx in 1..=130u64 {
+            let noise_ep = failed_ep + noise_idx;
+            epoch = noise_ep;
+            mailbox.publish(AudioControlEvent::RouteInvalidated {
+                epoch: noise_ep,
+                reason: format!("Render device flap #{noise_idx}"),
+            });
+            mailbox.publish(AudioControlEvent::EpochFormat {
+                epoch: noise_ep,
+                config: Some(sample_audio_cfg()),
+                route: EffectiveAudioRoute::IncludingAllExcludingSelf,
+            });
+            mailbox.publish(AudioControlEvent::MicStatusChanged {
+                epoch: noise_ep,
+                status: EffectiveMicStatus::Unavailable {
+                    reason: "Mic flap".to_string(),
+                },
+            });
+            if noise_idx % 10 == 0 {
+                mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
+                    epoch: noise_ep,
+                    privacy_event_seq: next_privacy_event_seq(),
+                    reason: "Default mic switched during storm".to_string(),
+                });
+            }
+        }
+
+        let drained = mailbox.drain();
+        assert!(
+            drained.iter().any(|ev| matches!(
+                ev,
+                AudioControlEvent::EncoderFailed { epoch: ep, .. } if *ep == failed_ep
+            )),
+            "Burst of 130+ non-failure control events evicted EncoderFailed(epoch={failed_ep})! Drained: {drained:?}"
+        );
+
+        let out = process_drained_audio_control_batch_with_tracker(
+            drained,
+            &mut tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+        assert!(out.encoder_failed_handled);
+        assert!(!out.force_rebuild);
+        assert_eq!(recovery_attempt, step);
+    }
+
+    assert_eq!(recovery_attempt, 8);
+    assert!(retry_after.is_none());
+    assert!(matches!(
+        current_phase,
+        RuntimePhase::Faulted(ref msg) if msg.contains("control storm #8")
+    ));
+}
+
+/// Round-6 Sign-Off Test #2 (P1): Publishing 70+ distinct undrained `EncoderFailed` epochs (exceeding
+/// cap 64) NEVER silently drops the oldest failures: `AudioControlMailbox` folds evicted oldest epochs
+/// into `AudioControlEvent::EncoderFailedOverflow`, counts eligible overflow failures bounded by
+/// `(eligible_span_len - already_counted_in_span)` (never counting stale or duplicate epochs), and
+/// deterministically escalates `recovery_attempt` to `RuntimePhase::Faulted`.
+#[test]
+fn regression_p2_r7_02_over_64_distinct_undrained_encoder_failed_epochs_emit_overflow_and_escalate_to_faulted()
+{
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (_pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(16);
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(32);
+
+    // =========================================================================
+    // Part A: Exact eligible intersection + stale exclusion + duplicate protection!
+    // Suppose ONLY epochs `3..=6` (4 epochs) are unconfirmed retiring epochs, while `1..=2` and `7..=72`
+    // are stale (`current_epoch = 200`), AND epoch `3` was ALREADY counted on an earlier tick (`attempt = 1`).
+    // Publishing 72 distinct undrained `EncoderFailed` epochs (`1..=72`, plus duplicates) folds `1..=8`
+    // into `EncoderFailedOverflow { count: 8, min_epoch: 1, max_epoch: 8 }`.
+    // Intersecting `1..=8` with eligible `3..=6` has span length `4`, minus `1` already-counted (`epoch 3`)
+    // => MUST admit EXACTLY `3` new failures (`attempt: 1 -> 4`), ignoring stale `1..=2` and `7..=72`!
+    // =========================================================================
+    let mailbox_a = AudioControlMailbox::new(None);
+    let mut tracker_a = RetiringAudioEpochTracker::new();
+    for ep in 3..=6u64 {
+        tracker_a.record_retiring_epoch_with_fence(ep, 300 + ep);
+    }
+    let mut epoch_a = 200u64;
+    tracker_a.mark_failure_counted(3, epoch_a);
+
+    let mut active_privacy_a = privacy_gate.current_revision();
+    let mut health_a = None;
+    let mut route_a = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_a = EffectiveMicStatus::Off;
+    let mut attempt_a = 1u32;
+    let mut retry_a = None;
+    let mut phase_a = RuntimePhase::Recovering {
+        error: "prior epoch 3".to_string(),
+        attempt: 1,
+    };
+    let mut last_err_a = None;
+
+    for ep in 1..=72u64 {
+        mailbox_a.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Undrained failure #{ep}"),
+        });
+        // Same-epoch duplicate must be deduplicated in-place without inflating overflow count:
+        mailbox_a.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Duplicate failure #{ep}"),
+        });
+    }
+
+    let drained_a = mailbox_a.drain();
+    let overflow_ev = drained_a
+        .iter()
+        .find_map(|ev| match ev {
+            AudioControlEvent::EncoderFailedOverflow(ov) => Some(ov.clone()),
+            _ => None,
+        })
+        .expect("Expected EncoderFailedOverflow when 72 > 64 distinct epochs failed!");
+    assert_eq!(
+        overflow_ev,
+        EncoderFailureOverflow {
+            count: 8,
+            min_epoch: 1,
+            max_epoch: 8,
+            reason: "Undrained failure #1".to_string(),
+        }
+    );
+    let explicit_count_a = drained_a
+        .iter()
+        .filter(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
+        .count();
+    assert_eq!(explicit_count_a, 64, "Mailbox must stay strictly O(1) capped at 64 entries");
+
+    let out_a = process_drained_audio_control_batch_with_tracker(
+        drained_a,
+        &mut tracker_a,
+        &mut epoch_a,
+        &mut active_privacy_a,
+        &privacy_gate,
+        &mut health_a,
+        &mut route_a,
+        &mut mic_a,
+        &mut attempt_a,
+        &mut retry_a,
+        &mut phase_a,
+        &mut last_err_a,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out_a.encoder_failed_handled);
+    assert_eq!(
+        attempt_a, 4,
+        "Expected exact +3 overflow failures (span 3..=6 len 4 minus already-counted epoch 3), got {attempt_a}"
+    );
+
+    // Re-delivering the same overflow OR an explicit failure inside saturated `3..=6` MUST NOT over-count:
+    let dup_out_a = process_drained_audio_control_batch_with_tracker(
+        vec![
+            AudioControlEvent::EncoderFailedOverflow(overflow_ev),
+            AudioControlEvent::EncoderFailed {
+                epoch: 5,
+                error: "Late duplicate inside saturated span 3..=6".to_string(),
+            },
+        ],
+        &mut tracker_a,
+        &mut epoch_a,
+        &mut active_privacy_a,
+        &privacy_gate,
+        &mut health_a,
+        &mut route_a,
+        &mut mic_a,
+        &mut attempt_a,
+        &mut retry_a,
+        &mut phase_a,
+        &mut last_err_a,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!dup_out_a.encoder_failed_handled);
+    assert_eq!(attempt_a, 4, "Saturated span 3..=6 must never over-count!");
+
+    // =========================================================================
+    // Part B: Deterministic escalation to `RuntimePhase::Faulted` solely from overflowed oldest epochs!
+    // Track ONLY retiring epochs `1..=8` as eligible while `9..=72` are stale (`current_epoch = 300`).
+    // Without `EncoderFailedOverflow`, all 8 eligible failures `1..=8` would have been evicted by `9..=72`
+    // and `recovery_attempt` would stay `0`. With `EncoderFailedOverflow`, `recovery_attempt` deterministically
+    // escalates `0 -> 8` and transitions to `RuntimePhase::Faulted`!
+    // =========================================================================
+    let mailbox_b = AudioControlMailbox::new(None);
+    let mut tracker_b = RetiringAudioEpochTracker::new();
+    for ep in 1..=8u64 {
+        tracker_b.record_retiring_epoch_with_fence(ep, 400 + ep);
+    }
+    let mut epoch_b = 300u64;
+    let mut active_privacy_b = privacy_gate.current_revision();
+    let mut health_b = None;
+    let mut route_b = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut mic_b = EffectiveMicStatus::Off;
+    let mut attempt_b = 0u32;
+    let mut retry_b = None;
+    let mut phase_b = RuntimePhase::Ready;
+    let mut last_err_b = None;
+
+    for ep in 1..=72u64 {
+        mailbox_b.publish(AudioControlEvent::EncoderFailed {
+            epoch: ep,
+            error: format!("Overflow escalation failure #{ep}"),
+        });
+    }
+
+    let out_b = process_drained_audio_control_batch_with_tracker(
+        mailbox_b.drain(),
+        &mut tracker_b,
+        &mut epoch_b,
+        &mut active_privacy_b,
+        &privacy_gate,
+        &mut health_b,
+        &mut route_b,
+        &mut mic_b,
+        &mut attempt_b,
+        &mut retry_b,
+        &mut phase_b,
+        &mut last_err_b,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(out_b.encoder_failed_handled);
+    assert!(!out_b.force_rebuild);
+    assert_eq!(attempt_b, 8);
+    assert!(retry_b.is_none());
+    assert!(
+        matches!(phase_b, RuntimePhase::Faulted(ref msg) if msg.contains("epochs 1..=8") && msg.contains("Overflow escalation failure #1")),
+        "Expected deterministic escalation to RuntimePhase::Faulted from overflowed epochs 1..=8, got {phase_b:?}"
+    );
 }
