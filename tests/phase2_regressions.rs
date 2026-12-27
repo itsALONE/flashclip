@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::bounded;
@@ -64,17 +65,20 @@ use flashclip::startup::{
 };
 use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
-    ApplyConfigRecoveryDecision, CaptureEngine, EPOCH_EXHAUSTED_FAULT_MSG, ForegroundFocusSample,
-    MAX_RECOVERY_ATTEMPTS, RetiringAudioEpochTracker, RetiringEpochSpan,
+    ActiveCapturePipeline, ApplyConfigRecoveryDecision, CaptureEngine, EPOCH_EXHAUSTED_FAULT_MSG,
+    ForegroundFocusSample, MAX_RECOVERY_ATTEMPTS, RetiringAudioEpochTracker, RetiringEpochSpan,
     admits_outcome_auto_clipboard_copy, advance_epoch, apply_privacy_boundary_epoch_reset,
     drain_and_process_audio_control_with_stop_fence,
     drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
-    handle_supervisor_apply_config_audio_and_recovery, handle_supervisor_pause_command,
+    handle_supervisor_apply_config_audio_and_recovery,
+    handle_supervisor_clear_pinned_game_command, handle_supervisor_pause_command,
+    handle_supervisor_pin_current_game_command, handle_supervisor_refresh_displays_command,
     handle_supervisor_resume_command, is_eligible_game_vetoing_idle,
-    prepare_pipeline_rebuild_epoch, process_drained_audio_control_batch,
-    process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
-    reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy,
-    retire_departing_audio_epoch_for_rebuild, schedule_pipeline_recovery,
+    prepare_pipeline_rebuild_epoch, prepare_pipeline_rebuild_epoch_with_pipeline,
+    process_drained_audio_control_batch, process_drained_audio_control_batch_with_tracker,
+    reconcile_foreground_game_poll, reset_phase_for_retry,
+    resolve_epoch_game_audio_target_for_policy, retire_departing_audio_epoch_for_rebuild,
+    schedule_pipeline_recovery,
 };
 
 struct TestSubkeyCleanup(String);
@@ -7021,6 +7025,748 @@ fn regression_p2_r10_03_advance_epoch_at_u64_max_returns_err_without_panic_and_t
     );
     assert!(active_privacy_rev > pre_route_priv);
     assert!(!route_out.force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    audio_ctrl.shutdown_and_join();
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 10 Regressions (a44b06e..a7534ed Fixes 1 ..= 2)
+// ============================================================================
+
+struct MockActivePipeline {
+    epoch: u64,
+    retired: Arc<AtomicBool>,
+}
+
+impl ActiveCapturePipeline for MockActivePipeline {
+    fn pipeline_epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn retire_pipeline(self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Round-10 Sign-Off Fix #1 (P1): Explicit user retry / `RefreshDisplays` / manual recovery from `Faulted`
+/// (`ApplyConfig`, `Resume(Manual)`, `PinCurrentGame`, `ClearPinnedGame`) NEVER clears unconfirmed
+/// `RetiringEpochSpan`s before `is_stop_fence_completed(fence_seq)` returns `true` + one post-confirmation
+/// drain completes:
+/// - Already-counted failed retiring epochs (`>= oldest_unconfirmed_min_epoch`) stay deduplicated (zero double-counting).
+/// - Late uncounted `EncoderFailed` events emitted by an unconfirmed retiring epoch AFTER user retry / `RefreshDisplays`
+///   are STILL honored, increment `recovery_attempt`, and escalate deterministically to `RuntimePhase::Faulted`,
+///   being pruned ONLY after fence confirmation + subsequent drain.
+#[test]
+fn regression_p2_r11_01_user_retry_and_refresh_displays_preserve_unconfirmed_retiring_epochs_until_fence_confirmed_and_drained()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, _ui_rx) = bounded::<UiEvent>(64);
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let retiring_ep = 300u64;
+    let already_counted_ep = 299u64;
+    let mut epoch = retiring_ep;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: retiring_ep,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: MicSessionSpec {
+            enabled: false,
+            muted: false,
+            endpoint_id: String::new(),
+            system_gain: 1.0,
+            mic_gain: 1.0,
+        },
+    });
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = false;
+    while Instant::now() < start_deadline && !started {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 300, .. }) {
+                started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started);
+
+    // Hold outgoing teardown so the stop fence stays UNCONFIRMED, and arm a late `EncoderFailed(300)`:
+    audio_ctrl.set_teardown_hold_for_test(true);
+    audio_ctrl.send(
+        AudioWorkerCmd::SimulateRouteInvalidatedWithLateStopEncodeFailure {
+            epoch: retiring_ep,
+            reason: "Display refresh while retiring epoch teardown is in flight".to_string(),
+            encode_error: "Late uncounted retiring-epoch AAC failure after RefreshDisplays"
+                .to_string(),
+        },
+    );
+    let inv_deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_inv = false;
+    while Instant::now() < inv_deadline && !saw_inv {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::RouteInvalidated { epoch: 300, .. }) {
+                saw_inv = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_inv);
+
+    // Also record `already_counted_ep = 299` as an unconfirmed retiring epoch whose failure WAS already counted:
+    tracker.record_retiring_epoch(already_counted_ep);
+    tracker.mark_failure_counted(already_counted_ep, epoch);
+
+    // Stop `retiring_ep = 300` with a short 20ms timeout so its stop fence remains UNCONFIRMED:
+    let _ = retire_departing_audio_epoch_for_rebuild(
+        retiring_ep,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    epoch = retiring_ep + 1;
+    assert!(tracker.is_tracking_retiring_epoch(retiring_ep));
+    assert!(tracker.is_tracking_retiring_epoch(already_counted_ep));
+    assert!(tracker.has_counted_failure(already_counted_ep));
+
+    let unconfirmed_fence = tracker
+        .retiring_spans()
+        .iter()
+        .find(|s| s.contains(retiring_ep))
+        .map(|s| s.fence_seq)
+        .expect("retiring_ep span");
+    assert_ne!(unconfirmed_fence, 0);
+    assert!(!audio_ctrl.is_stop_fence_completed(unconfirmed_fence));
+
+    // 1. Trigger manual `RefreshDisplays` while `unconfirmed_fence` is NOT yet confirmed:
+    let mut no_pipe: Option<MockActivePipeline> = None;
+    let mut frozen_unfocused = None;
+    let mut user_refresh = false;
+    let mut debounce_until = None;
+    let mut force_rebuild = false;
+    current_phase = RuntimePhase::Faulted("Prior transient GPU fault".to_string());
+    recovery_attempt = MAX_RECOVERY_ATTEMPTS;
+
+    handle_supervisor_refresh_displays_command(
+        epoch,
+        &mut no_pipe,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut user_refresh,
+        &mut debounce_until,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert_eq!(current_phase, RuntimePhase::Starting);
+    assert_eq!(recovery_attempt, 0);
+    assert!(user_refresh);
+    assert!(
+        tracker.is_tracking_retiring_epoch(retiring_ep),
+        "RefreshDisplays wiped unconfirmed retiring epoch before stop fence confirmation!"
+    );
+    assert!(
+        tracker.is_tracking_retiring_epoch(already_counted_ep)
+            && tracker.has_counted_failure(already_counted_ep),
+        "RefreshDisplays lost already-counted watermark for unconfirmed retiring epoch!"
+    );
+
+    // 2. Also execute explicit user retry from `Faulted` via `ApplyConfig`, `Resume(Manual)`,
+    //    `PinCurrentGame`, and `ClearPinnedGame` while `unconfirmed_fence` is STILL unconfirmed:
+    let cfg = FlashClipConfig::default();
+    let mut idle_paused = false;
+    current_phase = RuntimePhase::Faulted("Prior fault #2".to_string());
+    let _ = handle_supervisor_apply_config_audio_and_recovery(
+        true,
+        false,
+        false,
+        false,
+        false,
+        &cfg,
+        None,
+        false,
+        false,
+        false,
+        &mut idle_paused,
+        &mut frozen_unfocused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(tracker.is_tracking_retiring_epoch(retiring_ep));
+
+    let mut manual_paused = true;
+    let mut session_locked = false;
+    let mut system_suspended = false;
+    current_phase = RuntimePhase::Faulted("Prior fault #3".to_string());
+    let _ = handle_supervisor_resume_command(
+        PauseReason::Manual,
+        &mut manual_paused,
+        &mut session_locked,
+        &mut system_suspended,
+        &mut idle_paused,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(tracker.is_tracking_retiring_epoch(retiring_ep));
+
+    let mut game_tracker = ActiveGameTracker::new();
+    let mut active_game_id = None;
+    game_tracker.record_eligible_foreground(EligibleGameWindow {
+        hwnd_raw: 0x3301,
+        pid: std::process::id(),
+        create_time_100ns: 133_900_000_000_000_000,
+        exe_stem: "eldenring".to_string(),
+        game_name: "eldenring".to_string(),
+        hmonitor_raw: 0x1001,
+    });
+    handle_supervisor_pin_current_game_command(
+        epoch,
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut game_tracker,
+        &mut active_game_id,
+        &mut no_pipe,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    handle_supervisor_clear_pinned_game_command(
+        epoch,
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut game_tracker,
+        &mut active_game_id,
+        &mut no_pipe,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(
+        tracker.is_tracking_retiring_epoch(retiring_ep),
+        "Pin/ClearPinnedGame cleared unconfirmed retiring epoch before fence confirmation!"
+    );
+    assert!(tracker.has_counted_failure(already_counted_ep));
+
+    // 3. Verify already-counted `already_counted_ep` (299) is NEVER double-counted after user retry:
+    audio_ctrl
+        .control_mailbox()
+        .publish(AudioControlEvent::EncoderFailed {
+            epoch: already_counted_ep,
+            error: "Duplicate delivery for already-counted epoch 299".to_string(),
+        });
+    let dup299_out = drain_and_process_audio_control_with_stop_fence_timeout(
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(!dup299_out.encoder_failed_handled);
+    assert_eq!(recovery_attempt, 0, "Already-counted retiring epoch 299 was double-counted!");
+
+    // 4. Now release the late uncounted `EncoderFailed(300)` BEFORE `unconfirmed_fence` confirms
+    //    (with `recovery_attempt = MAX_RECOVERY_ATTEMPTS - 1` so this late failure hits threshold 8):
+    recovery_attempt = MAX_RECOVERY_ATTEMPTS - 1;
+    current_phase = RuntimePhase::Ready;
+    audio_ctrl.allow_held_teardown_failure_emit_for_test();
+    std::thread::sleep(Duration::from_millis(25));
+
+    let late300_out = drain_and_process_audio_control_with_stop_fence_timeout(
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(
+        late300_out.encoder_failed_handled,
+        "Late EncoderFailed from unconfirmed retiring epoch 300 was lost after RefreshDisplays / user retry!"
+    );
+    assert_eq!(recovery_attempt, MAX_RECOVERY_ATTEMPTS);
+    assert!(retry_after.is_none());
+    assert!(
+        matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("after RefreshDisplays")),
+        "Expected escalation to RuntimePhase::Faulted from preserved retiring epoch 300, got {current_phase:?}"
+    );
+    // Still unconfirmed -> must STILL be tracked until fence confirms + subsequent drain:
+    assert!(!audio_ctrl.is_stop_fence_completed(unconfirmed_fence));
+    assert!(tracker.is_tracking_retiring_epoch(retiring_ep));
+
+    // Re-deliver duplicate `EncoderFailed(300)` -> zero double-counting:
+    audio_ctrl
+        .control_mailbox()
+        .publish(AudioControlEvent::EncoderFailed {
+            epoch: retiring_ep,
+            error: "Duplicate epoch 300 failure".to_string(),
+        });
+    let dup300_out = drain_and_process_audio_control_with_stop_fence_timeout(
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(20),
+    );
+    assert!(!dup300_out.encoder_failed_handled);
+
+    // 5. Release teardown fence -> confirm fence -> run post-confirmation drain -> NOW pruned cleanly!
+    audio_ctrl.set_teardown_hold_for_test(false);
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(audio_ctrl.is_stop_fence_completed(unconfirmed_fence));
+    let _ = drain_and_process_audio_control_with_stop_fence_timeout(
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(100),
+    );
+    assert!(!tracker.is_tracking_retiring_epoch(retiring_ep));
+    assert!(!tracker.is_tracking_retiring_epoch(already_counted_ep));
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-10 Sign-Off Fix #2 (P1): `u64::MAX` epoch exhaustion in `RefreshDisplays`, `PinCurrentGame`,
+/// `ClearPinnedGame` (and `prepare_pipeline_rebuild_epoch_with_pipeline`) while capture is actively running
+/// unconditionally tears down BOTH the active video capture pipeline (`*pipeline == None` + `retire_pipeline()`)
+/// AND the active audio stream (`stop_stream_and_wait`, `active_epoch() == 0`), resets `force_rebuild == false`
+/// and `retry_after == None`, and transitions immediately into sticky `RuntimePhase::Faulted` without panicking.
+#[test]
+fn regression_p2_r11_02_u64_max_exhaustion_in_refresh_displays_pin_and_clear_pinned_game_stops_active_video_and_audio_capture()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(64);
+
+    let mic_off = MicSessionSpec {
+        enabled: false,
+        muted: false,
+        endpoint_id: String::new(),
+        system_gain: 1.0,
+        mic_gain: 1.0,
+    };
+
+    let start_active_audio_at_max = |ctrl: &AudioCaptureController| {
+        ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+            epoch: u64::MAX,
+            mode: AudioMode::IncludeAll,
+            bitrate_bps: 160_000,
+            game_target: None,
+            pinned_exe_stem: None,
+            mic: mic_off.clone(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            for ev in ctrl.drain_control_events() {
+                if matches!(ev, AudioControlEvent::EpochFormat { epoch: u64::MAX, .. }) {
+                    ready = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready, "Expected active audio stream on epoch u64::MAX");
+        assert_eq!(ctrl.command_mailbox().active_epoch(), u64::MAX);
+    };
+
+    let mut tracker = RetiringAudioEpochTracker::new();
+    let mut active_privacy_rev = privacy_gate.current_revision();
+
+    // =========================================================================
+    // 1. `RefreshDisplays` at `epoch == u64::MAX` while video + audio capture are active:
+    // =========================================================================
+    start_active_audio_at_max(&audio_ctrl);
+    let retired_refresh = Arc::new(AtomicBool::new(false));
+    let mut pipeline: Option<MockActivePipeline> = Some(MockActivePipeline {
+        epoch: u64::MAX,
+        retired: Arc::clone(&retired_refresh),
+    });
+    let mut epoch_health = Some(flashclip::runtime::EpochHealthGate::new(
+        u64::MAX,
+        AudioMode::IncludeAll,
+        Instant::now(),
+    ));
+    let mut frozen_unfocused = Some("eldenring".to_string());
+    let mut user_refresh = true;
+    let mut debounce_until = Some(Instant::now() + Duration::from_secs(1));
+    let mut force_rebuild = true;
+    let mut recovery_attempt = 1u32;
+    let mut retry_after = Some(Instant::now() + Duration::from_secs(5));
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error = None;
+    rb.lock().set_paused(false);
+
+    handle_supervisor_refresh_displays_command(
+        u64::MAX,
+        &mut pipeline,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut user_refresh,
+        &mut debounce_until,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(
+        pipeline.is_none() && retired_refresh.load(Ordering::SeqCst),
+        "RefreshDisplays at u64::MAX left active video pipeline running!"
+    );
+    assert_eq!(
+        audio_ctrl.command_mailbox().active_epoch(),
+        0,
+        "RefreshDisplays at u64::MAX left active audio capture running!"
+    );
+    assert!(epoch_health.is_none());
+    assert!(frozen_unfocused.is_none());
+    assert!(!user_refresh);
+    assert!(debounce_until.is_none());
+    assert!(!force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+    assert!(
+        ui_rx
+            .try_iter()
+            .any(|ev| matches!(ev, UiEvent::StateUpdated)),
+        "Expected UiEvent::StateUpdated on transition to Faulted"
+    );
+
+    // =========================================================================
+    // 2. `PinCurrentGame` at `epoch == u64::MAX` while video + audio capture are active:
+    // =========================================================================
+    start_active_audio_at_max(&audio_ctrl);
+    let retired_pin = Arc::new(AtomicBool::new(false));
+    let mut pipeline_pin: Option<MockActivePipeline> = Some(MockActivePipeline {
+        epoch: u64::MAX,
+        retired: Arc::clone(&retired_pin),
+    });
+    let mut game_tracker = ActiveGameTracker::new();
+    game_tracker.record_eligible_foreground(EligibleGameWindow {
+        hwnd_raw: 0x4401,
+        pid: std::process::id(),
+        create_time_100ns: 133_910_000_000_000_000,
+        exe_stem: "cyberpunk2077".to_string(),
+        game_name: "cyberpunk2077".to_string(),
+        hmonitor_raw: 0x1001,
+    });
+    let mut active_game_id = None;
+    epoch_health = Some(flashclip::runtime::EpochHealthGate::new(
+        u64::MAX,
+        AudioMode::GameOnly,
+        Instant::now(),
+    ));
+    force_rebuild = true;
+    retry_after = Some(Instant::now() + Duration::from_secs(5));
+    current_phase = RuntimePhase::Ready;
+    last_error = None;
+
+    handle_supervisor_pin_current_game_command(
+        u64::MAX,
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut game_tracker,
+        &mut active_game_id,
+        &mut pipeline_pin,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(
+        pipeline_pin.is_none() && retired_pin.load(Ordering::SeqCst),
+        "PinCurrentGame at u64::MAX left active video pipeline running!"
+    );
+    assert_eq!(
+        audio_ctrl.command_mailbox().active_epoch(),
+        0,
+        "PinCurrentGame at u64::MAX left active audio capture running!"
+    );
+    assert!(!force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    // =========================================================================
+    // 3. `ClearPinnedGame` at `epoch == u64::MAX` while video + audio capture are active:
+    // =========================================================================
+    assert!(game_tracker.pinned_exe_stem().is_some());
+    start_active_audio_at_max(&audio_ctrl);
+    let retired_clear = Arc::new(AtomicBool::new(false));
+    let mut pipeline_clear: Option<MockActivePipeline> = Some(MockActivePipeline {
+        epoch: u64::MAX,
+        retired: Arc::clone(&retired_clear),
+    });
+    force_rebuild = true;
+    retry_after = Some(Instant::now() + Duration::from_secs(5));
+    current_phase = RuntimePhase::Ready;
+    last_error = None;
+
+    handle_supervisor_clear_pinned_game_command(
+        u64::MAX,
+        MonitorMode::ActiveGame,
+        AudioMode::GameOnly,
+        &mut game_tracker,
+        &mut active_game_id,
+        &mut pipeline_clear,
+        &audio_ctrl,
+        &mut tracker,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut frozen_unfocused,
+        &mut force_rebuild,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+    );
+    assert!(game_tracker.pinned_exe_stem().is_none());
+    assert!(active_game_id.is_none());
+    assert!(
+        pipeline_clear.is_none() && retired_clear.load(Ordering::SeqCst),
+        "ClearPinnedGame at u64::MAX left active video pipeline running!"
+    );
+    assert_eq!(
+        audio_ctrl.command_mailbox().active_epoch(),
+        0,
+        "ClearPinnedGame at u64::MAX left active audio capture running!"
+    );
+    assert!(!force_rebuild);
+    assert!(retry_after.is_none());
+    assert_eq!(
+        current_phase,
+        RuntimePhase::Faulted(EPOCH_EXHAUSTED_FAULT_MSG.to_string())
+    );
+
+    // =========================================================================
+    // 4. `prepare_pipeline_rebuild_epoch_with_pipeline` (`advance_epoch` error branch) with active capture:
+    // =========================================================================
+    start_active_audio_at_max(&audio_ctrl);
+    let retired_rebuild = Arc::new(AtomicBool::new(false));
+    let mut pipeline_rebuild: Option<MockActivePipeline> = Some(MockActivePipeline {
+        epoch: u64::MAX,
+        retired: Arc::clone(&retired_rebuild),
+    });
+    let mut epoch = u64::MAX;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut cancel_save = false;
+    force_rebuild = true;
+    retry_after = Some(Instant::now() + Duration::from_secs(5));
+    current_phase = RuntimePhase::Ready;
+
+    let next_ep = prepare_pipeline_rebuild_epoch_with_pipeline(
+        false,
+        &mut pipeline_rebuild,
+        &mut frozen_unfocused,
+        &mut force_rebuild,
+        &audio_ctrl,
+        &mut tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+        Duration::from_millis(250),
+        &mut cancel_save,
+    );
+    assert_eq!(next_ep, None);
+    assert!(pipeline_rebuild.is_none() && retired_rebuild.load(Ordering::SeqCst));
+    assert_eq!(audio_ctrl.command_mailbox().active_epoch(), 0);
+    assert!(!force_rebuild);
     assert!(retry_after.is_none());
     assert_eq!(
         current_phase,
