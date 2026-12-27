@@ -21,8 +21,8 @@ use windows_core::HSTRING;
 
 use flashclip::audio::{
     AudioCaptureController, AudioCommandMailbox, AudioControlEvent, AudioControlMailbox,
-    AudioPacketMsg, AudioWorkerCmd, MicSessionSpec, apply_focus_grace_pause_transition,
-    should_admit_mic_open_for_token,
+    AudioPacketMsg, AudioWorkerCmd, MicSessionSpec, StopFenceWaitResult,
+    apply_focus_grace_pause_transition, next_privacy_event_seq, should_admit_mic_open_for_token,
 };
 use flashclip::budget::{MIB, SystemMemorySnapshot};
 use flashclip::config::{
@@ -61,7 +61,8 @@ use flashclip::trim::{TrimUiEvent, TrimWindow, live_trim_userdata_count};
 use flashclip::{
     CaptureEngine, ForegroundFocusSample, RetiringAudioEpochTracker,
     admits_outcome_auto_clipboard_copy, apply_privacy_boundary_epoch_reset,
-    drain_and_process_audio_control_with_stop_fence, drain_trim_ui_events,
+    drain_and_process_audio_control_with_stop_fence,
+    drain_and_process_audio_control_with_stop_fence_timeout, drain_trim_ui_events,
     is_eligible_game_vetoing_idle, process_drained_audio_control_batch,
     process_drained_audio_control_batch_with_tracker, reconcile_foreground_game_poll,
     reset_phase_for_retry, resolve_epoch_game_audio_target_for_policy, schedule_pipeline_recovery,
@@ -944,7 +945,12 @@ fn regression_p2_05_lossless_mic_controls_stale_gen_rejection_and_default_mic_sw
     let ev_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < ev_deadline && !saw_privacy_route_ev {
         for ev in audio_ctrl.drain_control_events() {
-            if let AudioControlEvent::PrivacyRouteChanged { epoch: 1, reason } = ev {
+            if let AudioControlEvent::PrivacyRouteChanged {
+                epoch: 1,
+                reason,
+                ..
+            } = ev
+            {
                 assert!(reason.contains("Headset Mic"));
                 saw_privacy_route_ev = true;
             }
@@ -2550,6 +2556,7 @@ fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_bo
     });
     mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
         epoch: 1,
+        privacy_event_seq: next_privacy_event_seq(),
         reason: "Default mic switched".to_string(),
     });
     let batch1 = mailbox.drain();
@@ -2634,6 +2641,7 @@ fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_bo
         if step % 2 == 1 {
             mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
                 epoch: cur_ep,
+                privacy_event_seq: next_privacy_event_seq(),
                 reason: "Default mic switched".to_string(),
             });
             mailbox.publish(AudioControlEvent::EncoderFailed {
@@ -2647,6 +2655,7 @@ fn regression_p2_final_01_concurrent_privacy_route_changed_and_encoder_failed_bo
             });
             mailbox.publish(AudioControlEvent::PrivacyRouteChanged {
                 epoch: cur_ep,
+                privacy_event_seq: next_privacy_event_seq(),
                 reason: "Default mic switched".to_string(),
             });
         }
@@ -2800,6 +2809,7 @@ fn regression_p2_final_02_mic_change_arriving_right_before_render_rebuild_emits_
     let out = process_drained_audio_control_batch(
         vec![AudioControlEvent::PrivacyRouteChanged {
             epoch: 1,
+            privacy_event_seq: next_privacy_event_seq(),
             reason: "Default microphone and render output changed".to_string(),
         }],
         &mut sup_epoch,
@@ -3277,6 +3287,7 @@ fn regression_p2_r4_01_post_privacy_drain_retiring_epoch_encoder_failed_escalate
         vec![
             AudioControlEvent::PrivacyRouteChanged {
                 epoch: dup_epoch,
+                privacy_event_seq: next_privacy_event_seq(),
                 reason: "Mic switch".to_string(),
             },
             AudioControlEvent::EncoderFailed {
@@ -3614,6 +3625,7 @@ fn regression_p2_r4_02_mic_change_seq_between_pre_rebuild_check_and_render_rebui
     let out = process_drained_audio_control_batch_with_tracker(
         vec![AudioControlEvent::PrivacyRouteChanged {
             epoch: 21,
+            privacy_event_seq: next_privacy_event_seq(),
             reason: "Default microphone changed during audio route rebuild".to_string(),
         }],
         &mut retiring_tracker,
@@ -3831,4 +3843,554 @@ fn regression_p2_r4_03_active_game_without_pipeline_leaving_to_desktop_clears_ac
         false,
         |_, _| true,
     ));
+}
+
+// ============================================================================
+// Phase 2 Sign-Off Round 4 Regressions (8c2616a..21a98f6 Fixes 1 ..= 2)
+// ============================================================================
+
+/// Round-4 Sign-Off Fix #1 (P1): When `stop_stream_and_wait` times out before the outgoing audio thread exits,
+/// `retiring_epoch` is NOT cleared on timeout; a late `EncoderFailed` emitted by `prev_epoch` on a subsequent
+/// tick before stop completes IS honored (incrementing `recovery_attempt`, arming backoff, and escalating to
+/// `RuntimePhase::Faulted` with zero double-counting), and `retiring_epoch` is cleared ONLY after stop-fence
+/// confirmation + one post-confirmation mailbox drain.
+#[test]
+fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_confirmed_and_escalates_late_encoder_failed()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
+
+    let mut retiring_tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 1u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after: Option<Instant> = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error: Option<String> = None;
+
+    // First verify `stop_stream_and_wait` returns explicit `TimedOut { fence_seq }` when teardown is held
+    // and `is_stop_fence_completed(fence_seq)` stays `false` until teardown completes:
+    audio_ctrl.set_teardown_hold_for_test(true);
+    let direct_wait = audio_ctrl.stop_stream_and_wait(false, Duration::from_millis(12));
+    let direct_fseq = match direct_wait {
+        StopFenceWaitResult::TimedOut { fence_seq } => fence_seq,
+        other => panic!("Expected StopFenceWaitResult::TimedOut while held, got {other:?}"),
+    };
+    assert!(!audio_ctrl.is_stop_fence_completed(direct_fseq));
+    audio_ctrl.set_teardown_hold_for_test(false);
+    let confirm_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < confirm_deadline && !audio_ctrl.is_stop_fence_completed(direct_fseq) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(audio_ctrl.is_stop_fence_completed(direct_fseq));
+
+    // Now drive 8 persistent timeout + late post-timeout `EncoderFailed` cycles all the way to `RuntimePhase::Faulted`:
+    for step in 1..=8u32 {
+        let prev_epoch = epoch;
+        let pre_rev = active_privacy_rev;
+
+        audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+            epoch: prev_epoch,
+            mode: AudioMode::IncludeAll,
+            bitrate_bps: 160_000,
+            game_target: None,
+            pinned_exe_stem: None,
+            mic: MicSessionSpec {
+                enabled: true,
+                muted: false,
+                endpoint_id: String::new(),
+                system_gain: 1.0,
+                mic_gain: 1.0,
+            },
+        });
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        let mut started = false;
+        while Instant::now() < start_deadline && !started {
+            for ev in audio_ctrl.drain_control_events() {
+                if matches!(ev, AudioControlEvent::EpochFormat { epoch: ep, .. } if ep == prev_epoch)
+                {
+                    started = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started, "Audio epoch #{prev_epoch} failed to start");
+
+        // Hold outgoing teardown so `stop_stream_and_wait` genuinely times out BEFORE `EncoderFailed` is emitted!
+        audio_ctrl.set_teardown_hold_for_test(true);
+        audio_ctrl.send(
+            AudioWorkerCmd::SimulatePrivacyChangeWithLateStopEncodeFailure {
+                epoch: prev_epoch,
+                reason: "Default mic switched".to_string(),
+                encode_error: format!("Post-timeout retiring AAC failure #{step}"),
+            },
+        );
+        std::thread::sleep(Duration::from_millis(18));
+
+        // Tick 1: Drains `PrivacyRouteChanged`, advances `epoch`, and `stop_stream_and_wait` TIMES OUT (12ms):
+        let tick1_out = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(12),
+        );
+        assert_eq!(epoch, prev_epoch + 1);
+        assert!(active_privacy_rev > pre_rev);
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+        assert!(!tick1_out.encoder_failed_handled);
+        assert_eq!(
+            recovery_attempt,
+            step - 1,
+            "EncoderFailed has not been emitted yet during timeout"
+        );
+        assert!(
+            retiring_tracker.is_tracking_retiring_epoch(prev_epoch),
+            "retiring_epoch #{prev_epoch} MUST NOT be cleared when stop_stream_and_wait times out!"
+        );
+
+        // Tick 2: Empty supervisor poll while outgoing thread is STILL blocked -> `retiring_epoch` MUST remain tracked!
+        let _ = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(12),
+        );
+        assert!(
+            retiring_tracker.is_tracking_retiring_epoch(prev_epoch),
+            "retiring_epoch #{prev_epoch} was prematurely cleared on intermediate tick before fence confirmation!"
+        );
+
+        // Tick 3: Outgoing audio thread emits `EncoderFailed { epoch: prev_epoch }` BEFORE finishing stop!
+        audio_ctrl.allow_held_teardown_failure_emit_for_test();
+        std::thread::sleep(Duration::from_millis(15));
+
+        let tick3_out = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(12),
+        );
+        assert!(
+            tick3_out.encoder_failed_handled,
+            "Late post-timeout EncoderFailed for retiring epoch #{prev_epoch} was discarded!"
+        );
+        assert_eq!(recovery_attempt, step);
+        assert!(
+            !tick3_out.force_rebuild,
+            "Late EncoderFailed must enforce backoff / Faulted (force_rebuild == false)"
+        );
+        // Stop fence is STILL held unconfirmed, so `retiring_epoch` MUST still remain tracked until confirmation + drain:
+        assert!(
+            retiring_tracker.is_tracking_retiring_epoch(prev_epoch),
+            "retiring_epoch #{prev_epoch} must not clear before stop fence confirms!"
+        );
+
+        // Verify ZERO double-counting if a duplicate `EncoderFailed { epoch: prev_epoch }` arrives:
+        let dup_out = process_drained_audio_control_batch_with_tracker(
+            vec![AudioControlEvent::EncoderFailed {
+                epoch: prev_epoch,
+                error: "Duplicate retiring failure".to_string(),
+            }],
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+        assert!(!dup_out.encoder_failed_handled);
+        assert_eq!(recovery_attempt, step, "Duplicate retiring EncoderFailed double-counted!");
+
+        if step < 8 {
+            assert!(retry_after.is_some());
+            assert!(matches!(
+                current_phase,
+                RuntimePhase::Recovering { attempt, .. } if attempt == step
+            ));
+        } else {
+            assert!(retry_after.is_none());
+            assert!(
+                matches!(current_phase, RuntimePhase::Faulted(ref msg) if msg.contains("Post-timeout retiring AAC failure #8")),
+                "Expected escalation to RuntimePhase::Faulted on 8th post-timeout failure, got {current_phase:?}"
+            );
+        }
+
+        // Tick 4: Release teardown hold so outgoing thread finishes stop and confirms its stop fence:
+        audio_ctrl.set_teardown_hold_for_test(false);
+        std::thread::sleep(Duration::from_millis(15));
+
+        // Before the post-confirmation drain runs, `retiring_epoch` is STILL in `retiring_tracker`:
+        assert!(retiring_tracker.is_tracking_retiring_epoch(prev_epoch));
+
+        // Now run the post-confirmation drain -> `retiring_epoch` is cleanly cleared!
+        let _ = drain_and_process_audio_control_with_stop_fence_timeout(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+            Duration::from_millis(25),
+        );
+        assert!(
+            !retiring_tracker.is_tracking_retiring_epoch(prev_epoch),
+            "retiring_epoch #{prev_epoch} should be cleared after fence confirmation + post-confirmation drain"
+        );
+        assert_eq!(retiring_tracker.pending_retiring_count(), 0);
+    }
+
+    audio_ctrl.shutdown_and_join();
+}
+
+/// Round-4 Sign-Off Fix #2 (P1): Supervisor drains `RouteInvalidated` and bumps `*epoch` for a non-privacy
+/// rebuild (`1 -> 2`); right before rebuild completes on the audio worker, the worker emits `PrivacyRouteChanged`
+/// tagged with the old `prev_epoch = 1` and clears its previous active mic identity. Verifies the supervisor
+/// STILL honors `PrivacyRouteChanged` via monotonic `privacy_event_seq`, bumps `privacy_revision`, flushes
+/// the ring buffer, and suppresses stale auto-clipboard copy (while ignoring duplicate `privacy_event_seq`s).
+#[test]
+fn regression_p2_r5_02_privacy_route_changed_from_prior_epoch_after_route_invalidated_rebuild_still_flushes_privacy()
+{
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (pkt_tx, pkt_rx) = bounded::<AudioPacketMsg>(32);
+    let mut audio_ctrl = AudioCaptureController::spawn(pkt_tx);
+    let privacy_gate = PrivacyClipboardGate::new();
+    let cancelled_jobs = CancelledJobTracker::new();
+    let rb = Mutex::new(ReplayRingBuffer::new(45, 32 * MIB));
+    let (ui_tx, ui_rx) = bounded::<UiEvent>(32);
+
+    let mut retiring_tracker = RetiringAudioEpochTracker::new();
+    let mut epoch = 1u64;
+    let mut active_privacy_rev = privacy_gate.current_revision();
+    let pre_switch_privacy_rev = active_privacy_rev;
+    let mut epoch_health = None;
+    let mut effective_route = EffectiveAudioRoute::IncludingAllExcludingSelf;
+    let mut effective_mic = EffectiveMicStatus::Off;
+    let mut recovery_attempt = 0u32;
+    let mut retry_after: Option<Instant> = None;
+    let mut current_phase = RuntimePhase::Ready;
+    let mut last_error: Option<String> = None;
+
+    let mic_spec = MicSessionSpec {
+        enabled: true,
+        muted: false,
+        endpoint_id: String::new(),
+        system_gain: 1.0,
+        mic_gain: 1.0,
+    };
+
+    // 1. Start `epoch = 1` with active default microphone `"mic_headset_old"`:
+    audio_ctrl.send(AudioWorkerCmd::SimulateInjectMicNotification {
+        new_default_mic_id: Some("mic_headset_old".to_string()),
+        force_mic_open_failure: false,
+        bump_mic_change_seq: false,
+    });
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 1,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec.clone(),
+    });
+    let start_deadline = Instant::now() + Duration::from_secs(2);
+    let mut started = false;
+    while Instant::now() < start_deadline && !started {
+        for ev in audio_ctrl.drain_control_events() {
+            if matches!(ev, AudioControlEvent::EpochFormat { epoch: 1, .. }) {
+                started = true;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started);
+
+    // 2. Audio worker emits non-privacy `RouteInvalidated { epoch: 1 }` (e.g. render speakers changed):
+    audio_ctrl.send(AudioWorkerCmd::SimulateRouteInvalidated {
+        epoch: 1,
+        reason: "Default render audio endpoint changed".to_string(),
+    });
+    let inv_deadline = Instant::now() + Duration::from_secs(2);
+    let mut route_inv_processed = false;
+    while Instant::now() < inv_deadline && !route_inv_processed {
+        let out = drain_and_process_audio_control_with_stop_fence(
+            &audio_ctrl,
+            &mut retiring_tracker,
+            &mut epoch,
+            &mut active_privacy_rev,
+            &privacy_gate,
+            &mut epoch_health,
+            &mut effective_route,
+            &mut effective_mic,
+            &mut recovery_attempt,
+            &mut retry_after,
+            &mut current_phase,
+            &mut last_error,
+            &rb,
+            &pkt_rx,
+            &ui_tx,
+            None,
+        );
+        if out.force_rebuild {
+            route_inv_processed = true;
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(route_inv_processed);
+    assert_eq!(
+        active_privacy_rev, pre_switch_privacy_rev,
+        "Non-privacy RouteInvalidated does not bump privacy_revision on its own"
+    );
+
+    // 3. Supervisor bumps `epoch` from `1 -> 2` for the non-privacy rebuild (mirroring `src/lib.rs:2155`)
+    // and starts `epoch = 2` in `ring_buffer` under `pre_switch_privacy_rev`:
+    epoch = epoch.wrapping_add(1);
+    assert_eq!(epoch, 2);
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(
+            epoch,
+            active_privacy_rev,
+            Some(sample_video_cfg()),
+            Some(sample_audio_cfg()),
+            "Apex",
+        );
+        assert!(g.push_video_packet_epoch(
+            epoch,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 1, 2, 3][..]),
+                pts_hns: 0,
+                duration_hns: HNS_PER_SEC,
+                is_keyframe: true,
+            }
+        ));
+    }
+    assert_eq!(rb.lock().gop_count(), 1);
+
+    // 4. RIGHT BEFORE `StartEpochWithMix(2)` replaces `epoch = 1` on the audio worker, the worker detects
+    // a default-mic change on `prev_epoch = 1`, clears `last_active_mic_endpoint_id = None`, and emits
+    // `PrivacyRouteChanged { epoch: 1, privacy_event_seq, .. }` tagged with the OLD `epoch = 1`!
+    audio_ctrl.send(AudioWorkerCmd::SimulateInjectMicNotification {
+        new_default_mic_id: Some("mic_desk_new".to_string()),
+        force_mic_open_failure: false,
+        bump_mic_change_seq: true,
+    });
+    // Give the worker one poll (~15ms) while still on `epoch = 1` so it emits `PrivacyRouteChanged { epoch: 1 }`
+    // and clears `last_active_mic_endpoint_id = None` before `StartEpochWithMix(2)` arrives!
+    std::thread::sleep(Duration::from_millis(25));
+
+    // Now the supervisor's non-privacy rebuild sends `StartEpochWithMix { epoch: 2 }` (which publishes
+    // `EpochFormat { epoch: 2 }` + `MicStatusChanged { epoch: 2 }` WITHOUT emitting a second `PrivacyRouteChanged`):
+    audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
+        epoch: 2,
+        mode: AudioMode::IncludeAll,
+        bitrate_bps: 160_000,
+        game_target: None,
+        pinned_exe_stem: None,
+        mic: mic_spec,
+    });
+
+    // Wait briefly so `EpochFormat { epoch: 2 }` is also published into `AudioControlMailbox`
+    // (proving `AudioControlMailbox` preserved `PrivacyRouteChanged { epoch: 1 }` across `StartEpochWithMix(2)`!):
+    std::thread::sleep(Duration::from_millis(35));
+
+    // 5. Supervisor (at `epoch == 2`) drains `AudioControlMailbox`:
+    // MUST still honor `PrivacyRouteChanged { epoch: 1, privacy_event_seq }` via `privacy_event_seq`!
+    let post_rebuild_out = drain_and_process_audio_control_with_stop_fence(
+        &audio_ctrl,
+        &mut retiring_tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+
+    let handled_seq = retiring_tracker.last_handled_privacy_event_seq();
+    assert!(
+        handled_seq > 0,
+        "Supervisor discarded PrivacyRouteChanged from prev_epoch=1 after RouteInvalidated bumped epoch to 2!"
+    );
+    assert!(post_rebuild_out.force_rebuild);
+    assert!(post_rebuild_out.retire_pipeline && post_rebuild_out.cancel_active_save);
+    assert_eq!(epoch, 3, "Privacy boundary reset must rotate epoch 2 -> 3");
+    assert!(
+        active_privacy_rev > pre_switch_privacy_rev,
+        "privacy_revision must bump on prior-epoch PrivacyRouteChanged"
+    );
+    assert!(
+        !privacy_gate.admits_clipboard_copy(pre_switch_privacy_rev),
+        "Pre-switch privacy_revision must be rejected for auto-clipboard copy"
+    );
+    assert_eq!(
+        rb.lock().gop_count(),
+        0,
+        "Ring buffer must be flushed even when PrivacyRouteChanged carried prev_epoch=1"
+    );
+    assert_eq!(rb.lock().total_bytes(), 0);
+    assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::PrivacyBoundaryReset)));
+
+    // Confirm a stale `SaveOutcome` stamped with `pre_switch_privacy_rev` is suppressed from auto-clipboard copy:
+    let stale_outcome = SaveOutcome {
+        job_id: 9502,
+        kind: SaveKind::QuickDiscord,
+        privacy_revision: pre_switch_privacy_rev,
+        game_name: "Apex".to_string(),
+        master_path: None,
+        master_bytes: None,
+        share_path: Some(PathBuf::from("stale_clip_discord.mp4")),
+        share_bytes: Some(400_000),
+        share_plan: None,
+        duration_secs: 5.0,
+        elapsed_ms: 90,
+        clipboard: ClipboardStatus::ReadyToCopy {
+            path: PathBuf::from("stale_clip_discord.mp4"),
+            press_seq: 1,
+        },
+        play_chime: false,
+        warning: None,
+    };
+    assert!(!admits_outcome_auto_clipboard_copy(
+        &stale_outcome,
+        &cancelled_jobs,
+        &privacy_gate,
+        false,
+        false,
+    ));
+
+    // 6. Verify duplicate delivery of the already-handled `privacy_event_seq` (or any older seq) is a clean no-op:
+    let rev_after_flush = active_privacy_rev;
+    let ep_after_flush = epoch;
+    {
+        let mut g = rb.lock();
+        g.start_new_epoch_with_privacy(
+            ep_after_flush,
+            rev_after_flush,
+            Some(sample_video_cfg()),
+            None,
+            "Apex",
+        );
+        assert!(g.push_video_packet_epoch(
+            ep_after_flush,
+            EncodedPacket {
+                data: Arc::from(&[0, 0, 0, 1, 0x65, 9, 9][..]),
+                pts_hns: 0,
+                duration_hns: HNS_PER_SEC,
+                is_keyframe: true,
+            }
+        ));
+    }
+    let dup_priv_out = process_drained_audio_control_batch_with_tracker(
+        vec![AudioControlEvent::PrivacyRouteChanged {
+            epoch: 1,
+            privacy_event_seq: handled_seq,
+            reason: "Duplicate delivery of already-handled privacy event".to_string(),
+        }],
+        &mut retiring_tracker,
+        &mut epoch,
+        &mut active_privacy_rev,
+        &privacy_gate,
+        &mut epoch_health,
+        &mut effective_route,
+        &mut effective_mic,
+        &mut recovery_attempt,
+        &mut retry_after,
+        &mut current_phase,
+        &mut last_error,
+        &rb,
+        &pkt_rx,
+        &ui_tx,
+        None,
+    );
+    assert!(!dup_priv_out.force_rebuild && !dup_priv_out.retire_pipeline);
+    assert_eq!(epoch, ep_after_flush, "Duplicate privacy_event_seq must not rotate epoch");
+    assert_eq!(
+        active_privacy_rev, rev_after_flush,
+        "Duplicate privacy_event_seq must not double-bump privacy_revision"
+    );
+    assert_eq!(
+        rb.lock().gop_count(),
+        1,
+        "Duplicate privacy_event_seq must not double-flush post-switch ring buffer"
+    );
+    assert!(ui_rx.try_recv().is_err());
+
+    audio_ctrl.shutdown_and_join();
 }

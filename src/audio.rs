@@ -59,6 +59,35 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa0
 const DISCORD_RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 static ACTIVATION_GENERATION: AtomicU64 = AtomicU64::new(1);
+static NEXT_PRIVACY_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a strictly positive, monotonically increasing sequence ID for `AudioControlEvent::PrivacyRouteChanged`.
+#[inline]
+pub fn next_privacy_event_seq() -> u64 {
+    NEXT_PRIVACY_EVENT_SEQ.fetch_add(1, Ordering::AcqRel)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopFenceWaitResult {
+    /// Outgoing audio worker session confirmed teardown up to `fence_seq` within the wait budget.
+    Confirmed { fence_seq: u64 },
+    /// Outgoing audio worker session has not yet confirmed `fence_seq` before `timeout` elapsed.
+    TimedOut { fence_seq: u64 },
+}
+
+impl StopFenceWaitResult {
+    #[inline]
+    pub fn fence_seq(self) -> u64 {
+        match self {
+            Self::Confirmed { fence_seq } | Self::TimedOut { fence_seq } => fence_seq,
+        }
+    }
+
+    #[inline]
+    pub fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed { .. })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessNode {
@@ -1248,8 +1277,11 @@ pub enum AudioControlEvent {
     },
     /// Emitted when an active default microphone device changes underneath an open session, requiring the supervisor
     /// to bump `privacy_revision` and rotate/flush the replay epoch so prior mic recordings are isolated!
+    /// Carries a monotonic `privacy_event_seq` so the supervisor honors it even if `*epoch` already advanced
+    /// for a non-privacy `RouteInvalidated` rebuild.
     PrivacyRouteChanged {
         epoch: u64,
+        privacy_event_seq: u64,
         reason: String,
     },
     RouteInvalidated {
@@ -1294,27 +1326,31 @@ impl AudioControlMailbox {
         let ev_epoch = ev.epoch();
         {
             let mut q = self.events.lock();
-            // Purge stale routine events from superseded epochs while preserving unread critical
-            // failure/privacy transitions (`EncoderFailed` / `PrivacyRouteChanged`, bounded to O(1)):
-            let critical_retained = q
-                .iter()
-                .filter(|e| {
-                    matches!(
-                        e,
-                        AudioControlEvent::EncoderFailed { .. }
-                            | AudioControlEvent::PrivacyRouteChanged { .. }
-                    )
-                })
-                .count();
+            // Purge stale routine events (`EpochFormat`, `MicStatusChanged`, `RouteInvalidated`) from superseded epochs
+            // while strictly preserving unread `PrivacyRouteChanged` and `EncoderFailed` transitions across rebuilds!
             q.retain(|existing| {
                 existing.epoch() >= ev_epoch
-                    || (critical_retained <= 4
-                        && matches!(
-                            existing,
-                            AudioControlEvent::EncoderFailed { .. }
-                                | AudioControlEvent::PrivacyRouteChanged { .. }
-                        ))
+                    || matches!(
+                        existing,
+                        AudioControlEvent::PrivacyRouteChanged { .. }
+                            | AudioControlEvent::EncoderFailed { .. }
+                    )
             });
+            while q
+                .iter()
+                .filter(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
+                .count()
+                > 8
+            {
+                if let Some(pos) = q
+                    .iter()
+                    .position(|e| matches!(e, AudioControlEvent::EncoderFailed { .. }))
+                {
+                    q.remove(pos);
+                } else {
+                    break;
+                }
+            }
 
             // Coalesce same-epoch duplicate variants without ever losing distinct control transitions:
             match &ev {
@@ -1337,10 +1373,18 @@ impl AudioControlMailbox {
                         q.push_back(ev);
                     }
                 }
-                AudioControlEvent::PrivacyRouteChanged { .. } => {
+                AudioControlEvent::PrivacyRouteChanged {
+                    privacy_event_seq: new_seq,
+                    ..
+                } => {
                     let already_queued = q.iter().any(|e| {
-                        e.epoch() == ev_epoch
-                            && matches!(e, AudioControlEvent::PrivacyRouteChanged { .. })
+                        matches!(
+                            e,
+                            AudioControlEvent::PrivacyRouteChanged {
+                                privacy_event_seq: existing_seq,
+                                ..
+                            } if *existing_seq == *new_seq
+                        )
                     });
                     if !already_queued {
                         // Remove any weaker same-epoch `RouteInvalidated` and prioritize `PrivacyRouteChanged`
@@ -1349,6 +1393,20 @@ impl AudioControlMailbox {
                             !(e.epoch() == ev_epoch
                                 && matches!(e, AudioControlEvent::RouteInvalidated { .. }))
                         });
+                        while q
+                            .iter()
+                            .filter(|e| matches!(e, AudioControlEvent::PrivacyRouteChanged { .. }))
+                            .count()
+                            >= 8
+                        {
+                            if let Some(pos) = q.iter().rposition(|e| {
+                                matches!(e, AudioControlEvent::PrivacyRouteChanged { .. })
+                            }) {
+                                q.remove(pos);
+                            } else {
+                                break;
+                            }
+                        }
                         q.push_front(ev);
                     }
                 }
@@ -1389,6 +1447,12 @@ impl AudioControlMailbox {
 /// Strictly lossless, non-blocking command mailbox + atomic token block driving the audio worker thread.
 /// Eliminates bounded-channel `try_send` command drops under storm/saturation while keeping `O(1)` memory
 /// via in-place per-epoch command coalescing and waking `WaitForMultipleObjects` immediately via Win32 event.
+#[derive(Default)]
+struct TestTeardownHoldState {
+    hold_fence_completion: bool,
+    allow_emit_failure_while_held: bool,
+}
+
 pub struct AudioCommandMailbox {
     stop_flag: AtomicBool,
     worker_exited: AtomicBool,
@@ -1403,6 +1467,9 @@ pub struct AudioCommandMailbox {
     stop_fence_requested: AtomicU64,
     stop_fence_completed: ParkingMutex<u64>,
     stop_fence_cvar: ParkingCondvar,
+    test_teardown_hold_active: AtomicBool,
+    test_teardown_hold: ParkingMutex<TestTeardownHoldState>,
+    test_teardown_cvar: ParkingCondvar,
     queue: ParkingMutex<VecDeque<(u64, AudioWorkerCmd)>>,
     cvar: ParkingCondvar,
     worker_wake_event: Option<OwnedHandle>,
@@ -1429,6 +1496,9 @@ impl AudioCommandMailbox {
             stop_fence_requested: AtomicU64::new(0),
             stop_fence_completed: ParkingMutex::new(0),
             stop_fence_cvar: ParkingCondvar::new(),
+            test_teardown_hold_active: AtomicBool::new(false),
+            test_teardown_hold: ParkingMutex::new(TestTeardownHoldState::default()),
+            test_teardown_cvar: ParkingCondvar::new(),
             queue: ParkingMutex::new(VecDeque::with_capacity(8)),
             cvar: ParkingCondvar::new(),
             worker_wake_event,
@@ -1506,6 +1576,14 @@ impl AudioCommandMailbox {
                     self.mic_enabled.store(false, Ordering::Release);
                     self.mic_muted.store(true, Ordering::Release);
                     self.active_epoch.store(0, Ordering::Release);
+                    self.test_teardown_hold_active
+                        .store(false, Ordering::Release);
+                    {
+                        let mut hold = self.test_teardown_hold.lock();
+                        hold.hold_fence_completion = false;
+                        hold.allow_emit_failure_while_held = true;
+                    }
+                    self.test_teardown_cvar.notify_all();
                     let g = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
                     q.clear();
                     q.push_back((g, AudioWorkerCmd::Shutdown));
@@ -1690,20 +1768,82 @@ impl AudioCommandMailbox {
         self.stop_fence_cvar.notify_all();
     }
 
-    fn wait_for_stop_fence(&self, target_seq: u64, timeout: Duration) -> bool {
+    fn wait_for_stop_fence(&self, target_seq: u64, timeout: Duration) -> StopFenceWaitResult {
+        if target_seq == 0 {
+            return StopFenceWaitResult::Confirmed { fence_seq: 0 };
+        }
         let deadline = Instant::now() + timeout;
         let mut done = self.stop_fence_completed.lock();
         while *done < target_seq && !self.worker_exited.load(Ordering::Acquire) {
             let now = Instant::now();
             if now >= deadline {
-                return false;
+                return StopFenceWaitResult::TimedOut {
+                    fence_seq: target_seq,
+                };
             }
             let wait_res = self.stop_fence_cvar.wait_for(&mut done, deadline - now);
-            if wait_res.timed_out() && *done < target_seq {
-                return false;
+            if wait_res.timed_out()
+                && *done < target_seq
+                && !self.worker_exited.load(Ordering::Acquire)
+            {
+                return StopFenceWaitResult::TimedOut {
+                    fence_seq: target_seq,
+                };
             }
         }
-        true
+        StopFenceWaitResult::Confirmed {
+            fence_seq: target_seq,
+        }
+    }
+
+    pub fn is_stop_fence_completed(&self, target_seq: u64) -> bool {
+        if target_seq == 0 || self.worker_exited.load(Ordering::Acquire) {
+            return true;
+        }
+        *self.stop_fence_completed.lock() >= target_seq
+    }
+
+    pub fn set_teardown_hold_for_test(&self, hold: bool) {
+        {
+            let mut st = self.test_teardown_hold.lock();
+            st.hold_fence_completion = hold;
+            if hold {
+                st.allow_emit_failure_while_held = false;
+            }
+            self.test_teardown_hold_active.store(hold, Ordering::Release);
+        }
+        self.test_teardown_cvar.notify_all();
+    }
+
+    pub fn allow_held_teardown_failure_emit_for_test(&self) {
+        {
+            let mut st = self.test_teardown_hold.lock();
+            st.allow_emit_failure_while_held = true;
+        }
+        self.test_teardown_cvar.notify_all();
+    }
+
+    fn wait_teardown_emit_stage_if_held(&self) {
+        if !self.test_teardown_hold_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.test_teardown_hold.lock();
+        while st.hold_fence_completion
+            && !st.allow_emit_failure_while_held
+            && !self.is_stopped()
+        {
+            self.test_teardown_cvar.wait(&mut st);
+        }
+    }
+
+    fn wait_teardown_fence_stage_if_held(&self) {
+        if !self.test_teardown_hold_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.test_teardown_hold.lock();
+        while st.hold_fence_completion && !self.is_stopped() {
+            self.test_teardown_cvar.wait(&mut st);
+        }
     }
 
     /// Drains all queued `(generation, AudioWorkerCmd)` entries in FIFO order (for deterministic unit/regression tests).
@@ -1779,10 +1919,27 @@ impl AudioCaptureController {
     }
 
     /// Stops the outgoing audio session on the worker thread and waits up to `timeout` for outgoing teardown
-    /// to complete so any late `EncoderFailed` emitted by the retiring epoch before exit is ready to drain.
-    pub fn stop_stream_and_wait(&self, reset_privacy: bool, timeout: Duration) -> bool {
+    /// to complete, returning explicit stop-fence confirmation state (`Confirmed` vs `TimedOut`).
+    pub fn stop_stream_and_wait(&self, reset_privacy: bool, timeout: Duration) -> StopFenceWaitResult {
         let target_seq = self.cmd_mailbox.request_stop_fence(reset_privacy);
         self.cmd_mailbox.wait_for_stop_fence(target_seq, timeout)
+    }
+
+    /// Returns `true` iff the audio worker has fully completed outgoing session teardown up to `fence_seq`.
+    pub fn is_stop_fence_completed(&self, fence_seq: u64) -> bool {
+        self.cmd_mailbox.is_stop_fence_completed(fence_seq)
+    }
+
+    /// Test helper holding outgoing session teardown before stop-fence completion so `stop_stream_and_wait`
+    /// timeout + late retiring-epoch `EncoderFailed` delivery can be verified deterministically.
+    pub fn set_teardown_hold_for_test(&self, hold: bool) {
+        self.cmd_mailbox.set_teardown_hold_for_test(hold);
+    }
+
+    /// Test helper releasing ONLY the `EncoderFailed` emission stage while keeping the stop fence unconfirmed
+    /// until `set_teardown_hold_for_test(false)` is called.
+    pub fn allow_held_teardown_failure_emit_for_test(&self) {
+        self.cmd_mailbox.allow_held_teardown_failure_emit_for_test();
     }
 
     /// Signals atomic stop, invalidates active audio epoch/generation, and joins the worker thread cleanly.
@@ -1899,18 +2056,22 @@ fn teardown_epoch_session(
     control_mailbox: &AudioControlMailbox,
     cmd_mailbox: &AudioCommandMailbox,
 ) {
-    if let Some(mut old_sess) = session_opt.take()
-        && let Some(err) = old_sess.emit_encode_failure_on_teardown.take()
-    {
-        emit_control_event(
-            control_mailbox,
-            cmd_mailbox,
-            old_sess.epoch,
-            AudioControlEvent::EncoderFailed {
-                epoch: old_sess.epoch,
-                error: err,
-            },
-        );
+    if let Some(mut old_sess) = session_opt.take() {
+        cmd_mailbox.wait_teardown_emit_stage_if_held();
+        if let Some(err) = old_sess.emit_encode_failure_on_teardown.take() {
+            emit_control_event(
+                control_mailbox,
+                cmd_mailbox,
+                old_sess.epoch,
+                AudioControlEvent::EncoderFailed {
+                    epoch: old_sess.epoch,
+                    error: err,
+                },
+            );
+        }
+        cmd_mailbox.wait_teardown_fence_stage_if_held();
+    } else {
+        cmd_mailbox.wait_teardown_fence_stage_if_held();
     }
     cmd_mailbox.complete_latest_stop_fences();
 }
@@ -1993,6 +2154,7 @@ fn check_and_emit_active_default_mic_privacy_change(
             sess.epoch,
             AudioControlEvent::PrivacyRouteChanged {
                 epoch: sess.epoch,
+                privacy_event_seq: next_privacy_event_seq(),
                 reason: reason.to_string(),
             },
         );
@@ -2147,6 +2309,7 @@ fn start_new_audio_epoch_session(
                 epoch,
                 AudioControlEvent::PrivacyRouteChanged {
                     epoch,
+                    privacy_event_seq: next_privacy_event_seq(),
                     reason: "Default microphone changed during audio route rebuild".to_string(),
                 },
             );
@@ -2190,6 +2353,7 @@ fn start_new_audio_epoch_session(
                     epoch,
                     AudioControlEvent::PrivacyRouteChanged {
                         epoch,
+                        privacy_event_seq: next_privacy_event_seq(),
                         reason: "Default microphone switched during audio stream activation"
                             .to_string(),
                     },
@@ -2595,7 +2759,11 @@ fn run_audio_worker(
                             &control_mailbox,
                             &cmd_mailbox,
                             epoch,
-                            AudioControlEvent::PrivacyRouteChanged { epoch, reason },
+                            AudioControlEvent::PrivacyRouteChanged {
+                                epoch,
+                                privacy_event_seq: next_privacy_event_seq(),
+                                reason,
+                            },
                         );
                     }
                 }
@@ -2723,7 +2891,11 @@ fn run_audio_worker(
                             &control_mailbox,
                             &cmd_mailbox,
                             epoch,
-                            AudioControlEvent::PrivacyRouteChanged { epoch, reason },
+                            AudioControlEvent::PrivacyRouteChanged {
+                                epoch,
+                                privacy_event_seq: next_privacy_event_seq(),
+                                reason,
+                            },
                         );
                     }
                 }
@@ -2882,6 +3054,7 @@ fn run_audio_worker(
                         sess.epoch,
                         AudioControlEvent::PrivacyRouteChanged {
                             epoch: sess.epoch,
+                            privacy_event_seq: next_privacy_event_seq(),
                             reason: "Default microphone switched to a different device".to_string(),
                         },
                     );
