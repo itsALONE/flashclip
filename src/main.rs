@@ -260,7 +260,7 @@ fn print_connected_mics() {
     }
 }
 
-/// Phase 1 & Phase 2 live acceptance harness using an isolated output folder and explicit clipboard opt-in (`--test-clipboard`).
+/// Live acceptance harness using an isolated output folder and explicit clipboard opt-in (`--test-clipboard`).
 fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     let _com = ComThreadGuard::init(COINIT_MULTITHREADED)?;
     let _mf = AppMfGuard::acquire()?;
@@ -376,6 +376,9 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     );
 
     print!("{}", flashclip::diagnostics::report(Some(&st)));
+    if st.charged_bytes > st.cap_bytes {
+        bail!("Replay exceeded the active memory cap");
+    }
     if !reached {
         bail!(
             "Failed reaching target buffered duration ({:.2}s buffered vs {}s requested; phase={:?})",
@@ -387,17 +390,20 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
 
     // Verify source & output resolution match requested monitor & preset!
     let displays = enumerate_displays();
-    if cfg.monitor_mode == MonitorMode::Primary
-        && let Some(pri) = displays.iter().find(|d| d.is_primary)
-        && (st.source_width != pri.width || st.source_height != pri.height)
-    {
-        bail!(
-            "Wrong monitor captured! Expected Primary {}x{}, got {}x{}",
-            pri.width,
-            pri.height,
-            st.source_width,
-            st.source_height
-        );
+    if cfg.monitor_mode != MonitorMode::ActiveGame {
+        use flashclip::display::{DisplayResolution, MonitorSpec, resolve_display_from_candidates};
+        let spec = MonitorSpec::from_config(cfg.monitor_mode, &cfg.monitor_device_path);
+        let DisplayResolution::Resolved(expected) =
+            resolve_display_from_candidates(&displays, &spec)
+        else {
+            bail!("Requested monitor disconnected during verification");
+        };
+        if (st.source_width, st.source_height) != (expected.width, expected.height)
+            || st.source_label != expected.short_label()
+            || st.hdr_warning != expected.hdr_active
+        {
+            bail!("Capture source or HDR mode differs from requested monitor");
+        }
     }
     let (exp_out_w, exp_out_h) =
         compute_output_dimensions(st.source_width, st.source_height, cfg.output_preset)?;
@@ -416,7 +422,6 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
     }
     let clip_seq_before = capture_clipboard_sequence();
 
-    let mut master_tags_ok = true;
     // 1. Test Alt+F10 Full Replay first (while capture continues running!), then release snapshot:
     if opts.verify_both {
         let lock_start = Instant::now();
@@ -444,7 +449,6 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
             .as_ref()
             .context("Missing Full Replay master_path")?;
         let master_probe = probe_mp4_file(master_path)?;
-        master_tags_ok = master_probe.bt709_limited;
         println!(
             "Alt+F10 Full MP4  : {} ({} bytes = {:.2} MB, {}x{}, {:.2}s, frames_probed={}, audio_pkts={}, monotonic={}) in {} ms",
             master_path.display(),
@@ -460,6 +464,9 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         );
 
         println!("Full BT.709 limited: {}", master_probe.bt709_limited);
+        if !master_probe.bt709_limited {
+            bail!("Missing limited BT.709 media tags in Full");
+        }
         if opts.fixed_ram_mib.is_none()
             && !(opts.capture_secs as f64..=opts.capture_secs as f64 + 2.)
                 .contains(&master_probe.duration_secs)
@@ -488,7 +495,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         if opts.verify_trim {
             let trim_info = probe_trim_source(master_path)?;
             let dur_hns = trim_info.duration_hns;
-            // Trim a sub-range from a non-zero offset `[1.25s, min(dur - 0.5s, 4.25s))` (non-IDR start!):
+            // Exercise a non-IDR start and limit the verification cut to 20 seconds.
             let in_hns = (12_500_000_i64).min(dur_hns / 4);
             let out_hns = (dur_hns - 3_000_000)
                 .max(in_hns + 10_000_000)
@@ -526,6 +533,11 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
                 trim_probe.monotonic_timestamps,
                 trim_out.elapsed_ms
             );
+            if !trim_probe.bt709_limited
+                || (cfg.audio_mode.has_audio() && trim_probe.decoded_audio_packets == 0)
+            {
+                bail!("Trim missing limited BT.709 tags or expected audio");
+            }
             if !is_valid_discord_file_size(trim_probe.file_bytes) {
                 bail!(
                     "Trimmed Discord MP4 violated <9,500,000 byte limit: {}",
@@ -624,7 +636,7 @@ fn run_live_smoke_test(opts: SmokeOptions) -> Result<()> {
         }
     }
 
-    if !master_tags_ok || !share_probe.bt709_limited {
+    if !share_probe.bt709_limited {
         bail!("Missing limited BT.709 media tags");
     }
     if opts.test_clipboard {
@@ -687,13 +699,14 @@ fn run_soak(args: &[String]) -> Result<()> {
             {
                 bail!("Transition failed\n{}", report(Some(&s)));
             }
-            if if paused {
+            let reached = if paused {
                 matches!(s.phase, RuntimePhase::Paused(_))
             } else {
                 matches!(s.phase, RuntimePhase::Ready)
                     && Some(s.epoch) != previous
                     && s.frames.encoded > 0
-            } {
+            };
+            if reached {
                 return Ok(s);
             }
             thread::sleep(Duration::from_millis(100));
@@ -712,6 +725,13 @@ fn run_soak(args: &[String]) -> Result<()> {
             config: Box::new(cfg.clone()),
         });
         ready = wait(false, Some(ready.epoch))?;
+        let expected =
+            compute_output_dimensions(ready.source_width, ready.source_height, cfg.output_preset)?;
+        if expected != (ready.output_width, ready.output_height)
+            || start.elapsed() > Duration::from_secs(2)
+        {
+            bail!("Preset change did not reach the requested dimensions within 2 seconds");
+        }
         println!(
             "swap={} ready_ms={} first_idr_ms={:?}",
             i + 1,
@@ -720,7 +740,7 @@ fn run_soak(args: &[String]) -> Result<()> {
         );
     }
     let start = Instant::now();
-    let mut last = ready;
+    let mut last = ready.clone();
     let mut last_progress = start;
     let mut next_sample = 0;
     let mut baseline = None;
@@ -768,13 +788,7 @@ fn run_soak(args: &[String]) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
-    // Startup can miss a few scheduler slots while WGC and the MFT warm up. Apply the
-    // one-percent gate after that bounded warm-up allowance, then hold it for steady capture.
-    let dropped_gate = last.frames.submitted / 100 + 5;
-    if last.frames.fresh == 0 || last.frames.encoded == 0 || last.dropped_video_ticks > dropped_gate
-    {
-        bail!("No fresh output or excessive dropped slots");
-    }
+    flashclip::diagnostics::check_steady_capture(&ready, &last)?;
     engine.set_paused(true);
     let paused = wait(true, None)?;
     if paused.charged_bytes != 0 || engine.snapshot().is_some() {

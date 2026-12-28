@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::color::HdrProfile;
 use anyhow::{Result, bail};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -27,6 +26,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow, IsIconic, IsWindowVisible};
 use windows_core::{BOOL, Interface};
+
+use crate::color::HdrProfile;
+use crate::config::{
+    MonitorMode, OutputPreset, config_game_exe_entry_stem, inspect_foreground_window,
+    is_non_game_process_stem, normalize_process_exe_stem,
+};
 
 /// Advanced Color also covers wide-gamut SDR. Match the current DXGI color
 /// space by HMONITOR, never by adapter or display enumeration order.
@@ -58,11 +63,6 @@ fn output_modes() -> HashMap<isize, (bool, f32)> {
     }
     modes
 }
-
-use crate::config::{
-    MonitorMode, OutputPreset, config_game_exe_entry_stem, inspect_foreground_window,
-    is_non_game_process_stem, normalize_process_exe_stem,
-};
 
 /// MONITORINFOF_PRIMARY == 1 in Win32 wingdi/winuser.
 pub const MONITORINFOF_PRIMARY_FLAG: u32 = 1;

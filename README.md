@@ -1,28 +1,45 @@
 # FlashClip
 
-**100% Pure-Rust Standalone Windows 11 Instant Replay & `< 9.5 MB` Discord Auto-Clip**
+FlashClip keeps an instant replay of a Windows 11 x64 monitor in RAM. Run `flashclip.exe` as a standard user and open its notification-area menu to check the source, available replay time and audio route. Wait for **Ready** before saving.
 
-- **Single self-contained `.exe`** — ZERO external binaries (`ffmpeg.exe`, `ffprobe.exe`, etc.), ZERO kernel drivers, 100% user-mode native Windows APIs (`windows` crate).
-- **Zero continuous disk writes** — Captures the active display at 60 FPS via `Windows.Graphics.Capture` + `Direct3D 11`, converts `BGRA -> NV12` on the GPU (`ID3D11VideoProcessor`), encodes in real time via Windows Media Foundation Hardware H.264 MFT (NVIDIA RTX NVENC / AMD AMF / Intel QSV) + AAC MFT, and retains GOP-aligned IDR keyframe segments strictly in RAM (`VecDeque`, default `45s`, configurable `30s / 45s / 60s`, ~90 MB RAM cap).
-- **WASAPI Audio + Windows 11 Process Loopback** — Captures stereo 48 kHz game/system audio and automatically uses Windows 11 `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) to exclude `Discord.exe` voice chat when Discord is active, with clean fallback to system WASAPI loopback.
-- **Instant Hotkey (`F8` / `Alt+F10`) -> `< 9.5 MB` Discord MP4 -> `CF_HDROP` Clipboard** — Snapshots RAM in microseconds without dropping live capture, muxes the full-quality master clip to `%USERPROFILE%\Videos\FlashClip\<GameName>\clip_YYYYMMDD_HHMMSS.mp4` via `IMFSinkWriter`, runs a hardware-accelerated Media Foundation transcode pass (`IMFSourceReader` -> `IMFSinkWriter`) sized to `((8.8 MB * 8 / duration_sec) - audio_bitrate)` with smart 1080p/720p scaling strictly `< 9.5 MB`, and places the compressed MP4 straight onto the Windows clipboard as `CF_HDROP` for instant `Ctrl+V` paste in Discord.
+| Action | Default | Result |
+| --- | --- | --- |
+| Quick Discord | F8 | Saves the last 20 seconds as an MP4 under 9,500,000 bytes. Copies the file to the clipboard when the privacy revision and clipboard sequence still match. |
+| Full Replay | Alt+F10 | Saves the retained replay at original encoded quality. Leaves the clipboard unchanged. |
+| Trim for Discord | Tray menu | Selects a range in a saved clip and exports a separate shareable MP4. |
+| Pause | Tray menu | Stops capture and clears unsaved replay history. |
 
-## Phase 3 release readiness
+**Settings** controls the monitor, quality, memory budget, audio and shortcuts. If a shortcut conflicts with another application, use the tray action or choose another key. The default output folder is `Videos\FlashClip` under the current user's profile. A saved clip remains on disk after a paste. FlashClip never uploads it. Check the size limit for your destination.
 
-HDR displays use an FP16 scRGB capture pool and a Direct2D tone-map graph when the adapter exposes verified luminance metadata. Unsupported HDR transitions fail closed and show an explicit tray status. Exported H.264 media is tagged as limited-range BT.709.
+## Capture and privacy
 
-Use `flashclip.exe --diagnostics` for a redacted local receipt. Use `flashclip.exe --soak 30 2` for a live RAM-only check with resolution swaps and pause/resume. The release checks are documented in `docs/PERFORMANCE.md`. The diagnostics path never includes paths, titles, process IDs or endpoint IDs.
+- Primary records the Windows primary display. Specific waits for the chosen display to reconnect. Active Game follows an eligible game's monitor. Visible chat, overlays and notifications can appear in a monitor recording. Switching the source or capture format starts a new replay.
+- The default audio policy excludes the Discord desktop process tree. Ambiguous or unavailable exclusion mutes system audio. Browser calls, other clients and audio already saved can still be present. For stricter isolation, use Game Only with a verified game, or Video Only. Include All can record private conversations.
+- The mic, startup and idle pause are off by default. A privacy change clears replay and blocks stale automatic copies. Lock and suspend clear private history. In Active Game mode, switching away can freeze the last gameplay for saving.
+- The default is native resolution at 60 fps with a 45-second automatic RAM budget. Replay length is configurable from 5 to 1,800 seconds. Five minutes at the default bitrates plans about 617 MiB plus up to 16 MiB for pinned packets. Actual retention depends on available memory, bitrate and GOP boundaries. GPU surfaces and Windows media components use additional memory.
+- Only saves write replay files. Settings and migration can write configuration files. The tray's **Copy Redacted Diagnostics** command replaces the clipboard with a local health report. Review it before sharing. Raw smoke, display and mic listings can contain device identifiers or paths.
 
-## Crate Architecture
+## Requirements and limitations
 
-| Module | Responsibility |
-| --- | --- |
-| `src/capture.rs` | `Windows.Graphics.Capture` + `Direct3D 11` 60 FPS capture & GPU `ID3D11VideoProcessor` `BGRA -> NV12` pool |
-| `src/audio.rs` | Windows 11 Process Loopback (excluding Discord tree) + system WASAPI loopback fallback + silence pacing |
-| `src/encoder.rs` | Hardware H.264 MFT (async NVENC HMFT + sync fallback, 1s IDR GOPs, low-latency mode) & AAC MFT |
-| `src/ring_buffer.rs` | Pure-Rust GOP-aligned `VecDeque` circular RAM buffer with duration & RAM-cap eviction |
-| `src/muxer.rs` | Zero-re-encode MP4 stream-copy muxer via `IMFSinkWriter` |
-| `src/transcoder.rs` | Target-bitrate math & hardware-accelerated `< 9.5 MB` Discord MP4 transcoder (`IMFSourceReader` -> `IMFSinkWriter`) |
-| `src/clipboard.rs` | Win32 `CF_HDROP` (`DROPFILES`) clipboard placement & synthesized confirmation chime (`PlaySoundW`) |
-| `src/tray.rs` | Minimal native Windows system tray (`tray-icon` + `muda`) with Green / Gray / Blue live status icons |
-| `src/config.rs` | `config.toml` loader/saver, Win32 global hotkey parser, and foreground `<GameName>` sanitizer |
+The single Rust executable uses the static MSVC CRT and Windows Graphics Capture, D3D11, Direct2D, Media Foundation and WASAPI. It needs working Windows media components and a compatible hardware H.264 encoder. No separate runtime, capture driver, FFmpeg package or administrator setup is required. Windows capture permission, protected content, remote sessions and individual games can restrict capture. Close other recorders if the hardware encoder is busy.
+
+On active HDR outputs FlashClip requests FP16 scRGB and uses the display peak and Windows SDR white level to map highlights into SDR before NV12 conversion. The target is limited-range BT.709. There is no HDR10 passthrough. If HDR metadata or GPU mapping fails, switch to SDR and refresh the displays. Physical HDR comparisons and additional GPU combinations are tracked in [the verification report](docs/PERFORMANCE.md).
+
+## Portable use and upgrades
+
+An existing `config.toml` beside the executable takes precedence over `%APPDATA%\FlashClip\config.toml`. For portable use, put `schema_version = 2` in a new file beside the executable before first launch. Choose a writable directory. Quit before replacing the executable and back up settings. Migration attempts a `config.toml.v1.bak` backup and preserves legacy shortcut intent. Check both shortcuts and the effective audio route after upgrading. Disable **Start with Windows** before moving or removing the app. To uninstall, quit and remove the executable. Keep or delete your settings and saved clips separately.
+
+## Build and verify
+
+Install stable Rust for `x86_64-pc-windows-msvc`, MSVC build tools and a Windows SDK. From the repository root in PowerShell, run
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+./scripts/verify-release.ps1
+.\target\release\flashclip.exe --diagnostics | Out-String
+```
+
+The standalone probe reports its own process and connected display modes. Use the tray report for a running capture. See [PERFORMANCE.md](docs/PERFORMANCE.md) for interactive verification, release criteria and measured results. [MIT license](LICENSE).

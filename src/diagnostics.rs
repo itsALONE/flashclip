@@ -141,12 +141,37 @@ pub fn report(status: Option<&RuntimeStatusSnapshot>) -> String {
         Some(_) => "other",
         None => "none",
     };
-    text.push_str(&format!("phase={} epoch={} saving={} last_failure={failure}\nsource={:?} {}x{} output={}x{} target_fps={} encoded_fps={:.2} hardware={} hdr_mapped={}\naudio_requested={:?} effective={} mic={}\n",
-        phase(&s.phase),s.epoch,s.saving_active,s.monitor_mode,s.source_width,s.source_height,s.output_width,s.output_height,s.target_fps,s.encoded_fps,s.is_hardware_encoder,s.hdr_warning,s.audio_mode,route(&s.audio_route),mic(&s.mic_status)));
-    text.push_str(&format!("fresh={} duplicate={} submitted={} encoded={} dropped={} fresh_age_ms={} first_idr_ms={} idr_interval_ms={}\nretained_s={:.3} requested_s={} gops={} charged_bytes={} detached_pins={} cap_bytes={} pressure_drops={}\ngpu_local_bytes={} gpu_nonlocal_bytes={}\n",
-        f.fresh,f.duplicates,f.submitted,f.encoded,s.dropped_video_ticks,value(f.last_fresh_ms),value(f.first_idr_ms),value(f.idr_interval_ms),
-        s.buffered_secs,s.requested_secs,s.gop_count,s.charged_bytes,s.detached_bytes,s.cap_bytes,s.pressure_drops,
-        value(f.gpu_bytes.map(|g|g[0])),value(f.gpu_bytes.map(|g|g[1]))));
+    text.push_str(&format!(
+        "phase={} epoch={} saving={} last_failure={failure}\n",
+        phase(&s.phase),
+        s.epoch,
+        s.saving_active
+    ));
+    text.push_str(&format!(
+        "source={:?} {}x{} output={}x{} target_fps={} encoded_fps={:.2} hardware={} hdr_mapped={}\n",
+        s.monitor_mode, s.source_width, s.source_height, s.output_width, s.output_height,
+        s.target_fps, s.encoded_fps, s.is_hardware_encoder, s.hdr_warning
+    ));
+    text.push_str(&format!(
+        "audio_requested={:?} effective={} mic={}\n",
+        s.audio_mode,
+        route(&s.audio_route),
+        mic(&s.mic_status)
+    ));
+    text.push_str(&format!(
+        "fresh={} duplicate={} submitted={} encoded={} dropped={} fresh_age_ms={} first_idr_ms={} idr_interval_ms={}\n",
+        f.fresh, f.duplicates, f.submitted, f.encoded, s.dropped_video_ticks,
+        value(f.last_fresh_ms), value(f.first_idr_ms), value(f.idr_interval_ms)
+    ));
+    text.push_str(&format!(
+        "retained_s={:.3} requested_s={} gops={} charged_bytes={} detached_pins={} cap_bytes={} pressure_drops={}\n",
+        s.buffered_secs, s.requested_secs, s.gop_count, s.charged_bytes, s.detached_bytes, s.cap_bytes, s.pressure_drops
+    ));
+    text.push_str(&format!(
+        "gpu_local_bytes={} gpu_nonlocal_bytes={}\n",
+        value(f.gpu_bytes.map(|g| g[0])),
+        value(f.gpu_bytes.map(|g| g[1]))
+    ));
     text
 }
 
@@ -171,6 +196,38 @@ pub fn check_growth(
     ensure!(
         total(gpu1).saturating_sub(total(gpu0)) <= 16 * 1024 * 1024,
         "Settled GPU growth exceeds 16 MiB"
+    );
+    Ok(())
+}
+
+/// Compare slot deltas after the first Ready sample. Startup losses remain
+/// visible in the report but never dilute or inflate the steady-state rate.
+pub fn check_steady_capture(
+    start: &RuntimeStatusSnapshot,
+    end: &RuntimeStatusSnapshot,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        start.epoch == end.epoch && start.phase == Phase::Ready && end.phase == Phase::Ready,
+        "Capture changed during sampling"
+    );
+    let submitted = end
+        .frames
+        .submitted
+        .checked_sub(start.frames.submitted)
+        .context("Submission counter reset")?;
+    let dropped = end
+        .dropped_video_ticks
+        .checked_sub(start.dropped_video_ticks)
+        .context("Drop counter reset")?;
+    ensure!(
+        end.frames.fresh > 0 && end.frames.encoded > start.frames.encoded && submitted > 0,
+        "Missing video output"
+    );
+    let slots = u128::from(submitted) + u128::from(dropped);
+    ensure!(
+        u128::from(dropped) * 100 < slots,
+        "Dropped {dropped} of {slots} steady slots (>=1%)"
     );
     Ok(())
 }

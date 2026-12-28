@@ -1,11 +1,9 @@
 # Changelog
 
-## 0.2.0 Phase 3
+## Unreleased
 
-- Added FP16 scRGB Windows Graphics Capture for active HDR outputs and Direct2D HDR-to-SDR tone mapping with SDR white-level metadata.
-- Added explicit limited-range BT.709 media tags to H.264, MP4 mux and transcode outputs.
-- Added redacted runtime diagnostics, tray diagnostics copy, `--diagnostics`, process and GPU counters, frame freshness, duplicate and IDR health counters.
-- Added deterministic soak coverage for epoch rotation, slot leases, pinned snapshots, pressure limits, marker-safe redaction and unavailable counters.
-- Added `--soak` live verification with resolution swaps, pause/resume, snapshot latency and growth checks.
-- Added Windows CI, release PE/import/size verification, MIT license, issue template and performance receipt.
-- Preserved the Phase 1 and Phase 2 privacy, epoch, clipboard, capture-lifecycle and save invariants.
+- Added HDR-to-SDR conversion for active HDR monitors using FP16 scRGB, Direct2D and the Windows SDR white level. A change in the display color profile restarts capture.
+- Applied limited-range BT.709 tags to encoder, muxer and transcode media types. The smoke test checks the saved outputs.
+- Added a redacted tray report and a standalone `--diagnostics` probe. Runtime reports cover frame delivery, memory, GPU usage, audio state and capture failures.
+- Added `--soak` for live preset changes, RAM-only capture and pause/resume verification. Added accelerated replay, slot lease, redaction and resource-limit tests.
+- Added Windows CI, x64 size and import checks, a bug report form and a reproducible performance protocol.

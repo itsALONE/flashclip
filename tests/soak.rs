@@ -137,3 +137,30 @@ fn standalone_probe_is_read_only_and_redacted() {
     assert!(text.contains("scope=standalone_probe") && text.contains("private_bytes="));
     assert!(!text.contains('\\') && !text.contains("gdi://") && !text.contains("PID"));
 }
+
+#[test]
+fn steady_drop_gate_excludes_startup_and_rejects_exactly_one_percent() {
+    use flashclip::diagnostics::{FrameStats, check_steady_capture};
+    let start = RuntimeStatusSnapshot {
+        phase: RuntimePhase::Ready,
+        epoch: 1,
+        dropped_video_ticks: 8,
+        frames: FrameStats {
+            fresh: 1,
+            submitted: 30,
+            encoded: 28,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut end = start.clone();
+    end.frames.submitted += 99;
+    end.frames.encoded += 99;
+    assert!(check_steady_capture(&start, &end).is_ok());
+    end.dropped_video_ticks += 1;
+    assert!(check_steady_capture(&start, &end).is_err());
+    end.frames.submitted += 1;
+    assert!(check_steady_capture(&start, &end).is_ok());
+    end.epoch += 1;
+    assert!(check_steady_capture(&start, &end).is_err());
+}

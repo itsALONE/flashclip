@@ -724,32 +724,6 @@ impl GpuScreenCapturer {
             } else {
                 None
             };
-            let item_closed = Arc::new(AtomicBool::new(false));
-            let closed_flag = Arc::clone(&item_closed);
-            let closed_token = item
-                .Closed(
-                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-                        closed_flag.store(true, Ordering::Release);
-                        Ok(())
-                    }),
-                )
-                .ok();
-
-            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
-                pool_format(profile.is_some()),
-                2,
-                raw_size,
-            )
-            .context("Direct3D11CaptureFramePool::CreateFreeThreaded failed")?;
-
-            let session = frame_pool
-                .CreateCaptureSession(&item)
-                .context("CreateCaptureSession failed")?;
-
-            let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
-
             let gpu_converter = GpuNv12Converter::new(
                 &device,
                 &context,
@@ -761,13 +735,42 @@ impl GpuScreenCapturer {
             )
             .context("Hardware D3D11 VideoProcessor NV12 initialization failed")?;
 
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &winrt_device,
+                pool_format(profile.is_some()),
+                2,
+                raw_size,
+            )
+            .context(if profile.is_some() {
+                "HDR unsupported: WGC FP16 pool creation failed"
+            } else {
+                "Direct3D11CaptureFramePool::CreateFreeThreaded failed"
+            })?;
+
+            let session = frame_pool
+                .CreateCaptureSession(&item)
+                .inspect_err(|_| {
+                    let _ = frame_pool.Close();
+                })
+                .context("CreateCaptureSession failed")?;
+
+            let _ = session.SetIsBorderRequired(false);
+            let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+
+            let item_closed = Arc::new(AtomicBool::new(false));
+            let closed_flag = Arc::clone(&item_closed);
+            let closed_token = item
+                .Closed(
+                    &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                        closed_flag.store(true, Ordering::Release);
+                        Ok(())
+                    }),
+                )
+                .ok();
+
             let lease_table = SlotLeaseTable::new(epoch);
 
-            session
-                .StartCapture()
-                .context("GraphicsCaptureSession::StartCapture failed")?;
-
-            Ok(Self {
+            let capturer = Self {
                 epoch,
                 device,
                 context,
@@ -789,7 +792,12 @@ impl GpuScreenCapturer {
                 gpu_converter,
                 profile,
                 cached_static_slot: None,
-            })
+            };
+            capturer
+                .session
+                .StartCapture()
+                .context("GraphicsCaptureSession::StartCapture failed")?;
+            Ok(capturer)
         }
     }
 
