@@ -20,12 +20,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, PWSTR};
 
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const MAX_VIDEO_BITRATE_BPS: u32 = 100_000_000;
 
 /// Valid Win32 application-defined RegisterHotKey IDs (must lie inside 0x0000..=0xBFFF).
 pub const HOTKEY_ID_QUICK: i32 = 0x1001;
 pub const HOTKEY_ID_FULL: i32 = 0x1002;
 pub const HOTKEY_ID_FULL_ALIAS: i32 = 0x1003;
 pub const HOTKEY_ID_MIC_MUTE: i32 = 0x1004;
+pub const HOTKEY_ID_RECORD: i32 = 0x1005;
+
+fn default_record_hotkey() -> String {
+    "Alt+F9".to_string()
+}
 
 static TEMP_CONFIG_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -43,6 +49,14 @@ pub enum MonitorMode {
 pub enum OutputPreset {
     #[default]
     Native,
+    #[serde(rename = "uhd_2160p", alias = "4k", alias = "2160p", alias = "uhd_4k")]
+    Uhd2160p,
+    #[serde(rename = "qhd_1440p", alias = "2k", alias = "1440p", alias = "qhd_2k")]
+    Qhd1440p,
+    #[serde(rename = "fhd_1080p", alias = "1080p")]
+    Fhd1080p,
+    #[serde(rename = "hd_720p", alias = "720p")]
+    Hd720p,
     #[serde(rename = "fit_1080p")]
     Fit1080p,
     #[serde(rename = "fit_720p")]
@@ -53,8 +67,22 @@ impl OutputPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Native",
+            Self::Uhd2160p => "4K (2160p)",
+            Self::Qhd1440p => "2K (1440p)",
+            Self::Fhd1080p => "1080p",
+            Self::Hd720p => "720p",
             Self::Fit1080p => "Fit 1080p",
             Self::Fit720p => "Fit 720p",
+        }
+    }
+
+    pub fn dropdown_label(self) -> &'static str {
+        match self {
+            Self::Native => "Native Display Resolution",
+            Self::Uhd2160p => "4K (2160p — 3840×2160)",
+            Self::Qhd1440p => "2K (1440p — 2560×1440)",
+            Self::Fhd1080p | Self::Fit1080p => "1080p (1920×1080)",
+            Self::Hd720p | Self::Fit720p => "720p (1280×720)",
         }
     }
 }
@@ -125,6 +153,9 @@ pub struct FlashClipConfig {
     pub full_hotkey: String,
     /// Optional extra alias shortcut for Full Replay (`""` = unbound).
     pub full_alias_hotkey: String,
+    /// Global shortcut to toggle direct-to-disk manual recording (`"Alt+F9"` default; `""` = unbound).
+    #[serde(default = "default_record_hotkey")]
+    pub record_hotkey: String,
     /// Explicit audio capture & privacy policy.
     pub audio_mode: AudioMode,
     /// Independent microphone opt-in (off by default; Phase 2 mixer).
@@ -172,6 +203,7 @@ impl Default for FlashClipConfig {
             quick_hotkey: "F8".to_string(),
             full_hotkey: "Alt+F10".to_string(),
             full_alias_hotkey: String::new(),
+            record_hotkey: default_record_hotkey(),
             audio_mode: AudioMode::ExcludeDiscord,
             mic_enabled: false,
             mic_muted: false,
@@ -392,6 +424,7 @@ impl FlashClipConfig {
             cfg.mic_enabled = false;
             cfg.start_with_windows = false;
             cfg.schema_version = CONFIG_SCHEMA_VERSION;
+            cfg.clear_default_record_hotkey_if_colliding();
 
             let mut norm_notices = cfg.validate_and_normalize()?;
             notices.append(&mut norm_notices);
@@ -406,8 +439,12 @@ impl FlashClipConfig {
                 },
             ))
         } else {
+            let had_explicit_record_hotkey = table.contains_key("record_hotkey");
             let mut cfg: Self = toml::from_str(raw).context("Failed parsing v2 config fields")?;
             cfg.schema_version = CONFIG_SCHEMA_VERSION;
+            if !had_explicit_record_hotkey {
+                cfg.clear_default_record_hotkey_if_colliding();
+            }
             let mut notices = cfg.validate_and_normalize()?;
             if cfg.has_non_persistent_specific_monitor() {
                 cfg.monitor_mode = MonitorMode::Primary;
@@ -461,7 +498,9 @@ impl FlashClipConfig {
         }
 
         self.fps = self.fps.clamp(15, 120);
-        self.video_bitrate_bps = self.video_bitrate_bps.clamp(1_000_000, 60_000_000);
+        self.video_bitrate_bps = self
+            .video_bitrate_bps
+            .clamp(1_000_000, MAX_VIDEO_BITRATE_BPS);
         self.audio_bitrate_bps = match self.audio_bitrate_bps {
             0..=112_000 => 96_000,
             112_001..=144_000 => 128_000,
@@ -487,6 +526,7 @@ impl FlashClipConfig {
         self.quick_hotkey = self.quick_hotkey.trim().to_string();
         self.full_hotkey = self.full_hotkey.trim().to_string();
         self.full_alias_hotkey = self.full_alias_hotkey.trim().to_string();
+        self.record_hotkey = self.record_hotkey.trim().to_string();
         self.mic_mute_hotkey = self.mic_mute_hotkey.trim().to_string();
         self.mic_endpoint_id = self.mic_endpoint_id.trim().to_string();
 
@@ -519,6 +559,11 @@ impl FlashClipConfig {
             None
         } else {
             Some(parse_hotkey(&self.mic_mute_hotkey).context("Invalid `mic_mute_hotkey`")?)
+        };
+        let hk_rec = if self.record_hotkey.is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(&self.record_hotkey).context("Invalid `record_hotkey`")?)
         };
 
         if let (Some(q), Some(f)) = (hk_quick, hk_full)
@@ -566,6 +611,21 @@ impl FlashClipConfig {
                 self.full_alias_hotkey
             );
         }
+        if let Some(r) = hk_rec {
+            for (other, field, raw_val) in [
+                (hk_quick, "quick_hotkey", &self.quick_hotkey),
+                (hk_full, "full_hotkey", &self.full_hotkey),
+                (hk_alias, "full_alias_hotkey", &self.full_alias_hotkey),
+                (hk_mic, "mic_mute_hotkey", &self.mic_mute_hotkey),
+            ] {
+                if other == Some(r) {
+                    bail!(
+                        "`record_hotkey` ('{}') and `{field}` ('{raw_val}') resolve to the same shortcut",
+                        self.record_hotkey
+                    );
+                }
+            }
+        }
         if let (Some(f), Some(a)) = (hk_full, hk_alias)
             && f == a
         {
@@ -581,6 +641,23 @@ impl FlashClipConfig {
         self.game_exes.retain(|g| !g.is_empty());
 
         Ok(notices)
+    }
+
+    fn clear_default_record_hotkey_if_colliding(&mut self) {
+        let Ok(rec_hk) = parse_hotkey(&self.record_hotkey) else {
+            return;
+        };
+        let collides = [
+            &self.quick_hotkey,
+            &self.full_hotkey,
+            &self.full_alias_hotkey,
+            &self.mic_mute_hotkey,
+        ]
+        .into_iter()
+        .any(|s| !s.trim().is_empty() && parse_hotkey(s).ok() == Some(rec_hk));
+        if collides {
+            self.record_hotkey.clear();
+        }
     }
 
     pub fn effective_quick_seconds(&self) -> u32 {
@@ -707,7 +784,7 @@ impl FlashClipConfig {
             toml::to_string_pretty(&persisted_cfg).context("Failed serializing FlashClipConfig")?;
         let header = "# FlashClip v2 Configuration (Pure-Rust Windows 11 Instant Replay)\n\
                       # monitor_mode: \"primary\" | \"specific\" | \"active_game\"\n\
-                      # output_preset: \"native\" | \"fit_1080p\" | \"fit_720p\"\n\
+                      # output_preset: \"native\" | \"uhd_2160p\" | \"qhd_1440p\" | \"fhd_1080p\" | \"hd_720p\" | \"fit_1080p\" | \"fit_720p\"\n\
                       # ram_mode: \"auto\" | \"fixed\"   |   audio_mode: \"exclude_discord\" | \"include_all\" | \"game_only\" | \"video_only\"\n\n";
 
         let seq = TEMP_CONFIG_SEQ.fetch_add(1, Ordering::Relaxed);

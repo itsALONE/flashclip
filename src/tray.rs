@@ -19,12 +19,15 @@ pub enum TrayBadgeColor {
     GrayInactive,
     /// Actively muxing or compressing clip (electric blue).
     BlueSaving,
+    /// Actively streaming direct-to-disk manual recording (crimson red + recording badge dot).
+    RedRecording,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     SaveQuickDiscord,
     SaveFullReplay,
+    ToggleRecording,
     OpenTrimWindow,
     CopyLastDiscordClip,
     CopyDiagnostics,
@@ -58,66 +61,93 @@ pub fn install_menu_event_handler(menu_tx: Sender<MenuId>, wake: UiWakeHandle) {
     })));
 }
 
-fn build_badge_icon(rgb: [u8; 3]) -> Result<Icon> {
+fn build_badge_icon(rgb: [u8; 3], recording_dot: bool) -> Result<Icon> {
     const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
-    let center = 15.5_f32;
-    let outer_r = 14.2_f32;
-    let border_r = 12.6_f32;
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = (x as f32) - center;
-            let dy = (y as f32) - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            if dist > outer_r + 0.8 {
-                continue;
-            }
-
-            let edge_alpha = ((outer_r + 0.8 - dist) / 1.1).clamp(0.0, 1.0);
-            let grad = (1.0 - (dy / outer_r) * 0.18).clamp(0.78, 1.18);
-            let is_rim = dist >= border_r;
-
-            let mut r = ((rgb[0] as f32) * grad).clamp(0.0, 255.0);
-            let mut g = ((rgb[1] as f32) * grad).clamp(0.0, 255.0);
-            let mut b = ((rgb[2] as f32) * grad).clamp(0.0, 255.0);
-
-            if is_rim {
-                r = (r * 1.15 + 22.0).min(255.0);
-                g = (g * 1.15 + 22.0).min(255.0);
-                b = (b * 1.15 + 22.0).min(255.0);
-            }
-
-            let nx = (x as f32) / 31.0;
-            let ny = (y as f32) / 31.0;
-            let upper_bolt = (0.22..=0.54).contains(&ny)
-                && nx >= (0.52 - (ny - 0.22) * 0.55)
-                && nx <= (0.66 - (ny - 0.22) * 0.25);
-            let mid_bar = (0.46..=0.55).contains(&ny) && (0.34..=0.66).contains(&nx);
-            let lower_bolt = (0.47..=0.78).contains(&ny)
-                && nx >= (0.44 - (ny - 0.47) * 0.32)
-                && nx <= (0.62 - (ny - 0.47) * 0.68);
-
-            if upper_bolt || mid_bar || lower_bolt {
-                r = 252.0;
-                g = 254.0;
-                b = 255.0;
-            }
-
-            let idx = (y * SIZE + x) * 4;
-            rgba[idx] = r as u8;
-            rgba[idx + 1] = g as u8;
-            rgba[idx + 2] = b as u8;
-            rgba[idx + 3] = (edge_alpha * 255.0) as u8;
-        }
-    }
-
+    let rgba = crate::ui_theme::render_flashclip_tray_badge_rgba(SIZE, rgb, recording_dot);
     Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).context("Failed creating RGBA tray icon")
 }
 
 fn format_mm_ss(secs: u32) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Escapes literal `&` into `&&` for Win32 native popup menu labels (`AppendMenuW` / `ModifyMenuW`),
+/// preventing Windows from swallowing `&` as a keyboard accelerator prefix.
+pub fn escape_win32_menu_text(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// Resolves the shortcut badge label shown next to a tray menu action:
+/// prefers the OS-active hotkey string when registered, and falls back to the configured shortcut
+/// in `FlashClipConfig` when non-empty (so `[F8]`, `[Alt+F10]`, and `[Alt+F9]` stay visible
+/// consistently even if another background overlay temporarily holds the chord, while omitting
+/// brackets when the user explicitly clears a shortcut to `""`).
+pub fn resolve_menu_hotkey_label(active_hk: &str, cfg_primary: &str, cfg_alias: &str) -> String {
+    let active = active_hk.trim();
+    if !active.is_empty() {
+        return active.to_string();
+    }
+    let mut parts = Vec::new();
+    let p = cfg_primary.trim();
+    if !p.is_empty() {
+        parts.push(p);
+    }
+    let a = cfg_alias.trim();
+    if !a.is_empty() {
+        parts.push(a);
+    }
+    parts.join(" / ")
+}
+
+/// Formats the concise runtime phase & resolution summary for the tray status row,
+/// stripping redundant trailing `(W×H)` from `snap.source_label` so native capture
+/// renders `Ready · Primary AW2725DF (2560×1440 @ 60fps)` without duplicating `(2560×1440)`.
+pub fn format_tray_phase_status_text(snap: &RuntimeStatusSnapshot) -> String {
+    let has_active_dims = snap.source_width > 0 && snap.output_width > 0;
+    let res_part = if has_active_dims {
+        if snap.source_width == snap.output_width && snap.source_height == snap.output_height {
+            format!(
+                "{}×{} @ {}fps",
+                snap.output_width, snap.output_height, snap.target_fps
+            )
+        } else {
+            format!(
+                "{}×{} → {}×{} @ {}fps",
+                snap.source_width,
+                snap.source_height,
+                snap.output_width,
+                snap.output_height,
+                snap.target_fps
+            )
+        }
+    } else {
+        "No active stream".to_string()
+    };
+
+    let clean_source = if has_active_dims {
+        let redundant_suffix = format!(" ({}×{})", snap.source_width, snap.source_height);
+        snap.source_label
+            .strip_suffix(&redundant_suffix)
+            .unwrap_or(&snap.source_label)
+            .trim()
+    } else {
+        snap.source_label.trim()
+    };
+
+    let hdr_warn = if snap.hdr_warning { " [HDR->SDR]" } else { "" };
+
+    match &snap.phase {
+        RuntimePhase::Starting => "Starting".to_string(),
+        RuntimePhase::Warming => format!("Warming · {clean_source} ({res_part})"),
+        RuntimePhase::Ready => format!("Ready · {clean_source} ({res_part}){hdr_warn}"),
+        RuntimePhase::Paused(reason) => reason.label(),
+        RuntimePhase::WaitingForDisplay(why) => format!("Waiting · {why}"),
+        RuntimePhase::Recovering { error, attempt } => {
+            format!("Recovering (#{attempt}) · {error}")
+        }
+        RuntimePhase::Faulted(err) => format!("Faulted · {err}"),
+        RuntimePhase::Stopping => "Stopping...".to_string(),
+    }
 }
 
 fn display_selection_key(d: &DisplayCandidate) -> String {
@@ -139,7 +169,9 @@ pub struct FlashClipTray {
     icon_green: Icon,
     icon_gray: Icon,
     icon_blue: Icon,
+    icon_red_rec: Icon,
     badge_color: TrayBadgeColor,
+    record_hk_label: String,
 
     status_line_item: MenuItem,
     memory_line_item: MenuItem,
@@ -147,6 +179,7 @@ pub struct FlashClipTray {
 
     quick_save_item: MenuItem,
     full_save_item: MenuItem,
+    record_toggle_item: MenuItem,
     trim_clip_item: MenuItem,
     copy_last_item: MenuItem,
     pause_item: MenuItem,
@@ -160,8 +193,11 @@ pub struct FlashClipTray {
     dynamic_displays: Vec<DynamicDisplayEntry>,
 
     preset_native_item: CheckMenuItem,
+    preset_4k_item: CheckMenuItem,
+    preset_2k_item: CheckMenuItem,
     preset_1080_item: CheckMenuItem,
     preset_720_item: CheckMenuItem,
+    fps_120_item: CheckMenuItem,
     fps_60_item: CheckMenuItem,
     fps_30_item: CheckMenuItem,
 
@@ -177,6 +213,7 @@ pub struct FlashClipTray {
 
     id_quick_save: MenuId,
     id_full_save: MenuId,
+    id_record_toggle: MenuId,
     id_trim_clip: MenuId,
     id_copy_last: MenuId,
     id_diagnostics: MenuId,
@@ -187,8 +224,11 @@ pub struct FlashClipTray {
     id_clear_pin_game: MenuId,
     id_refresh_displays: MenuId,
     id_preset_native: MenuId,
+    id_preset_4k: MenuId,
+    id_preset_2k: MenuId,
     id_preset_1080: MenuId,
     id_preset_720: MenuId,
+    id_fps_120: MenuId,
     id_fps_60: MenuId,
     id_fps_30: MenuId,
     id_audio_excl: MenuId,
@@ -210,10 +250,12 @@ impl FlashClipTray {
         displays: &[DisplayCandidate],
         quick_hk_label: &str,
         full_hk_label: &str,
+        record_hk_label: &str,
     ) -> Result<Self> {
-        let icon_green = build_badge_icon([28, 198, 96])?;
-        let icon_gray = build_badge_icon([118, 126, 138])?;
-        let icon_blue = build_badge_icon([42, 138, 248])?;
+        let icon_green = build_badge_icon([0x10, 0xB9, 0x81], false)?;
+        let icon_gray = build_badge_icon([0x52, 0x5E, 0x72], false)?;
+        let icon_blue = build_badge_icon([0x3B, 0x82, 0xF6], false)?;
+        let icon_red_rec = build_badge_icon([0xDC, 0x26, 0x26], true)?;
 
         let menu = Menu::new();
 
@@ -230,11 +272,18 @@ impl FlashClipTray {
             None,
         );
 
+        let eff_quick_hk = resolve_menu_hotkey_label(quick_hk_label, &cfg.quick_hotkey, "");
+        let eff_full_hk =
+            resolve_menu_hotkey_label(full_hk_label, &cfg.full_hotkey, &cfg.full_alias_hotkey);
+        let eff_rec_hk = resolve_menu_hotkey_label(record_hk_label, &cfg.record_hotkey, "");
+
         let quick_label =
-            Self::format_quick_menu_label(cfg.effective_quick_seconds(), quick_hk_label);
-        let full_label = Self::format_full_menu_label(cfg.buffer_seconds, full_hk_label);
+            Self::format_quick_menu_label(cfg.effective_quick_seconds(), &eff_quick_hk);
+        let full_label = Self::format_full_menu_label(cfg.buffer_seconds, &eff_full_hk);
+        let rec_label = Self::format_record_menu_label(false, 0, &eff_rec_hk);
         let quick_save_item = MenuItem::new(quick_label, true, None);
         let full_save_item = MenuItem::new(full_label, true, None);
+        let record_toggle_item = MenuItem::new(rec_label, true, None);
         let trim_clip_item = MenuItem::new("Trim Saved Clip for Discord (<9.5 MB)...", true, None);
         let copy_last_item = MenuItem::new("Copy Last Discord Clip", false, None);
         let pause_item = MenuItem::new("Pause Buffering", true, None);
@@ -269,7 +318,12 @@ impl FlashClipTray {
             let checked = cfg.monitor_mode == MonitorMode::Specific
                 && !cfg.monitor_device_path.is_empty()
                 && cfg.monitor_device_path.eq_ignore_ascii_case(&key);
-            let item = CheckMenuItem::new(d.display_label(), true, checked, None);
+            let item = CheckMenuItem::new(
+                escape_win32_menu_text(&d.display_label()),
+                true,
+                checked,
+                None,
+            );
             display_submenu.append(&item)?;
             dynamic_displays.push(DynamicDisplayEntry {
                 id: item.id().clone(),
@@ -288,24 +342,46 @@ impl FlashClipTray {
             cfg.output_preset == OutputPreset::Native,
             None,
         );
-        let preset_1080_item = CheckMenuItem::new(
-            "Fit 1080p (1920×1080)",
+        let preset_4k_item = CheckMenuItem::new(
+            "4K (2160p — 3840×2160)",
             true,
-            cfg.output_preset == OutputPreset::Fit1080p,
+            cfg.output_preset == OutputPreset::Uhd2160p,
+            None,
+        );
+        let preset_2k_item = CheckMenuItem::new(
+            "2K (1440p — 2560×1440)",
+            true,
+            cfg.output_preset == OutputPreset::Qhd1440p,
+            None,
+        );
+        let preset_1080_item = CheckMenuItem::new(
+            "1080p (1920×1080)",
+            true,
+            matches!(
+                cfg.output_preset,
+                OutputPreset::Fhd1080p | OutputPreset::Fit1080p
+            ),
             None,
         );
         let preset_720_item = CheckMenuItem::new(
-            "Fit 720p (1280×720)",
+            "720p (1280×720)",
             true,
-            cfg.output_preset == OutputPreset::Fit720p,
+            matches!(
+                cfg.output_preset,
+                OutputPreset::Hd720p | OutputPreset::Fit720p
+            ),
             None,
         );
+        let fps_120_item = CheckMenuItem::new("120 FPS", true, cfg.fps == 120, None);
         let fps_60_item = CheckMenuItem::new("60 FPS", true, cfg.fps == 60, None);
         let fps_30_item = CheckMenuItem::new("30 FPS", true, cfg.fps == 30, None);
         quality_submenu.append(&preset_native_item)?;
+        quality_submenu.append(&preset_4k_item)?;
+        quality_submenu.append(&preset_2k_item)?;
         quality_submenu.append(&preset_1080_item)?;
         quality_submenu.append(&preset_720_item)?;
         quality_submenu.append(&PredefinedMenuItem::separator())?;
+        quality_submenu.append(&fps_120_item)?;
         quality_submenu.append(&fps_60_item)?;
         quality_submenu.append(&fps_30_item)?;
 
@@ -344,8 +420,8 @@ impl FlashClipTray {
             quick_items.push((secs, item, id));
         }
 
-        // Audio & Privacy Submenu:
-        let audio_submenu = Submenu::new("Audio & Privacy (Switching resets replay)", true);
+        // Audio & Privacy Submenu (`&&` escapes literal `&` in Win32 native popup menus):
+        let audio_submenu = Submenu::new("Audio && Privacy (Switching resets replay)", true);
         let audio_excl_discord_item = CheckMenuItem::new(
             "Exclude Discord Desktop (Mutes if unavailable)",
             true,
@@ -402,6 +478,7 @@ impl FlashClipTray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quick_save_item)?;
         menu.append(&full_save_item)?;
+        menu.append(&record_toggle_item)?;
         menu.append(&trim_clip_item)?;
         menu.append(&copy_last_item)?;
         menu.append(&pause_item)?;
@@ -423,6 +500,7 @@ impl FlashClipTray {
 
         let id_quick_save = quick_save_item.id().clone();
         let id_full_save = full_save_item.id().clone();
+        let id_record_toggle = record_toggle_item.id().clone();
         let id_trim_clip = trim_clip_item.id().clone();
         let id_copy_last = copy_last_item.id().clone();
         let id_pause = pause_item.id().clone();
@@ -432,8 +510,11 @@ impl FlashClipTray {
         let id_clear_pin_game = clear_pin_game_item.id().clone();
         let id_refresh_displays = refresh_displays_item.id().clone();
         let id_preset_native = preset_native_item.id().clone();
+        let id_preset_4k = preset_4k_item.id().clone();
+        let id_preset_2k = preset_2k_item.id().clone();
         let id_preset_1080 = preset_1080_item.id().clone();
         let id_preset_720 = preset_720_item.id().clone();
+        let id_fps_120 = fps_120_item.id().clone();
         let id_fps_60 = fps_60_item.id().clone();
         let id_fps_30 = fps_30_item.id().clone();
         let id_audio_excl = audio_excl_discord_item.id().clone();
@@ -461,12 +542,15 @@ impl FlashClipTray {
             icon_green,
             icon_gray,
             icon_blue,
+            icon_red_rec,
             badge_color: TrayBadgeColor::GrayInactive,
+            record_hk_label: eff_rec_hk,
             status_line_item,
             memory_line_item,
             audio_line_item,
             quick_save_item,
             full_save_item,
+            record_toggle_item,
             trim_clip_item,
             copy_last_item,
             pause_item,
@@ -478,8 +562,11 @@ impl FlashClipTray {
             refresh_displays_item,
             dynamic_displays,
             preset_native_item,
+            preset_4k_item,
+            preset_2k_item,
             preset_1080_item,
             preset_720_item,
+            fps_120_item,
             fps_60_item,
             fps_30_item,
             buf_items,
@@ -492,6 +579,7 @@ impl FlashClipTray {
             mic_mute_item,
             id_quick_save,
             id_full_save,
+            id_record_toggle,
             id_trim_clip,
             id_copy_last,
             id_diagnostics: diagnostics.id().clone(),
@@ -502,8 +590,11 @@ impl FlashClipTray {
             id_clear_pin_game,
             id_refresh_displays,
             id_preset_native,
+            id_preset_4k,
+            id_preset_2k,
             id_preset_1080,
             id_preset_720,
+            id_fps_120,
             id_fps_60,
             id_fps_30,
             id_audio_excl,
@@ -537,13 +628,29 @@ impl FlashClipTray {
         }
     }
 
+    fn format_record_menu_label(recording_active: bool, rec_secs: u32, hk: &str) -> String {
+        if recording_active {
+            let dur = format_mm_ss(rec_secs);
+            if hk.is_empty() {
+                format!("● Stop Recording ({dur})")
+            } else {
+                format!("● Stop Recording ({dur}) [{hk}]")
+            }
+        } else if hk.is_empty() {
+            "Start Recording (Direct to Disk)".to_string()
+        } else {
+            format!("Start Recording (Direct to Disk) [{hk}]")
+        }
+    }
+
     pub fn set_last_clip_available(&self, path_opt: Option<&Path>) {
         match path_opt {
             Some(p) => {
-                let name = p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("last_discord.mp4");
+                let name = escape_win32_menu_text(
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("last_discord.mp4"),
+                );
                 self.copy_last_item
                     .set_text(format!("Copy Last Discord Clip ({name})"));
                 self.copy_last_item.set_enabled(true);
@@ -567,7 +674,12 @@ impl FlashClipTray {
             let checked = cfg.monitor_mode == MonitorMode::Specific
                 && !cfg.monitor_device_path.is_empty()
                 && cfg.monitor_device_path.eq_ignore_ascii_case(&key);
-            let item = CheckMenuItem::new(d.display_label(), true, checked, None);
+            let item = CheckMenuItem::new(
+                escape_win32_menu_text(&d.display_label()),
+                true,
+                checked,
+                None,
+            );
             if self.display_submenu.append(&item).is_ok() {
                 self.dynamic_displays.push(DynamicDisplayEntry {
                     id: item.id().clone(),
@@ -580,19 +692,35 @@ impl FlashClipTray {
     }
 
     pub fn sync_config_checks(
-        &self,
+        &mut self,
         cfg: &FlashClipConfig,
         quick_hk_label: &str,
         full_hk_label: &str,
+        record_hk_label: &str,
     ) {
+        let eff_quick_hk = resolve_menu_hotkey_label(quick_hk_label, &cfg.quick_hotkey, "");
+        let eff_full_hk =
+            resolve_menu_hotkey_label(full_hk_label, &cfg.full_hotkey, &cfg.full_alias_hotkey);
+        let eff_rec_hk = resolve_menu_hotkey_label(record_hk_label, &cfg.record_hotkey, "");
+
+        let recording_now = self.badge_color == TrayBadgeColor::RedRecording;
+        self.record_hk_label = eff_rec_hk;
         self.quick_save_item.set_text(Self::format_quick_menu_label(
             cfg.effective_quick_seconds(),
-            quick_hk_label,
+            &eff_quick_hk,
         ));
         self.full_save_item.set_text(Self::format_full_menu_label(
             cfg.buffer_seconds,
-            full_hk_label,
+            &eff_full_hk,
         ));
+        if !recording_now {
+            self.record_toggle_item
+                .set_text(Self::format_record_menu_label(
+                    false,
+                    0,
+                    &self.record_hk_label,
+                ));
+        }
 
         self.mon_primary_item
             .set_checked(cfg.monitor_mode == MonitorMode::Primary);
@@ -607,10 +735,19 @@ impl FlashClipTray {
 
         self.preset_native_item
             .set_checked(cfg.output_preset == OutputPreset::Native);
-        self.preset_1080_item
-            .set_checked(cfg.output_preset == OutputPreset::Fit1080p);
-        self.preset_720_item
-            .set_checked(cfg.output_preset == OutputPreset::Fit720p);
+        self.preset_4k_item
+            .set_checked(cfg.output_preset == OutputPreset::Uhd2160p);
+        self.preset_2k_item
+            .set_checked(cfg.output_preset == OutputPreset::Qhd1440p);
+        self.preset_1080_item.set_checked(matches!(
+            cfg.output_preset,
+            OutputPreset::Fhd1080p | OutputPreset::Fit1080p
+        ));
+        self.preset_720_item.set_checked(matches!(
+            cfg.output_preset,
+            OutputPreset::Hd720p | OutputPreset::Fit720p
+        ));
+        self.fps_120_item.set_checked(cfg.fps == 120);
         self.fps_60_item.set_checked(cfg.fps == 60);
         self.fps_30_item.set_checked(cfg.fps == 30);
 
@@ -644,7 +781,9 @@ impl FlashClipTray {
         snap: &RuntimeStatusSnapshot,
         notice_override: Option<&str>,
     ) {
-        let desired_color = if snap.saving_active {
+        let desired_color = if snap.recording_active {
+            TrayBadgeColor::RedRecording
+        } else if snap.saving_active {
             TrayBadgeColor::BlueSaving
         } else if matches!(snap.phase, RuntimePhase::Ready) {
             TrayBadgeColor::GreenReady
@@ -658,9 +797,17 @@ impl FlashClipTray {
                 TrayBadgeColor::GreenReady => self.icon_green.clone(),
                 TrayBadgeColor::GrayInactive => self.icon_gray.clone(),
                 TrayBadgeColor::BlueSaving => self.icon_blue.clone(),
+                TrayBadgeColor::RedRecording => self.icon_red_rec.clone(),
             };
             let _ = self.tray_icon.set_icon(Some(icon));
         }
+
+        self.record_toggle_item
+            .set_text(Self::format_record_menu_label(
+                snap.recording_active,
+                snap.recording_secs,
+                &self.record_hk_label,
+            ));
 
         let is_manual_paused = matches!(
             snap.phase,
@@ -673,8 +820,9 @@ impl FlashClipTray {
         });
 
         if let Some(ref pinned) = snap.pinned_game_stem {
+            let clean_pin = escape_win32_menu_text(pinned);
             self.pin_game_item
-                .set_text(format!("Pinned Game: {pinned} (Click to re-pin)"));
+                .set_text(format!("Pinned Game: {clean_pin} (Click to re-pin)"));
             self.clear_pin_game_item.set_enabled(true);
         } else {
             self.pin_game_item
@@ -682,49 +830,30 @@ impl FlashClipTray {
             self.clear_pin_game_item.set_enabled(false);
         }
 
-        let res_part = if snap.source_width > 0 && snap.output_width > 0 {
-            if snap.source_width == snap.output_width && snap.source_height == snap.output_height {
-                format!(
-                    "{}×{} @ {}fps",
-                    snap.output_width, snap.output_height, snap.target_fps
-                )
+        let phase_text = format_tray_phase_status_text(snap);
+
+        let clamp_tag = snap
+            .fps_clamp_notice
+            .as_deref()
+            .map(|c| format!(" · {c}"))
+            .unwrap_or_default();
+
+        let status_line = if snap.recording_active {
+            let rec_mm_ss = format_mm_ss(snap.recording_secs);
+            if let Some(note) = notice_override {
+                format!("● Recording ({rec_mm_ss}) · {note} · {phase_text}{clamp_tag}")
             } else {
-                format!(
-                    "{}×{} → {}×{} @ {}fps",
-                    snap.source_width,
-                    snap.source_height,
-                    snap.output_width,
-                    snap.output_height,
-                    snap.target_fps
-                )
+                format!("● Recording ({rec_mm_ss}) · {phase_text}{clamp_tag}")
             }
-        } else {
-            "No active stream".to_string()
-        };
-
-        let hdr_warn = if snap.hdr_warning { " [HDR->SDR]" } else { "" };
-
-        let phase_text = match &snap.phase {
-            RuntimePhase::Starting => "Starting".to_string(),
-            RuntimePhase::Warming => format!("Warming · {} ({res_part})", snap.source_label),
-            RuntimePhase::Ready => format!("Ready · {} ({res_part}){hdr_warn}", snap.source_label),
-            RuntimePhase::Paused(reason) => reason.label(),
-            RuntimePhase::WaitingForDisplay(why) => format!("Waiting · {why}"),
-            RuntimePhase::Recovering { error, attempt } => {
-                format!("Recovering (#{attempt}) · {error}")
-            }
-            RuntimePhase::Faulted(err) => format!("Faulted · {err}"),
-            RuntimePhase::Stopping => "Stopping...".to_string(),
-        };
-
-        let status_line = if snap.saving_active {
-            format!("Saving clip... · {phase_text}")
+        } else if snap.saving_active {
+            format!("Saving clip... · {phase_text}{clamp_tag}")
         } else if let Some(note) = notice_override {
-            format!("{note} · {phase_text}")
+            format!("{note} · {phase_text}{clamp_tag}")
         } else {
-            format!("Status: {phase_text}")
+            format!("Status: {phase_text}{clamp_tag}")
         };
-        self.status_line_item.set_text(&status_line);
+        self.status_line_item
+            .set_text(escape_win32_menu_text(&status_line));
 
         let cur_secs = snap.buffered_secs.round().max(0.0) as u32;
         let used_mib = snap.charged_bytes / MIB;
@@ -765,7 +894,20 @@ impl FlashClipTray {
                 RuntimePhase::Stopping => "Stopping",
             }
         };
-        let mut tooltip = if snap.output_width > 0 {
+        let mut tooltip = if snap.recording_active {
+            let rec_mm_ss = format_mm_ss(snap.recording_secs);
+            if snap.output_width > 0 {
+                format!(
+                    "FlashClip — Recording ({rec_mm_ss}) · {}×{} {}fps · {}",
+                    snap.output_width,
+                    snap.output_height,
+                    snap.target_fps,
+                    snap.audio_route.short_label()
+                )
+            } else {
+                format!("FlashClip — Recording ({rec_mm_ss})")
+            }
+        } else if snap.output_width > 0 {
             format!(
                 "FlashClip · {short_state} · {}×{} {}fps · {}/{} · {} · {}",
                 snap.output_width,
@@ -791,6 +933,9 @@ impl FlashClipTray {
         }
         if *id == self.id_full_save {
             return Some(TrayCommand::SaveFullReplay);
+        }
+        if *id == self.id_record_toggle {
+            return Some(TrayCommand::ToggleRecording);
         }
         if *id == self.id_trim_clip {
             return Some(TrayCommand::OpenTrimWindow);
@@ -827,11 +972,20 @@ impl FlashClipTray {
         if *id == self.id_preset_native {
             return Some(TrayCommand::SetOutputPreset(OutputPreset::Native));
         }
+        if *id == self.id_preset_4k {
+            return Some(TrayCommand::SetOutputPreset(OutputPreset::Uhd2160p));
+        }
+        if *id == self.id_preset_2k {
+            return Some(TrayCommand::SetOutputPreset(OutputPreset::Qhd1440p));
+        }
         if *id == self.id_preset_1080 {
-            return Some(TrayCommand::SetOutputPreset(OutputPreset::Fit1080p));
+            return Some(TrayCommand::SetOutputPreset(OutputPreset::Fhd1080p));
         }
         if *id == self.id_preset_720 {
-            return Some(TrayCommand::SetOutputPreset(OutputPreset::Fit720p));
+            return Some(TrayCommand::SetOutputPreset(OutputPreset::Hd720p));
+        }
+        if *id == self.id_fps_120 {
+            return Some(TrayCommand::SetFps(120));
         }
         if *id == self.id_fps_60 {
             return Some(TrayCommand::SetFps(60));

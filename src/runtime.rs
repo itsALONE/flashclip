@@ -598,6 +598,28 @@ pub enum UiEvent {
         reason: String,
     },
     SaveCompleted(Result<Box<SaveOutcome>, SaveErrorReport>),
+    RecordingStarted {
+        game_name: String,
+        play_chime: bool,
+    },
+    RecordingSegmentSaved {
+        path: PathBuf,
+        bytes: u64,
+        duration_secs: f64,
+    },
+    RecordingStopped {
+        path: Option<PathBuf>,
+        bytes: u64,
+        duration_secs: f64,
+        play_chime: bool,
+        reason: Option<String>,
+    },
+    RecordingRejected {
+        reason: String,
+    },
+    RecordingFailed {
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -636,6 +658,8 @@ pub enum SupervisorCmd {
         job_id: u64,
     },
     CancelActiveSave,
+    ToggleRecording,
+    SetRecording(bool),
     Stop,
 }
 
@@ -644,6 +668,9 @@ pub struct RuntimeStatusSnapshot {
     pub epoch: u64,
     pub phase: RuntimePhase,
     pub saving_active: bool,
+    pub recording_active: bool,
+    pub recording_secs: u32,
+    pub fps_clamp_notice: Option<String>,
     pub source_label: String,
     pub source_width: u32,
     pub source_height: u32,
@@ -682,6 +709,9 @@ impl Default for RuntimeStatusSnapshot {
             epoch: 0,
             phase: RuntimePhase::Starting,
             saving_active: false,
+            recording_active: false,
+            recording_secs: 0,
+            fps_clamp_notice: None,
             source_label: "Initializing...".to_string(),
             source_width: 0,
             source_height: 0,

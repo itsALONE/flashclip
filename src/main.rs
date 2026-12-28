@@ -30,7 +30,8 @@ use flashclip::clipboard::{
 };
 use flashclip::config::{
     AudioMode, FlashClipConfig, HOTKEY_ID_FULL, HOTKEY_ID_FULL_ALIAS, HOTKEY_ID_MIC_MUTE,
-    HOTKEY_ID_QUICK, MonitorMode, OutputPreset, RamMode, is_persistent_monitor_device_path,
+    HOTKEY_ID_QUICK, HOTKEY_ID_RECORD, MonitorMode, OutputPreset, RamMode,
+    is_persistent_monitor_device_path,
 };
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
@@ -148,8 +149,12 @@ fn parse_smoke_args(args: &[String]) -> Result<SmokeOptions> {
                 let val = args.get(i).context("--preset requires a value")?;
                 opts.preset = match val.to_ascii_lowercase().as_str() {
                     "native" => OutputPreset::Native,
-                    "fit_1080p" | "1080p" => OutputPreset::Fit1080p,
-                    "fit_720p" | "720p" => OutputPreset::Fit720p,
+                    "4k" | "2160p" | "uhd_2160p" | "uhd_4k" => OutputPreset::Uhd2160p,
+                    "2k" | "1440p" | "qhd_1440p" | "qhd_2k" => OutputPreset::Qhd1440p,
+                    "fhd_1080p" | "1080p" => OutputPreset::Fhd1080p,
+                    "hd_720p" | "720p" => OutputPreset::Hd720p,
+                    "fit_1080p" => OutputPreset::Fit1080p,
+                    "fit_720p" => OutputPreset::Fit720p,
                     other => bail!("Unknown --preset '{other}'"),
                 };
             }
@@ -809,6 +814,7 @@ fn run_desktop_tray_app() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    flashclip::ui_theme::enable_win11_dark_app_and_menus();
 
     // Enforce single tray instance per desktop session:
     let Some(_instance_guard) = SingleInstanceGuard::try_acquire_default()? else {
@@ -847,6 +853,7 @@ fn run_desktop_tray_app() -> Result<()> {
         &known_displays,
         &hotkeys.quick_label,
         &hotkeys.full_label,
+        &hotkeys.record_label,
     )?;
 
     let (ui_ev_tx, ui_ev_rx) = bounded::<UiEvent>(128);
@@ -920,6 +927,8 @@ fn run_desktop_tray_app() -> Result<()> {
                             clipboard_seq: clip_seq,
                             privacy_revision: priv_rev,
                         });
+                    } else if hk_id == HOTKEY_ID_RECORD {
+                        engine.send_cmd(SupervisorCmd::ToggleRecording);
                     } else if hk_id == HOTKEY_ID_MIC_MUTE && cfg.mic_enabled {
                         let mut next_cfg = cfg.clone();
                         next_cfg.mic_muted = !cfg.mic_muted;
@@ -929,7 +938,12 @@ fn run_desktop_tray_app() -> Result<()> {
                         }
                         cfg = next_cfg;
                         engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
-                        tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                        tray.sync_config_checks(
+                            &cfg,
+                            &hotkeys.quick_label,
+                            &hotkeys.full_label,
+                            &hotkeys.record_label,
+                        );
                         if let Some(ref sw) = settings_win {
                             sw.sync_external_live_config(&cfg);
                         }
@@ -1068,7 +1082,12 @@ fn run_desktop_tray_app() -> Result<()> {
                         revision: config_revision,
                         config: Box::new(cfg.clone()),
                     });
-                    tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                    tray.sync_config_checks(
+                        &cfg,
+                        &hotkeys.quick_label,
+                        &hotkeys.full_label,
+                        &hotkeys.record_label,
+                    );
 
                     let status_note = match cfg
                         .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
@@ -1111,7 +1130,12 @@ fn run_desktop_tray_app() -> Result<()> {
                 UiEvent::DisplaysUpdated(list) => {
                     known_displays = list;
                     tray.sync_display_list(&known_displays, &cfg);
-                    tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                    tray.sync_config_checks(
+                        &cfg,
+                        &hotkeys.quick_label,
+                        &hotkeys.full_label,
+                        &hotkeys.record_label,
+                    );
                 }
                 UiEvent::SaveRejectedBusy { job_id, kind } => {
                     if kind == SaveKind::TrimDiscord
@@ -1298,6 +1322,78 @@ fn run_desktop_tray_app() -> Result<()> {
                         ));
                     }
                 }
+                UiEvent::RecordingStarted {
+                    game_name,
+                    play_chime,
+                } => {
+                    if play_chime {
+                        play_confirmation_chime();
+                    }
+                    let hk_hint = if hotkeys.record_label.is_empty() {
+                        "Stop in tray".to_string()
+                    } else {
+                        format!("{} to stop", hotkeys.record_label)
+                    };
+                    transient_notice = Some((
+                        format!("Recording {game_name} ({hk_hint})"),
+                        Instant::now() + Duration::from_secs(5),
+                    ));
+                }
+                UiEvent::RecordingSegmentSaved {
+                    path,
+                    bytes,
+                    duration_secs,
+                } => {
+                    latest_master_clip = Some(path.clone());
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("FlashClip_Rec.mp4");
+                    let mb = (bytes as f64) / 1_000_000.0;
+                    transient_notice = Some((
+                        format!("Saved segment {fname} ({duration_secs:.0}s · {mb:.1} MB)"),
+                        Instant::now() + Duration::from_secs(6),
+                    ));
+                }
+                UiEvent::RecordingStopped {
+                    path,
+                    bytes,
+                    duration_secs,
+                    play_chime,
+                    reason,
+                } => {
+                    if play_chime {
+                        play_confirmation_chime();
+                    }
+                    if let Some(p) = path {
+                        latest_master_clip = Some(p.clone());
+                        let fname = p
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("FlashClip_Rec.mp4");
+                        let mb = (bytes as f64) / 1_000_000.0;
+                        let note = match reason {
+                            Some(why) => {
+                                format!("{why} — {fname} ({duration_secs:.0}s · {mb:.1} MB)")
+                            }
+                            None => format!(
+                                "Saved recording {fname} ({duration_secs:.0}s · {mb:.1} MB)"
+                            ),
+                        };
+                        transient_notice = Some((note, Instant::now() + Duration::from_secs(7)));
+                    } else if let Some(why) = reason {
+                        transient_notice = Some((why, Instant::now() + Duration::from_secs(5)));
+                    }
+                }
+                UiEvent::RecordingRejected { reason } => {
+                    transient_notice = Some((reason, Instant::now() + Duration::from_secs(5)));
+                }
+                UiEvent::RecordingFailed { error } => {
+                    transient_notice = Some((
+                        format!("Recording failed: {error}"),
+                        Instant::now() + Duration::from_secs(10),
+                    ));
+                }
             }
         }
 
@@ -1326,6 +1422,9 @@ fn run_desktop_tray_app() -> Result<()> {
                         clipboard_seq: capture_clipboard_sequence(),
                         privacy_revision: privacy_gate.current_revision(),
                     });
+                }
+                TrayCommand::ToggleRecording => {
+                    engine.send_cmd(SupervisorCmd::ToggleRecording);
                 }
                 TrayCommand::OpenTrimWindow => {
                     if let Some(ref tw) = trim_win
@@ -1488,7 +1587,12 @@ fn run_desktop_tray_app() -> Result<()> {
                         }
                         cfg = next_cfg;
                         engine.send_cmd(SupervisorCmd::SetMicMuted(cfg.mic_muted));
-                        tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                        tray.sync_config_checks(
+                            &cfg,
+                            &hotkeys.quick_label,
+                            &hotkeys.full_label,
+                            &hotkeys.record_label,
+                        );
                         if let Some(ref sw) = settings_win {
                             sw.sync_external_live_config(&cfg);
                         }
@@ -1573,6 +1677,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                 &cfg,
                                 &hotkeys.quick_label,
                                 &hotkeys.full_label,
+                                &hotkeys.record_label,
                             );
                             if let Some(ref sw) = settings_win {
                                 sw.sync_external_live_config(&cfg);
@@ -1610,7 +1715,12 @@ fn run_desktop_tray_app() -> Result<()> {
                     revision: config_revision,
                     config: Box::new(cfg.clone()),
                 });
-                tray.sync_config_checks(&cfg, &hotkeys.quick_label, &hotkeys.full_label);
+                tray.sync_config_checks(
+                    &cfg,
+                    &hotkeys.quick_label,
+                    &hotkeys.full_label,
+                    &hotkeys.record_label,
+                );
                 if let Some(ref sw) = settings_win {
                     sw.sync_external_live_config(&cfg);
                 }

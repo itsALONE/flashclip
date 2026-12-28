@@ -6,10 +6,11 @@ FlashClip keeps an instant replay of a Windows 11 x64 monitor in RAM. Run `flash
 | --- | --- | --- |
 | Quick Discord | F8 | Saves the last 20 seconds as an MP4 under 9,500,000 bytes. Copies the file to the clipboard when the privacy revision and clipboard sequence still match. |
 | Full Replay | Alt+F10 | Saves the retained replay at original encoded quality. Leaves the clipboard unchanged. |
-| Trim for Discord | Tray menu | Selects a range in a saved clip and exports a separate shareable MP4. |
-| Pause | Tray menu | Stops capture and clears unsaved replay history. |
+| Record to Disk | Alt+F9 | Starts or stops direct-to-disk MP4 recording (`FlashClip_Rec_YYYYMMDD_HHMMSS.mp4`) from the live hardware encoder while keeping Instant Replay active in parallel. |
+| Trim for Discord | Tray menu | Selects a range in a saved clip inside the dark Windows 11 trimmer and exports a separate shareable MP4 under 9,500,000 bytes. |
+| Pause | Tray menu | Finalizes any active manual recording, stops capture, and clears unsaved replay history. |
 
-**Settings** controls the monitor, quality, memory budget, audio and shortcuts. If a shortcut conflicts with another application, use the tray action or choose another key. The default output folder is `Videos\FlashClip` under the current user's profile. A saved clip remains on disk after a paste. FlashClip never uploads it. Check the size limit for your destination.
+**Settings** (native Windows 11 Dark Mode UI) controls the monitor, output preset (`Native`, `4K / 2160p`, `2K / 1440p`, `1080p`, `720p`), frame rate (`30`, `60`, or `120` FPS), bitrate (`1` to `100` Mbps), memory budget, audio and shortcuts. If a shortcut conflicts with another application, use the tray action or choose another key. The default output folder is `Videos\FlashClip` under the current user's profile. A saved clip remains on disk after a paste. FlashClip never uploads it. Check the size limit for your destination.
 
 ## Capture and privacy
 

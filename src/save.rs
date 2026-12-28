@@ -74,7 +74,7 @@ impl Drop for BusyFlagGuard {
     }
 }
 
-fn check_disk_space_available(dir: &Path, required_bytes: u64) -> Result<()> {
+pub(crate) fn check_disk_space_available(dir: &Path, required_bytes: u64) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("Failed creating output directory {}", dir.display()))?;
     unsafe {

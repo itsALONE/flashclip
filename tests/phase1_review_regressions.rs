@@ -532,6 +532,7 @@ fn regression_p1_8_faulted_recovery_hotkey_rollback_and_repeatable_control_windo
         quick_hotkey: "Ctrl+Alt+Shift+F9".to_string(),
         full_hotkey: "Ctrl+Alt+Shift+F10".to_string(),
         full_alias_hotkey: String::new(),
+        record_hotkey: String::new(),
         ..Default::default()
     };
     let (mut hk_a, init_warnings) = HotkeyBindings::register_initial(win_a.hwnd(), &cfg_initial);
@@ -559,6 +560,7 @@ fn regression_p1_8_faulted_recovery_hotkey_rollback_and_repeatable_control_windo
         quick_hotkey: "Ctrl+Alt+Shift+F7".to_string(),
         full_hotkey: "Ctrl+Alt+Shift+F11".to_string(),
         full_alias_hotkey: String::new(),
+        record_hotkey: String::new(),
         ..Default::default()
     };
     let rebind_res = hk_a.try_rebind(&cfg_conflict);

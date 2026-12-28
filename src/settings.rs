@@ -5,28 +5,27 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::{
-    GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WIN32_ERROR, WPARAM,
+    COLORREF, GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET,
-    DeleteObject, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
-};
+use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, MEASUREITEMSTRUCT, ODT_BUTTON, ODT_COMBOBOX,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL,
+    CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL,
     GWLP_USERDATA, GetWindowTextLengthW, GetWindowTextW, HMENU, IDCANCEL, IDOK, IsWindow,
     SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_NCCREATE, WM_NCDESTROY, WM_SETFONT, WNDCLASSW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MEASUREITEM, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -43,6 +42,20 @@ use crate::control_window::{
     attach_rc_userdata_on_nccreate, clone_rc_userdata_from_hwnd, take_rc_userdata_on_ncdestroy,
 };
 use crate::display::DisplayCandidate;
+use crate::ui_theme::{
+    CB_SETITEMHEIGHT_MSG, CB_SETMINVISIBLE_MSG, CLR_ACCENT, CLR_ACCENT_LIGHT, CLR_CANVAS, CLR_CARD,
+    CLR_DROPDOWN_BG, CLR_INPUT_BG, CLR_INPUT_DISABLED, CLR_STATUS_ERR, CLR_STATUS_OK,
+    CLR_STATUS_WARN, CLR_TEXT_DISABLED, CLR_TEXT_PRIMARY, CLR_TEXT_SECONDARY, DC_HASDEFID_FLAG,
+    DM_GETDEFID_MSG, DarkThemeResources, EditBoxSpec, InsetBannerSpec, STATIC_CLEAN_STYLE,
+    SectionCardSpec, apply_ctl_color, apply_win11_dark_window_chrome, delete_font_array,
+    draw_dark_combobox_list_item, draw_dark_owner_button, focus_padded_edit_on_parent_click,
+    install_dark_button_subclass, install_dark_checkbox_subclass, install_dark_combobox_subclass,
+    install_dark_edit_subclass, paint_dark_dialog_surface, paint_hwnd_double_buffered,
+    position_padded_edit_control, resize_window_to_client_area, should_route_enter_to_default_cta,
+};
+
+const SETTINGS_CLIENT_W_96: i32 = 772;
+const SETTINGS_CLIENT_H_96: i32 = 758;
 
 const BST_CHECKED_U: usize = 1;
 const BST_UNCHECKED_U: usize = 0;
@@ -110,6 +123,7 @@ pub struct SettingsDirtyFields {
     pub play_sound: bool,
     pub quick_hotkey: bool,
     pub full_hotkey: bool,
+    pub record_hotkey: bool,
     pub mic_mute_hotkey: bool,
     pub idle_minutes: bool,
     pub start_with_windows: bool,
@@ -180,6 +194,9 @@ pub fn merge_dirty_settings_onto_live(
     }
     if dirty.full_hotkey {
         merged.full_hotkey = ui_draft.full_hotkey.clone();
+    }
+    if dirty.record_hotkey {
+        merged.record_hotkey = ui_draft.record_hotkey.clone();
     }
     if dirty.mic_mute_hotkey {
         merged.mic_mute_hotkey = ui_draft.mic_mute_hotkey.clone();
@@ -271,6 +288,7 @@ pub fn classify_settings_change_impact(
         || active.quick_hotkey != draft.quick_hotkey
         || active.full_hotkey != draft.full_hotkey
         || active.full_alias_hotkey != draft.full_alias_hotkey
+        || active.record_hotkey != draft.record_hotkey
         || active.mic_mute_hotkey != draft.mic_mute_hotkey
         || active.mic_muted != draft.mic_muted
         || (active.system_gain - draft.system_gain).abs() > 1e-4
@@ -425,6 +443,7 @@ const IDC_EDT_FULL_HK: usize = 331;
 const IDC_EDT_MIC_HK: usize = 332;
 const IDC_EDT_IDLE_MINS: usize = 333;
 const IDC_CHK_STARTUP: usize = 334;
+const IDC_EDT_RECORD_HK: usize = 335;
 
 const IDC_BTN_APPLY: usize = 340;
 
@@ -450,10 +469,17 @@ impl Drop for SuppressNotificationsGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ValidationTone {
+    #[default]
+    Neutral,
+    Success,
+    Error,
+}
+
 #[derive(Clone, Copy, Default)]
 struct SettingsControls {
-    // 1. Capture group:
-    grp_capture: HWND,
+    // 1. Capture card:
     lbl_monitor: HWND,
     cmb_monitor: HWND,
     lbl_preset: HWND,
@@ -464,8 +490,7 @@ struct SettingsControls {
     edt_vbps_mbps: HWND,
     chk_cursor: HWND,
 
-    // 2. Replay & Memory group:
-    grp_memory: HWND,
+    // 2. Replay & Memory card:
     lbl_buf_preset: HWND,
     cmb_buf_preset: HWND,
     lbl_buf_secs: HWND,
@@ -480,8 +505,7 @@ struct SettingsControls {
     lbl_ram_estimate: HWND,
     lbl_restart_impact: HWND,
 
-    // 3. Audio, Microphone & Privacy group:
-    grp_audio: HWND,
+    // 3. Audio, Microphone & Privacy card:
     lbl_audio_mode: HWND,
     cmb_audio_mode: HWND,
     chk_mic_enabled: HWND,
@@ -494,12 +518,13 @@ struct SettingsControls {
     edt_mic_gain: HWND,
     chk_play_sound: HWND,
 
-    // 4. Shortcuts & System group:
-    grp_shortcuts: HWND,
+    // 4. Shortcuts & System card:
     lbl_quick_hk: HWND,
     edt_quick_hk: HWND,
     lbl_full_hk: HWND,
     edt_full_hk: HWND,
+    lbl_record_hk: HWND,
+    edt_record_hk: HWND,
     lbl_mic_hk: HWND,
     edt_mic_hk: HWND,
     lbl_idle_mins: HWND,
@@ -514,6 +539,8 @@ struct SettingsControls {
 }
 
 struct SettingsWindowState {
+    hwnd: HWND,
+    dpi: u32,
     active_cfg: FlashClipConfig,
     dirty: SettingsDirtyFields,
     sys_mem: SystemMemorySnapshot,
@@ -522,22 +549,14 @@ struct SettingsWindowState {
     fps_options: Vec<u32>,
     mic_options: Vec<MicOption>,
     suggested_fit_bps: Option<u32>,
-    font_normal: HFONT,
-    font_bold: HFONT,
+    ram_has_shortfall: bool,
+    impact_tone_color: COLORREF,
+    validation_tone: ValidationTone,
+    theme: DarkThemeResources,
+    cards: [SectionCardSpec; 4],
+    telemetry_banner: InsetBannerSpec,
+    edit_boxes: [EditBoxSpec; 11],
     ctrls: SettingsControls,
-}
-
-impl Drop for SettingsWindowState {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.font_normal.is_invalid() && !self.font_normal.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_normal.0));
-            }
-            if !self.font_bold.is_invalid() && !self.font_bold.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.font_bold.0));
-            }
-        }
-    }
 }
 
 /// Safe interior-mutable `GWLP_USERDATA` payload for `SettingsWindow`.
@@ -563,12 +582,15 @@ impl SettingsWindowUserData {
         wake: UiWakeHandle,
     ) -> Rc<Self> {
         LIVE_SETTINGS_USERDATA_COUNT.fetch_add(1, Ordering::AcqRel);
+        let theme = unsafe { DarkThemeResources::new(96) };
         Rc::new(Self {
             suppress_notifications: Cell::new(false),
             fully_initialized: Cell::new(false),
             event_tx,
             wake,
             state: RefCell::new(SettingsWindowState {
+                hwnd: HWND::default(),
+                dpi: 96,
                 active_cfg,
                 dirty: SettingsDirtyFields::default(),
                 sys_mem,
@@ -577,8 +599,22 @@ impl SettingsWindowUserData {
                 fps_options,
                 mic_options,
                 suggested_fit_bps: None,
-                font_normal: HFONT::default(),
-                font_bold: HFONT::default(),
+                ram_has_shortfall: false,
+                impact_tone_color: CLR_TEXT_SECONDARY,
+                validation_tone: ValidationTone::Neutral,
+                theme,
+                cards: [SectionCardSpec {
+                    rect: RECT::default(),
+                    title: "",
+                }; 4],
+                telemetry_banner: InsetBannerSpec {
+                    rect: RECT::default(),
+                    accent_color: CLR_ACCENT,
+                },
+                edit_boxes: [EditBoxSpec {
+                    hwnd: HWND::default(),
+                    box_rect: RECT::default(),
+                }; 11],
                 ctrls: SettingsControls::default(),
             }),
         })
@@ -588,45 +624,6 @@ impl SettingsWindowUserData {
 impl Drop for SettingsWindowUserData {
     fn drop(&mut self) {
         LIVE_SETTINGS_USERDATA_COUNT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-unsafe fn create_fonts(dpi: u32) -> (HFONT, HFONT) {
-    unsafe {
-        let h_px = -scale_dpi_px(13, dpi);
-        let normal = CreateFontW(
-            h_px,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        let bold = CreateFontW(
-            h_px,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        (normal, bold)
     }
 }
 
@@ -789,22 +786,16 @@ fn build_mic_options(mics: &[MicEndpointCandidate], cfg: &FlashClipConfig) -> Ve
 }
 
 impl SettingsWindowUserData {
-    unsafe fn apply_fonts_and_layout(&self, _hwnd: HWND, dpi: u32) {
+    unsafe fn apply_fonts_and_layout(&self, hwnd: HWND, dpi: u32) {
         unsafe {
-            let (fnorm, fbold) = create_fonts(dpi);
-            let (ctrls, old_norm, old_bold) = {
+            let (ctrls, fnorm, fsemi, old_fonts) = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
-                    if !fnorm.is_invalid() && !fnorm.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(fnorm.0));
-                    }
-                    if !fbold.is_invalid() && !fbold.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(fbold.0));
-                    }
                     return;
                 };
-                let old_n = std::mem::replace(&mut st.font_normal, fnorm);
-                let old_b = std::mem::replace(&mut st.font_bold, fbold);
-                (st.ctrls, old_n, old_b)
+                st.hwnd = hwnd;
+                st.dpi = dpi;
+                let old = st.theme.replace_fonts_for_dpi(dpi);
+                (st.ctrls, st.theme.font_normal, st.theme.font_semibold, old)
             };
 
             let normal_ctrls = [
@@ -828,7 +819,6 @@ impl SettingsWindowUserData {
                 ctrls.lbl_fixed_mib,
                 ctrls.edt_fixed_mib,
                 ctrls.btn_fit_bitrate,
-                ctrls.lbl_ram_estimate,
                 ctrls.lbl_restart_impact,
                 ctrls.lbl_audio_mode,
                 ctrls.cmb_audio_mode,
@@ -845,6 +835,8 @@ impl SettingsWindowUserData {
                 ctrls.edt_quick_hk,
                 ctrls.lbl_full_hk,
                 ctrls.edt_full_hk,
+                ctrls.lbl_record_hk,
+                ctrls.edt_record_hk,
                 ctrls.lbl_mic_hk,
                 ctrls.edt_mic_hk,
                 ctrls.lbl_idle_mins,
@@ -864,35 +856,61 @@ impl SettingsWindowUserData {
                     );
                 }
             }
-            for c in [
-                ctrls.grp_capture,
-                ctrls.grp_memory,
-                ctrls.grp_audio,
-                ctrls.grp_shortcuts,
-                ctrls.btn_ok,
-            ] {
+            for c in [ctrls.lbl_ram_estimate, ctrls.btn_ok] {
                 if !c.0.is_null() {
                     let _ = SendMessageW(
                         c,
                         WM_SETFONT,
-                        Some(WPARAM(fbold.0 as usize)),
+                        Some(WPARAM(fsemi.0 as usize)),
                         Some(LPARAM(1)),
                     );
                 }
             }
-            if !old_norm.is_invalid() && !old_norm.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(old_norm.0));
-            }
-            if !old_bold.is_invalid() && !old_bold.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(old_bold.0));
+
+            // Set uniform 32px closed height and 28px dark dropdown item height across all comboboxes:
+            let closed_inner_h = scale_dpi_px(26, dpi) as isize;
+            let list_item_h = scale_dpi_px(28, dpi) as isize;
+            for cmb in [
+                ctrls.cmb_monitor,
+                ctrls.cmb_preset,
+                ctrls.cmb_fps,
+                ctrls.cmb_buf_preset,
+                ctrls.cmb_ram_mode,
+                ctrls.cmb_audio_mode,
+                ctrls.cmb_mic_device,
+            ] {
+                if !cmb.0.is_null() {
+                    let _ = SendMessageW(
+                        cmb,
+                        CB_SETITEMHEIGHT_MSG,
+                        Some(WPARAM((-1isize) as usize)),
+                        Some(LPARAM(closed_inner_h)),
+                    );
+                    let _ = SendMessageW(
+                        cmb,
+                        CB_SETITEMHEIGHT_MSG,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(list_item_h)),
+                    );
+                    let _ =
+                        SendMessageW(cmb, CB_SETMINVISIBLE_MSG, Some(WPARAM(16)), Some(LPARAM(0)));
+                }
             }
 
-            let m = scale_dpi_px(14, dpi);
-            let w = scale_dpi_px(584, dpi);
-            let ix = m + scale_dpi_px(12, dpi);
-            let iw = w - scale_dpi_px(24, dpi);
-            let row_h = scale_dpi_px(24, dpi);
-            let drop_h = scale_dpi_px(240, dpi);
+            delete_font_array(old_fonts);
+
+            let m = scale_dpi_px(16, dpi);
+            let w = scale_dpi_px(740, dpi);
+            let ix = m + scale_dpi_px(18, dpi);
+            let iw = w - scale_dpi_px(36, dpi); // 704px @ 96 DPI
+            let lbl_col = scale_dpi_px(124, dpi);
+            let cx = ix + scale_dpi_px(130, dpi);
+            let full_cw = iw - scale_dpi_px(130, dpi); // 574px @ 96 DPI
+            let ctrl_h = scale_dpi_px(32, dpi);
+            let chk_h = scale_dpi_px(26, dpi);
+            let lbl_h = scale_dpi_px(19, dpi);
+            let lbl_dy = scale_dpi_px(7, dpi);
+            let drop_h = scale_dpi_px(320, dpi);
 
             let mv = |ctrl: HWND, x: i32, y: i32, cw: i32, ch: i32| {
                 if !ctrl.0.is_null() {
@@ -900,367 +918,347 @@ impl SettingsWindowUserData {
                 }
             };
 
-            // 1. Capture Group:
-            let mut y = m;
-            let g1_h = scale_dpi_px(120, dpi);
-            mv(ctrls.grp_capture, m, y, w, g1_h);
+            let mut cards = [SectionCardSpec {
+                rect: RECT::default(),
+                title: "",
+            }; 4];
+            let mut edits = [EditBoxSpec {
+                hwnd: HWND::default(),
+                box_rect: RECT::default(),
+            }; 11];
 
-            let r1 = y + scale_dpi_px(24, dpi);
-            mv(
-                ctrls.lbl_monitor,
-                ix,
-                r1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_monitor,
-                ix + scale_dpi_px(114, dpi),
-                r1,
-                iw - scale_dpi_px(114, dpi),
-                drop_h,
-            );
+            // 1. Capture Card:
+            let mut y = scale_dpi_px(14, dpi);
+            let g1_h = scale_dpi_px(150, dpi);
+            cards[0] = SectionCardSpec {
+                rect: RECT {
+                    left: m,
+                    top: y,
+                    right: m + w,
+                    bottom: y + g1_h,
+                },
+                title: "Capture",
+            };
 
-            let r2 = y + scale_dpi_px(56, dpi);
-            mv(
-                ctrls.lbl_preset,
-                ix,
-                r2 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_preset,
-                ix + scale_dpi_px(114, dpi),
-                r2,
-                scale_dpi_px(154, dpi),
-                drop_h,
-            );
+            let r1 = y + scale_dpi_px(43, dpi);
+            mv(ctrls.lbl_monitor, ix, r1 + lbl_dy, lbl_col, lbl_h);
+            mv(ctrls.cmb_monitor, cx, r1, full_cw, drop_h);
+
+            let r2 = y + scale_dpi_px(81, dpi);
+            mv(ctrls.lbl_preset, ix, r2 + lbl_dy, lbl_col, lbl_h);
+            // 254px wide — displays "Native Display Resolution" and "4K (2160p — 3840×2160)" in full without clipping:
+            mv(ctrls.cmb_preset, cx, r2, scale_dpi_px(254, dpi), drop_h);
             mv(
                 ctrls.lbl_fps,
-                ix + scale_dpi_px(280, dpi),
-                r2 + scale_dpi_px(3, dpi),
-                scale_dpi_px(38, dpi),
-                row_h,
+                cx + scale_dpi_px(268, dpi),
+                r2 + lbl_dy,
+                scale_dpi_px(36, dpi),
+                lbl_h,
             );
             mv(
                 ctrls.cmb_fps,
-                ix + scale_dpi_px(320, dpi),
+                cx + scale_dpi_px(306, dpi),
                 r2,
-                scale_dpi_px(86, dpi),
+                scale_dpi_px(106, dpi),
                 drop_h,
             );
             mv(
                 ctrls.lbl_vbps,
-                ix + scale_dpi_px(416, dpi),
-                r2 + scale_dpi_px(3, dpi),
+                cx + scale_dpi_px(422, dpi),
+                r2 + lbl_dy,
                 scale_dpi_px(82, dpi),
-                row_h,
+                lbl_h,
             );
-            mv(
+            edits[0] = position_padded_edit_control(
                 ctrls.edt_vbps_mbps,
-                ix + scale_dpi_px(500, dpi),
+                cx + scale_dpi_px(506, dpi),
                 r2,
-                iw - scale_dpi_px(500, dpi),
-                row_h,
+                full_cw - scale_dpi_px(506, dpi),
+                ctrl_h,
+                dpi,
             );
 
-            let r3 = y + scale_dpi_px(88, dpi);
-            mv(
-                ctrls.chk_cursor,
-                ix + scale_dpi_px(114, dpi),
-                r3,
-                scale_dpi_px(220, dpi),
-                row_h,
-            );
+            let r3 = y + scale_dpi_px(117, dpi);
+            mv(ctrls.chk_cursor, cx, r3, scale_dpi_px(240, dpi), chk_h);
 
-            // 2. Replay & Memory Group:
+            // 2. Replay & Memory Budget Card:
             y += g1_h + scale_dpi_px(8, dpi);
-            let g2_h = scale_dpi_px(142, dpi);
-            mv(ctrls.grp_memory, m, y, w, g2_h);
+            let g2_h = scale_dpi_px(174, dpi);
+            cards[1] = SectionCardSpec {
+                rect: RECT {
+                    left: m,
+                    top: y,
+                    right: m + w,
+                    bottom: y + g2_h,
+                },
+                title: "Replay & Memory Budget",
+            };
 
-            let m1 = y + scale_dpi_px(24, dpi);
-            mv(
-                ctrls.lbl_buf_preset,
-                ix,
-                m1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_buf_preset,
-                ix + scale_dpi_px(114, dpi),
-                m1,
-                scale_dpi_px(154, dpi),
-                drop_h,
-            );
+            let m1 = y + scale_dpi_px(43, dpi);
+            mv(ctrls.lbl_buf_preset, ix, m1 + lbl_dy, lbl_col, lbl_h);
+            mv(ctrls.cmb_buf_preset, cx, m1, scale_dpi_px(216, dpi), drop_h);
             mv(
                 ctrls.lbl_buf_secs,
-                ix + scale_dpi_px(280, dpi),
-                m1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(66, dpi),
-                row_h,
+                cx + scale_dpi_px(232, dpi),
+                m1 + lbl_dy,
+                scale_dpi_px(64, dpi),
+                lbl_h,
             );
-            mv(
+            edits[1] = position_padded_edit_control(
                 ctrls.edt_buf_secs,
-                ix + scale_dpi_px(348, dpi),
+                cx + scale_dpi_px(298, dpi),
                 m1,
-                scale_dpi_px(58, dpi),
-                row_h,
+                scale_dpi_px(82, dpi),
+                ctrl_h,
+                dpi,
             );
             mv(
                 ctrls.lbl_quick_secs,
-                ix + scale_dpi_px(416, dpi),
-                m1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(82, dpi),
-                row_h,
+                cx + scale_dpi_px(396, dpi),
+                m1 + lbl_dy,
+                scale_dpi_px(98, dpi),
+                lbl_h,
             );
-            mv(
+            edits[2] = position_padded_edit_control(
                 ctrls.edt_quick_secs,
-                ix + scale_dpi_px(500, dpi),
+                cx + scale_dpi_px(498, dpi),
                 m1,
-                iw - scale_dpi_px(500, dpi),
-                row_h,
+                full_cw - scale_dpi_px(498, dpi),
+                ctrl_h,
+                dpi,
             );
 
-            let m2 = y + scale_dpi_px(56, dpi);
-            mv(
-                ctrls.lbl_ram_mode,
-                ix,
-                m2 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_ram_mode,
-                ix + scale_dpi_px(114, dpi),
-                m2,
-                scale_dpi_px(154, dpi),
-                drop_h,
-            );
+            let m2 = y + scale_dpi_px(81, dpi);
+            mv(ctrls.lbl_ram_mode, ix, m2 + lbl_dy, lbl_col, lbl_h);
+            // 276px wide — displays "Auto RAM Ceiling (Recommended)" in full without truncation:
+            mv(ctrls.cmb_ram_mode, cx, m2, scale_dpi_px(276, dpi), drop_h);
             mv(
                 ctrls.lbl_fixed_mib,
-                ix + scale_dpi_px(280, dpi),
-                m2 + scale_dpi_px(3, dpi),
-                scale_dpi_px(66, dpi),
-                row_h,
+                cx + scale_dpi_px(290, dpi),
+                m2 + lbl_dy,
+                scale_dpi_px(72, dpi),
+                lbl_h,
             );
-            mv(
+            edits[3] = position_padded_edit_control(
                 ctrls.edt_fixed_mib,
-                ix + scale_dpi_px(348, dpi),
+                cx + scale_dpi_px(364, dpi),
                 m2,
-                scale_dpi_px(68, dpi),
-                row_h,
+                scale_dpi_px(86, dpi),
+                ctrl_h,
+                dpi,
             );
             mv(
                 ctrls.btn_fit_bitrate,
-                ix + scale_dpi_px(428, dpi),
-                m2 - scale_dpi_px(1, dpi),
-                iw - scale_dpi_px(428, dpi),
-                scale_dpi_px(26, dpi),
+                cx + scale_dpi_px(462, dpi),
+                m2,
+                full_cw - scale_dpi_px(462, dpi),
+                ctrl_h,
             );
 
+            let banner_top = y + scale_dpi_px(120, dpi);
+            let banner_h = scale_dpi_px(44, dpi);
+            let banner_rc = RECT {
+                left: ix,
+                top: banner_top,
+                right: ix + iw,
+                bottom: banner_top + banner_h,
+            };
             mv(
                 ctrls.lbl_ram_estimate,
-                ix,
-                y + scale_dpi_px(90, dpi),
-                iw,
-                scale_dpi_px(20, dpi),
+                ix + scale_dpi_px(14, dpi),
+                banner_top + scale_dpi_px(4, dpi),
+                iw - scale_dpi_px(24, dpi),
+                scale_dpi_px(18, dpi),
             );
             mv(
                 ctrls.lbl_restart_impact,
-                ix,
-                y + scale_dpi_px(112, dpi),
-                iw,
-                scale_dpi_px(20, dpi),
+                ix + scale_dpi_px(14, dpi),
+                banner_top + scale_dpi_px(23, dpi),
+                iw - scale_dpi_px(24, dpi),
+                scale_dpi_px(18, dpi),
             );
 
-            // 3. Audio, Microphone & Privacy Group:
+            // 3. Audio, Microphone & Privacy Card:
             y += g2_h + scale_dpi_px(8, dpi);
-            let g3_h = scale_dpi_px(148, dpi);
-            mv(ctrls.grp_audio, m, y, w, g3_h);
+            let g3_h = scale_dpi_px(186, dpi);
+            cards[2] = SectionCardSpec {
+                rect: RECT {
+                    left: m,
+                    top: y,
+                    right: m + w,
+                    bottom: y + g3_h,
+                },
+                title: "Audio, Microphone & Privacy",
+            };
 
-            let a1 = y + scale_dpi_px(24, dpi);
-            mv(
-                ctrls.lbl_audio_mode,
-                ix,
-                a1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_audio_mode,
-                ix + scale_dpi_px(114, dpi),
-                a1,
-                iw - scale_dpi_px(114, dpi),
-                drop_h,
-            );
+            let a1 = y + scale_dpi_px(43, dpi);
+            mv(ctrls.lbl_audio_mode, ix, a1 + lbl_dy, lbl_col, lbl_h);
+            mv(ctrls.cmb_audio_mode, cx, a1, full_cw, drop_h);
 
-            let a2 = y + scale_dpi_px(56, dpi);
-            mv(
-                ctrls.chk_mic_enabled,
-                ix + scale_dpi_px(114, dpi),
-                a2,
-                scale_dpi_px(200, dpi),
-                row_h,
-            );
+            let a2 = y + scale_dpi_px(79, dpi);
+            mv(ctrls.chk_mic_enabled, cx, a2, scale_dpi_px(252, dpi), chk_h);
             mv(
                 ctrls.chk_mic_muted,
-                ix + scale_dpi_px(326, dpi),
+                cx + scale_dpi_px(270, dpi),
                 a2,
-                scale_dpi_px(210, dpi),
-                row_h,
+                scale_dpi_px(240, dpi),
+                chk_h,
             );
 
-            let a3 = y + scale_dpi_px(86, dpi);
-            mv(
-                ctrls.lbl_mic_device,
-                ix,
-                a3 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.cmb_mic_device,
-                ix + scale_dpi_px(114, dpi),
-                a3,
-                iw - scale_dpi_px(114, dpi),
-                drop_h,
-            );
+            let a3 = y + scale_dpi_px(109, dpi);
+            mv(ctrls.lbl_mic_device, ix, a3 + lbl_dy, lbl_col, lbl_h);
+            mv(ctrls.cmb_mic_device, cx, a3, full_cw, drop_h);
 
-            let a4 = y + scale_dpi_px(118, dpi);
-            mv(
-                ctrls.lbl_sys_gain,
-                ix,
-                a4 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
+            let a4 = y + scale_dpi_px(146, dpi);
+            mv(ctrls.lbl_sys_gain, ix, a4 + lbl_dy, lbl_col, lbl_h);
+            edits[4] = position_padded_edit_control(
                 ctrls.edt_sys_gain,
-                ix + scale_dpi_px(114, dpi),
+                cx,
                 a4,
-                scale_dpi_px(58, dpi),
-                row_h,
+                scale_dpi_px(82, dpi),
+                ctrl_h,
+                dpi,
             );
             mv(
                 ctrls.lbl_mic_gain,
-                ix + scale_dpi_px(188, dpi),
-                a4 + scale_dpi_px(3, dpi),
-                scale_dpi_px(88, dpi),
-                row_h,
+                cx + scale_dpi_px(102, dpi),
+                a4 + lbl_dy,
+                scale_dpi_px(92, dpi),
+                lbl_h,
             );
-            mv(
+            edits[5] = position_padded_edit_control(
                 ctrls.edt_mic_gain,
-                ix + scale_dpi_px(278, dpi),
+                cx + scale_dpi_px(196, dpi),
                 a4,
-                scale_dpi_px(58, dpi),
-                row_h,
+                scale_dpi_px(82, dpi),
+                ctrl_h,
+                dpi,
             );
             mv(
                 ctrls.chk_play_sound,
-                ix + scale_dpi_px(354, dpi),
-                a4,
-                scale_dpi_px(200, dpi),
-                row_h,
+                cx + scale_dpi_px(302, dpi),
+                a4 + scale_dpi_px(3, dpi),
+                scale_dpi_px(260, dpi),
+                chk_h,
             );
 
-            // 4. Shortcuts & System Group:
+            // 4. Shortcuts & System Card (balanced 2-column grid):
             y += g3_h + scale_dpi_px(8, dpi);
-            let g4_h = scale_dpi_px(118, dpi);
-            mv(ctrls.grp_shortcuts, m, y, w, g4_h);
+            let g4_h = scale_dpi_px(158, dpi);
+            cards[3] = SectionCardSpec {
+                rect: RECT {
+                    left: m,
+                    top: y,
+                    right: m + w,
+                    bottom: y + g4_h,
+                },
+                title: "Shortcuts & System",
+            };
 
-            let s1 = y + scale_dpi_px(24, dpi);
-            mv(
-                ctrls.lbl_quick_hk,
-                ix,
-                s1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(110, dpi),
-                row_h,
-            );
-            mv(
+            let s1 = y + scale_dpi_px(43, dpi);
+            mv(ctrls.lbl_quick_hk, ix, s1 + lbl_dy, lbl_col, lbl_h);
+            edits[6] = position_padded_edit_control(
                 ctrls.edt_quick_hk,
-                ix + scale_dpi_px(114, dpi),
+                cx,
                 s1,
-                scale_dpi_px(108, dpi),
-                row_h,
+                scale_dpi_px(172, dpi),
+                ctrl_h,
+                dpi,
             );
             mv(
                 ctrls.lbl_full_hk,
-                ix + scale_dpi_px(236, dpi),
-                s1 + scale_dpi_px(3, dpi),
-                scale_dpi_px(86, dpi),
-                row_h,
+                cx + scale_dpi_px(196, dpi),
+                s1 + lbl_dy,
+                scale_dpi_px(110, dpi),
+                lbl_h,
             );
-            mv(
+            edits[7] = position_padded_edit_control(
                 ctrls.edt_full_hk,
-                ix + scale_dpi_px(324, dpi),
+                cx + scale_dpi_px(310, dpi),
                 s1,
-                scale_dpi_px(108, dpi),
-                row_h,
+                scale_dpi_px(172, dpi),
+                ctrl_h,
+                dpi,
             );
 
-            let s2 = y + scale_dpi_px(56, dpi);
+            let s2 = y + scale_dpi_px(81, dpi);
+            mv(ctrls.lbl_record_hk, ix, s2 + lbl_dy, lbl_col, lbl_h);
+            edits[8] = position_padded_edit_control(
+                ctrls.edt_record_hk,
+                cx,
+                s2,
+                scale_dpi_px(172, dpi),
+                ctrl_h,
+                dpi,
+            );
             mv(
                 ctrls.lbl_mic_hk,
-                ix,
-                s2 + scale_dpi_px(3, dpi),
+                cx + scale_dpi_px(196, dpi),
+                s2 + lbl_dy,
                 scale_dpi_px(110, dpi),
-                row_h,
+                lbl_h,
             );
-            mv(
+            edits[9] = position_padded_edit_control(
                 ctrls.edt_mic_hk,
-                ix + scale_dpi_px(114, dpi),
+                cx + scale_dpi_px(310, dpi),
                 s2,
-                scale_dpi_px(108, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.lbl_idle_mins,
-                ix + scale_dpi_px(236, dpi),
-                s2 + scale_dpi_px(3, dpi),
-                scale_dpi_px(130, dpi),
-                row_h,
-            );
-            mv(
-                ctrls.edt_idle_mins,
-                ix + scale_dpi_px(368, dpi),
-                s2,
-                scale_dpi_px(64, dpi),
-                row_h,
+                scale_dpi_px(172, dpi),
+                ctrl_h,
+                dpi,
             );
 
-            let s3 = y + scale_dpi_px(86, dpi);
+            let s3 = y + scale_dpi_px(119, dpi);
+            mv(ctrls.lbl_idle_mins, ix, s3 + lbl_dy, lbl_col, lbl_h);
+            edits[10] = position_padded_edit_control(
+                ctrls.edt_idle_mins,
+                cx,
+                s3,
+                scale_dpi_px(88, dpi),
+                ctrl_h,
+                dpi,
+            );
             mv(
                 ctrls.chk_startup,
-                ix + scale_dpi_px(114, dpi),
-                s3,
-                scale_dpi_px(280, dpi),
-                row_h,
+                cx + scale_dpi_px(196, dpi),
+                s3 + scale_dpi_px(3, dpi),
+                scale_dpi_px(360, dpi),
+                chk_h,
             );
 
-            // Footer:
-            y += g4_h + scale_dpi_px(8, dpi);
-            mv(ctrls.lbl_validation, m, y, w, scale_dpi_px(20, dpi));
+            // Footer Bar (inline validation status on the left + Save / Apply / Cancel CTAs on the right):
+            y += g4_h + scale_dpi_px(12, dpi);
+            let btn_h = scale_dpi_px(34, dpi);
+            let save_w = scale_dpi_px(108, dpi);
+            let apply_w = scale_dpi_px(100, dpi);
+            let cancel_w = scale_dpi_px(96, dpi);
+            let btn_gap = scale_dpi_px(8, dpi);
+            let btns_total_w = save_w + apply_w + cancel_w + btn_gap * 2;
 
-            y += scale_dpi_px(26, dpi);
-            let btn_w = scale_dpi_px(98, dpi);
-            let btn_h = scale_dpi_px(30, dpi);
             mv(
-                ctrls.btn_ok,
-                m + w - btn_w * 3 - scale_dpi_px(16, dpi),
-                y,
-                btn_w,
-                btn_h,
+                ctrls.lbl_validation,
+                m + scale_dpi_px(2, dpi),
+                y + scale_dpi_px(7, dpi),
+                (w - btns_total_w - scale_dpi_px(16, dpi)).max(120),
+                scale_dpi_px(20, dpi),
             );
+
+            let right_edge = m + w;
+            mv(ctrls.btn_ok, right_edge - btns_total_w, y, save_w, btn_h);
             mv(
                 ctrls.btn_apply,
-                m + w - btn_w * 2 - scale_dpi_px(8, dpi),
+                right_edge - apply_w - cancel_w - btn_gap,
                 y,
-                btn_w,
+                apply_w,
                 btn_h,
             );
-            mv(ctrls.btn_cancel, m + w - btn_w, y, btn_w, btn_h);
+            mv(ctrls.btn_cancel, right_edge - cancel_w, y, cancel_w, btn_h);
+
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.cards = cards;
+                st.telemetry_banner.rect = banner_rc;
+                st.edit_boxes = edits;
+            }
+            let _ = InvalidateRect(Some(hwnd), None, true);
         }
     }
 
@@ -1316,8 +1314,10 @@ impl SettingsWindowUserData {
                 if should_write(d.output_preset) {
                     let preset_idx = match cfg.output_preset {
                         OutputPreset::Native => 0,
-                        OutputPreset::Fit1080p => 1,
-                        OutputPreset::Fit720p => 2,
+                        OutputPreset::Uhd2160p => 1,
+                        OutputPreset::Qhd1440p => 2,
+                        OutputPreset::Fhd1080p | OutputPreset::Fit1080p => 3,
+                        OutputPreset::Hd720p | OutputPreset::Fit720p => 4,
                     };
                     let _ = SendMessageW(
                         ctrls.cmb_preset,
@@ -1445,6 +1445,9 @@ impl SettingsWindowUserData {
                 if should_write(d.full_hotkey) {
                     set_ctrl_text(ctrls.edt_full_hk, &cfg.full_hotkey);
                 }
+                if should_write(d.record_hotkey) {
+                    set_ctrl_text(ctrls.edt_record_hk, &cfg.record_hotkey);
+                }
                 if should_write(d.mic_mute_hotkey) {
                     set_ctrl_text(ctrls.edt_mic_hk, &cfg.mic_mute_hotkey);
                 }
@@ -1503,8 +1506,10 @@ impl SettingsWindowUserData {
             )
             .0;
             draft.output_preset = match preset_sel {
-                1 => OutputPreset::Fit1080p,
-                2 => OutputPreset::Fit720p,
+                1 => OutputPreset::Uhd2160p,
+                2 => OutputPreset::Qhd1440p,
+                3 => OutputPreset::Fhd1080p,
+                4 => OutputPreset::Hd720p,
                 _ => OutputPreset::Native,
             };
 
@@ -1523,9 +1528,9 @@ impl SettingsWindowUserData {
             let mbps: f64 = mbps_raw
                 .trim()
                 .parse()
-                .context("Video bitrate (Mbps) must be a valid number (1..=60)")?;
-            if !mbps.is_finite() || !(1.0..=60.0).contains(&mbps) {
-                bail!("Video bitrate must be between 1.0 and 60.0 Mbps");
+                .context("Video bitrate (Mbps) must be a valid number (1..=100)")?;
+            if !mbps.is_finite() || !(1.0..=100.0).contains(&mbps) {
+                bail!("Video bitrate must be between 1.0 and 100.0 Mbps");
             }
             draft.video_bitrate_bps = (mbps * 1_000_000.0).round() as u32;
             draft.capture_cursor = is_checked(ctrls.chk_cursor);
@@ -1622,6 +1627,7 @@ impl SettingsWindowUserData {
 
             draft.quick_hotkey = read_ctrl_text(ctrls.edt_quick_hk).trim().to_string();
             draft.full_hotkey = read_ctrl_text(ctrls.edt_full_hk).trim().to_string();
+            draft.record_hotkey = read_ctrl_text(ctrls.edt_record_hk).trim().to_string();
             draft.mic_mute_hotkey = read_ctrl_text(ctrls.edt_mic_hk).trim().to_string();
 
             let idle_mins: u32 = read_ctrl_text(ctrls.edt_idle_mins)
@@ -1651,7 +1657,7 @@ impl SettingsWindowUserData {
                 return;
             }
             let fresh_mem_opt = probe_system_memory().ok();
-            let (active_cfg, sys_mem, charged_bytes, ctrls) = {
+            let (parent_hwnd, active_cfg, sys_mem, charged_bytes, ctrls) = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
                     return;
                 };
@@ -1659,6 +1665,7 @@ impl SettingsWindowUserData {
                     st.sys_mem = fm;
                 }
                 (
+                    st.hwnd,
                     st.active_cfg.clone(),
                     st.sys_mem,
                     st.charged_bytes,
@@ -1671,20 +1678,51 @@ impl SettingsWindowUserData {
                     match evaluate_settings_draft(&active_cfg, &draft, sys_mem, charged_bytes) {
                         Ok(eval) => {
                             let fit_opt = eval.budget.suggested_fit_video_bps;
+                            let has_shortfall = eval.budget.shortfall_notice.is_some();
+                            let impact_clr = match eval.impact {
+                                SettingsChangeImpact::NoChanges => CLR_TEXT_SECONDARY,
+                                SettingsChangeImpact::LiveWithoutRestart => CLR_STATUS_OK,
+                                SettingsChangeImpact::RestartsCapture { .. } => CLR_ACCENT_LIGHT,
+                            };
+                            let banner_accent = if has_shortfall {
+                                CLR_STATUS_WARN
+                            } else if matches!(
+                                eval.impact,
+                                SettingsChangeImpact::LiveWithoutRestart
+                            ) {
+                                CLR_STATUS_OK
+                            } else {
+                                CLR_ACCENT
+                            };
+
+                            let mut banner_rc_to_invalidate = None;
                             if let Ok(mut st) = self.state.try_borrow_mut() {
                                 st.suggested_fit_bps = fit_opt;
+                                st.ram_has_shortfall = has_shortfall;
+                                st.impact_tone_color = impact_clr;
+                                st.validation_tone = ValidationTone::Neutral;
+                                if st.telemetry_banner.accent_color != banner_accent {
+                                    st.telemetry_banner.accent_color = banner_accent;
+                                    banner_rc_to_invalidate = Some(st.telemetry_banner.rect);
+                                }
+                            }
+                            if let Some(brc) = banner_rc_to_invalidate
+                                && !parent_hwnd.0.is_null()
+                            {
+                                let _ = InvalidateRect(Some(parent_hwnd), Some(&brc), false);
                             }
                             set_ctrl_text(ctrls.lbl_ram_estimate, &eval.ram_summary_line);
                             set_ctrl_text(ctrls.lbl_restart_impact, &eval.impact_summary_line);
                             set_ctrl_text(
                                 ctrls.lbl_validation,
-                                "Draft valid. Click Apply or OK to save.",
+                                "Draft valid — click Save or Apply.",
                             );
                             let _ = EnableWindow(ctrls.btn_fit_bitrate, fit_opt.is_some());
                         }
                         Err(e) => {
                             if let Ok(mut st) = self.state.try_borrow_mut() {
                                 st.suggested_fit_bps = None;
+                                st.validation_tone = ValidationTone::Error;
                             }
                             let _ = EnableWindow(ctrls.btn_fit_bitrate, false);
                             set_ctrl_text(ctrls.lbl_validation, &format!("Budget error: {e}"));
@@ -1694,6 +1732,7 @@ impl SettingsWindowUserData {
                 Err(e) => {
                     if let Ok(mut st) = self.state.try_borrow_mut() {
                         st.suggested_fit_bps = None;
+                        st.validation_tone = ValidationTone::Error;
                     }
                     let _ = EnableWindow(ctrls.btn_fit_bitrate, false);
                     set_ctrl_text(ctrls.lbl_validation, &format!("Check setting: {e}"));
@@ -1720,6 +1759,9 @@ impl SettingsWindowUserData {
                     self.wake.wake();
                 }
                 Err(e) => {
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.validation_tone = ValidationTone::Error;
+                    }
                     set_ctrl_text(lbl_val, &format!("Cannot apply: {e}"));
                 }
             }
@@ -1806,6 +1848,182 @@ unsafe extern "system" fn settings_wnd_proc(
         }
 
         match msg {
+            WM_ERASEBKGND => {
+                return LRESULT(1);
+            }
+            WM_PAINT => {
+                let snap_opt = ud.state.try_borrow().ok().map(|st| {
+                    (
+                        st.dpi,
+                        st.theme.font_section,
+                        st.cards,
+                        st.telemetry_banner,
+                        st.edit_boxes,
+                    )
+                });
+                if let Some((dpi, font_sec, cards, banner, edits)) = snap_opt {
+                    paint_hwnd_double_buffered(hwnd, |mem_dc, client_rc| {
+                        paint_dark_dialog_surface(
+                            mem_dc,
+                            &client_rc,
+                            dpi,
+                            font_sec,
+                            &cards,
+                            std::slice::from_ref(&banner),
+                            &edits,
+                        );
+                    });
+                    return LRESULT(0);
+                }
+            }
+            WM_LBUTTONDOWN => {
+                let edits_opt = ud.state.try_borrow().ok().map(|st| st.edit_boxes);
+                if let Some(edits) = edits_opt
+                    && focus_padded_edit_on_parent_click(&edits, lparam)
+                {
+                    return LRESULT(0);
+                }
+            }
+            WM_MEASUREITEM => {
+                let mis = lparam.0 as *mut MEASUREITEMSTRUCT;
+                if !mis.is_null() && (*mis).CtlType == ODT_COMBOBOX {
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    (*mis).itemHeight = scale_dpi_px(28, dpi) as u32;
+                    return LRESULT(1);
+                }
+            }
+            WM_DRAWITEM => {
+                let dis = lparam.0 as *const DRAWITEMSTRUCT;
+                if !dis.is_null() {
+                    let snap_opt = ud.state.try_borrow().ok().map(|st| {
+                        (
+                            st.dpi,
+                            st.theme.font_normal,
+                            st.theme.font_semibold,
+                            st.ctrls.btn_ok,
+                            st.ctrls.btn_fit_bitrate,
+                        )
+                    });
+                    if let Some((dpi, fnorm, fsemi, btn_ok, btn_fit)) = snap_opt {
+                        let d = &*dis;
+                        if d.CtlType == ODT_BUTTON {
+                            let is_primary = d.hwndItem == btn_ok;
+                            let parent_bg = if d.hwndItem == btn_fit {
+                                CLR_CARD
+                            } else {
+                                CLR_CANVAS
+                            };
+                            let font = if is_primary { fsemi } else { fnorm };
+                            draw_dark_owner_button(d, dpi, font, is_primary, parent_bg);
+                            return LRESULT(1);
+                        } else if d.CtlType == ODT_COMBOBOX {
+                            draw_dark_combobox_list_item(d, dpi, fnorm);
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
+                let brushes_opt = ud
+                    .state
+                    .try_borrow()
+                    .ok()
+                    .map(|st| (st.theme.brush_input, st.theme.brush_input_disabled));
+                if let Some((br_in, br_dis)) = brushes_opt {
+                    let enabled = IsWindowEnabled(ctrl).as_bool();
+                    return if enabled {
+                        apply_ctl_color(hdc, CLR_TEXT_PRIMARY, CLR_INPUT_BG, br_in)
+                    } else {
+                        apply_ctl_color(hdc, CLR_TEXT_DISABLED, CLR_INPUT_DISABLED, br_dis)
+                    };
+                }
+            }
+            WM_CTLCOLORLISTBOX => {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                if let Ok(st) = ud.state.try_borrow() {
+                    let br = st.theme.brush_dropdown;
+                    drop(st);
+                    return apply_ctl_color(hdc, CLR_TEXT_PRIMARY, CLR_DROPDOWN_BG, br);
+                }
+            }
+            WM_CTLCOLORBTN => {
+                if let Ok(st) = ud.state.try_borrow() {
+                    return LRESULT(st.theme.brush_card.0 as isize);
+                }
+            }
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+                let ctrl = HWND(lparam.0 as *mut core::ffi::c_void);
+                let snap_opt = ud.state.try_borrow().ok().map(|st| {
+                    let is_edit = st.edit_boxes.iter().any(|eb| eb.hwnd == ctrl);
+                    (
+                        is_edit,
+                        st.ctrls,
+                        st.ram_has_shortfall,
+                        st.impact_tone_color,
+                        st.validation_tone,
+                        st.theme.brush_canvas,
+                        st.theme.brush_card,
+                        st.theme.brush_input,
+                        st.theme.brush_input_disabled,
+                    )
+                });
+                if let Some((
+                    is_edit,
+                    ctrls,
+                    shortfall,
+                    impact_clr,
+                    val_tone,
+                    br_canvas,
+                    br_card,
+                    br_input,
+                    br_input_dis,
+                )) = snap_opt
+                {
+                    if is_edit {
+                        return apply_ctl_color(
+                            hdc,
+                            CLR_TEXT_DISABLED,
+                            CLR_INPUT_DISABLED,
+                            br_input_dis,
+                        );
+                    }
+                    if ctrl == ctrls.lbl_ram_estimate {
+                        let fg = if shortfall {
+                            CLR_STATUS_WARN
+                        } else {
+                            CLR_TEXT_PRIMARY
+                        };
+                        return apply_ctl_color(hdc, fg, CLR_INPUT_BG, br_input);
+                    }
+                    if ctrl == ctrls.lbl_restart_impact {
+                        return apply_ctl_color(hdc, impact_clr, CLR_INPUT_BG, br_input);
+                    }
+                    if ctrl == ctrls.lbl_validation {
+                        let fg = match val_tone {
+                            ValidationTone::Neutral => CLR_TEXT_SECONDARY,
+                            ValidationTone::Success => CLR_STATUS_OK,
+                            ValidationTone::Error => CLR_STATUS_ERR,
+                        };
+                        return apply_ctl_color(hdc, fg, CLR_CANVAS, br_canvas);
+                    }
+                    return apply_ctl_color(hdc, CLR_TEXT_SECONDARY, CLR_CARD, br_card);
+                }
+            }
+            DM_GETDEFID_MSG => {
+                let btn_ok = ud
+                    .state
+                    .try_borrow()
+                    .ok()
+                    .map(|st| st.ctrls.btn_ok)
+                    .unwrap_or_default();
+                if should_route_enter_to_default_cta(btn_ok) {
+                    return LRESULT(((DC_HASDEFID_FLAG << 16) | (IDOK.0 as usize)) as isize);
+                }
+                return LRESULT(0);
+            }
             WM_DPICHANGED => {
                 let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
                 let suggested = lparam.0 as *const RECT;
@@ -1833,7 +2051,20 @@ unsafe extern "system" fn settings_wnd_proc(
                     Err(_) => return LRESULT(0),
                 };
 
+                // Repaint closed combobox chevron & focus border immediately on popup open/close:
+                if code == 7 || code == 8 {
+                    let ctrl_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+                    if !ctrl_hwnd.0.is_null() {
+                        let _ = InvalidateRect(Some(ctrl_hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+
                 if code == CBN_SELCHANGE {
+                    let ctrl_hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
+                    if !ctrl_hwnd.0.is_null() {
+                        let _ = InvalidateRect(Some(ctrl_hwnd), None, false);
+                    }
                     if ud.suppress_notifications.get() {
                         return LRESULT(0);
                     }
@@ -1951,6 +2182,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         IDC_EDT_FULL_HK => {
                             ud.mark_dirty(|d| d.full_hotkey = true);
+                            true
+                        }
+                        IDC_EDT_RECORD_HK => {
+                            ud.mark_dirty(|d| d.record_hotkey = true);
                             true
                         }
                         IDC_EDT_MIC_HK => {
@@ -2127,7 +2362,6 @@ impl SettingsWindow {
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(settings_wnd_proc),
                     hInstance: hinstance.into(),
-                    hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut core::ffi::c_void),
                     lpszClassName: class_name,
                     ..Default::default()
                 };
@@ -2167,9 +2401,9 @@ impl SettingsWindow {
                     w!("FlashClip Settings"),
                     style,
                     120,
-                    100,
-                    630,
-                    670,
+                    90,
+                    SETTINGS_CLIENT_W_96,
+                    SETTINGS_CLIENT_H_96,
                     None,
                     None,
                     Some(hinstance.into()),
@@ -2193,14 +2427,20 @@ impl SettingsWindow {
                 };
 
                 let dpi = GetDpiForWindow(hwnd).max(96);
-                let _ = SetWindowPos(
+                let (icon_sm, icon_lg) = ud
+                    .state
+                    .try_borrow()
+                    .map(|st| (st.theme.icon_small, st.theme.icon_big))
+                    .unwrap_or_default();
+                apply_win11_dark_window_chrome(hwnd, icon_sm, icon_lg);
+                resize_window_to_client_area(
                     hwnd,
-                    None,
-                    120,
-                    100,
-                    scale_dpi_px(630, dpi),
-                    scale_dpi_px(674, dpi),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    style,
+                    WINDOW_EX_STYLE(0),
+                    SETTINGS_CLIENT_W_96,
+                    SETTINGS_CLIENT_H_96,
+                    dpi,
+                    true,
                 );
 
                 let mut child_seq = 0usize;
@@ -2230,28 +2470,24 @@ impl SettingsWindow {
                         .context("CreateWindowExW child control failed")
                     };
 
+                let lbl_style = WINDOW_STYLE(STATIC_CLEAN_STYLE);
                 let cmb_style = WS_TABSTOP
                     | WS_VSCROLL
-                    | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32);
-                let edt_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | 0x0080_0000);
+                    | WINDOW_STYLE((CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32);
+                let edt_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
                 let chk_style = WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
+                let btn_style = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
 
                 let mut ctrls = SettingsControls::default();
 
                 // 1. Capture controls (strictly ordered for clean Tab navigation):
-                ctrls.grp_capture = mk(
-                    w!("BUTTON"),
-                    w!("Capture"),
-                    WINDOW_STYLE(BS_GROUPBOX as u32),
-                    0,
-                )?;
-                ctrls.lbl_monitor = mk(w!("STATIC"), w!("Monitor Source:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_monitor = mk(w!("STATIC"), w!("Monitor Source:"), lbl_style, 0)?;
                 ctrls.cmb_monitor = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_MONITOR)?;
-                ctrls.lbl_preset = mk(w!("STATIC"), w!("Output Size:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_preset = mk(w!("STATIC"), w!("Output Size:"), lbl_style, 0)?;
                 ctrls.cmb_preset = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_PRESET)?;
-                ctrls.lbl_fps = mk(w!("STATIC"), w!("FPS:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_fps = mk(w!("STATIC"), w!("FPS:"), lbl_style, 0)?;
                 ctrls.cmb_fps = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_FPS)?;
-                ctrls.lbl_vbps = mk(w!("STATIC"), w!("Video Mbps:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_vbps = mk(w!("STATIC"), w!("Video Mbps:"), lbl_style, 0)?;
                 ctrls.edt_vbps_mbps = mk(w!("EDIT"), w!("14"), edt_style, IDC_EDT_VBPS_MBPS)?;
                 ctrls.chk_cursor = mk(
                     w!("BUTTON"),
@@ -2261,39 +2497,27 @@ impl SettingsWindow {
                 )?;
 
                 // 2. Replay & Memory controls:
-                ctrls.grp_memory = mk(
-                    w!("BUTTON"),
-                    w!("Replay & Memory Budget"),
-                    WINDOW_STYLE(BS_GROUPBOX as u32),
-                    0,
-                )?;
-                ctrls.lbl_buf_preset = mk(w!("STATIC"), w!("Replay Length:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_buf_preset = mk(w!("STATIC"), w!("Replay Length:"), lbl_style, 0)?;
                 ctrls.cmb_buf_preset = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_BUF_PRESET)?;
-                ctrls.lbl_buf_secs = mk(w!("STATIC"), w!("Seconds:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_buf_secs = mk(w!("STATIC"), w!("Seconds:"), lbl_style, 0)?;
                 ctrls.edt_buf_secs = mk(w!("EDIT"), w!("45"), edt_style, IDC_EDT_BUF_SECS)?;
-                ctrls.lbl_quick_secs = mk(w!("STATIC"), w!("Quick Cut (s):"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_quick_secs = mk(w!("STATIC"), w!("Quick Cut (s):"), lbl_style, 0)?;
                 ctrls.edt_quick_secs = mk(w!("EDIT"), w!("20"), edt_style, IDC_EDT_QUICK_SECS)?;
-                ctrls.lbl_ram_mode = mk(w!("STATIC"), w!("RAM Policy:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_ram_mode = mk(w!("STATIC"), w!("RAM Policy:"), lbl_style, 0)?;
                 ctrls.cmb_ram_mode = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_RAM_MODE)?;
-                ctrls.lbl_fixed_mib = mk(w!("STATIC"), w!("Fixed MiB:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_fixed_mib = mk(w!("STATIC"), w!("Fixed MiB:"), lbl_style, 0)?;
                 ctrls.edt_fixed_mib = mk(w!("EDIT"), w!("256"), edt_style, IDC_EDT_FIXED_MIB)?;
                 ctrls.btn_fit_bitrate = mk(
                     w!("BUTTON"),
                     w!("Fit Bitrate"),
-                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    btn_style,
                     IDC_BTN_FIT_BITRATE,
                 )?;
-                ctrls.lbl_ram_estimate = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
-                ctrls.lbl_restart_impact = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_ram_estimate = mk(w!("STATIC"), w!(""), lbl_style, 0)?;
+                ctrls.lbl_restart_impact = mk(w!("STATIC"), w!(""), lbl_style, 0)?;
 
                 // 3. Audio, Mic & Privacy controls:
-                ctrls.grp_audio = mk(
-                    w!("BUTTON"),
-                    w!("Audio, Microphone & Privacy"),
-                    WINDOW_STYLE(BS_GROUPBOX as u32),
-                    0,
-                )?;
-                ctrls.lbl_audio_mode = mk(w!("STATIC"), w!("System Audio:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_audio_mode = mk(w!("STATIC"), w!("System Audio:"), lbl_style, 0)?;
                 ctrls.cmb_audio_mode = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_AUDIO_MODE)?;
                 ctrls.chk_mic_enabled = mk(
                     w!("BUTTON"),
@@ -2307,11 +2531,11 @@ impl SettingsWindow {
                     chk_style,
                     IDC_CHK_MIC_MUTED,
                 )?;
-                ctrls.lbl_mic_device = mk(w!("STATIC"), w!("Mic Input:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_mic_device = mk(w!("STATIC"), w!("Mic Input:"), lbl_style, 0)?;
                 ctrls.cmb_mic_device = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_MIC_DEVICE)?;
-                ctrls.lbl_sys_gain = mk(w!("STATIC"), w!("System Vol (%):"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_sys_gain = mk(w!("STATIC"), w!("System Vol (%):"), lbl_style, 0)?;
                 ctrls.edt_sys_gain = mk(w!("EDIT"), w!("100"), edt_style, IDC_EDT_SYS_GAIN)?;
-                ctrls.lbl_mic_gain = mk(w!("STATIC"), w!("Mic Vol (%):"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_mic_gain = mk(w!("STATIC"), w!("Mic Vol (%):"), lbl_style, 0)?;
                 ctrls.edt_mic_gain = mk(w!("EDIT"), w!("100"), edt_style, IDC_EDT_MIC_GAIN)?;
                 ctrls.chk_play_sound = mk(
                     w!("BUTTON"),
@@ -2321,20 +2545,15 @@ impl SettingsWindow {
                 )?;
 
                 // 4. Shortcuts & System controls:
-                ctrls.grp_shortcuts = mk(
-                    w!("BUTTON"),
-                    w!("Shortcuts & System"),
-                    WINDOW_STYLE(BS_GROUPBOX as u32),
-                    0,
-                )?;
-                ctrls.lbl_quick_hk = mk(w!("STATIC"), w!("Quick Discord:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_quick_hk = mk(w!("STATIC"), w!("Quick Discord:"), lbl_style, 0)?;
                 ctrls.edt_quick_hk = mk(w!("EDIT"), w!("F8"), edt_style, IDC_EDT_QUICK_HK)?;
-                ctrls.lbl_full_hk = mk(w!("STATIC"), w!("Full Replay:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_full_hk = mk(w!("STATIC"), w!("Full Replay:"), lbl_style, 0)?;
                 ctrls.edt_full_hk = mk(w!("EDIT"), w!("Alt+F10"), edt_style, IDC_EDT_FULL_HK)?;
-                ctrls.lbl_mic_hk = mk(w!("STATIC"), w!("Mic Mute Key:"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_record_hk = mk(w!("STATIC"), w!("Record Toggle:"), lbl_style, 0)?;
+                ctrls.edt_record_hk = mk(w!("EDIT"), w!("Alt+F9"), edt_style, IDC_EDT_RECORD_HK)?;
+                ctrls.lbl_mic_hk = mk(w!("STATIC"), w!("Mic Mute Key:"), lbl_style, 0)?;
                 ctrls.edt_mic_hk = mk(w!("EDIT"), w!(""), edt_style, IDC_EDT_MIC_HK)?;
-                ctrls.lbl_idle_mins =
-                    mk(w!("STATIC"), w!("Idle Pause (min):"), WINDOW_STYLE(0), 0)?;
+                ctrls.lbl_idle_mins = mk(w!("STATIC"), w!("Idle Pause (min):"), lbl_style, 0)?;
                 ctrls.edt_idle_mins = mk(w!("EDIT"), w!("0"), edt_style, IDC_EDT_IDLE_MINS)?;
                 ctrls.chk_startup = mk(
                     w!("BUTTON"),
@@ -2344,25 +2563,51 @@ impl SettingsWindow {
                 )?;
 
                 // Footer:
-                ctrls.lbl_validation = mk(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0)?;
-                ctrls.btn_ok = mk(
-                    w!("BUTTON"),
-                    w!("OK"),
-                    WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    IDOK.0 as usize,
-                )?;
-                ctrls.btn_apply = mk(
-                    w!("BUTTON"),
-                    w!("Apply"),
-                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                    IDC_BTN_APPLY,
-                )?;
-                ctrls.btn_cancel = mk(
-                    w!("BUTTON"),
-                    w!("Cancel"),
-                    WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                    IDCANCEL.0 as usize,
-                )?;
+                ctrls.lbl_validation = mk(w!("STATIC"), w!(""), lbl_style, 0)?;
+                ctrls.btn_ok = mk(w!("BUTTON"), w!("Save"), btn_style, IDOK.0 as usize)?;
+                ctrls.btn_apply = mk(w!("BUTTON"), w!("Apply"), btn_style, IDC_BTN_APPLY)?;
+                ctrls.btn_cancel = mk(w!("BUTTON"), w!("Cancel"), btn_style, IDCANCEL.0 as usize)?;
+
+                // Attach custom Windows 11 dark-mode subclasses (freed deterministically on WM_NCDESTROY):
+                for cmb in [
+                    ctrls.cmb_monitor,
+                    ctrls.cmb_preset,
+                    ctrls.cmb_fps,
+                    ctrls.cmb_buf_preset,
+                    ctrls.cmb_ram_mode,
+                    ctrls.cmb_audio_mode,
+                    ctrls.cmb_mic_device,
+                ] {
+                    install_dark_combobox_subclass(cmb, CLR_CARD);
+                }
+                for edt in [
+                    ctrls.edt_vbps_mbps,
+                    ctrls.edt_buf_secs,
+                    ctrls.edt_quick_secs,
+                    ctrls.edt_fixed_mib,
+                    ctrls.edt_sys_gain,
+                    ctrls.edt_mic_gain,
+                    ctrls.edt_quick_hk,
+                    ctrls.edt_full_hk,
+                    ctrls.edt_record_hk,
+                    ctrls.edt_mic_hk,
+                    ctrls.edt_idle_mins,
+                ] {
+                    install_dark_edit_subclass(edt);
+                }
+                for chk in [
+                    ctrls.chk_cursor,
+                    ctrls.chk_mic_enabled,
+                    ctrls.chk_mic_muted,
+                    ctrls.chk_play_sound,
+                    ctrls.chk_startup,
+                ] {
+                    install_dark_checkbox_subclass(chk, CLR_CARD);
+                }
+                install_dark_button_subclass(ctrls.btn_fit_bitrate, false, CLR_CARD);
+                install_dark_button_subclass(ctrls.btn_ok, true, CLR_CANVAS);
+                install_dark_button_subclass(ctrls.btn_apply, false, CLR_CANVAS);
+                install_dark_button_subclass(ctrls.btn_cancel, false, CLR_CANVAS);
 
                 {
                     let _sup = SuppressNotificationsGuard::enter(&ud.suppress_notifications);
@@ -2371,8 +2616,10 @@ impl SettingsWindow {
                     }
                     for p in [
                         "Native Display Resolution",
-                        "Fit 1080p (1920×1080)",
-                        "Fit 720p (1280×720)",
+                        "4K (2160p — 3840×2160)",
+                        "2K (1440p — 2560×1440)",
+                        "1080p (1920×1080)",
+                        "720p (1280×720)",
                     ] {
                         add_combo_item(ctrls.cmb_preset, p);
                     }
@@ -2532,6 +2779,11 @@ impl SettingsWindow {
                 };
                 if let Some(new_active) = accepted_cfg {
                     ud.write_config_to_controls(new_active, None);
+                    if let Ok(mut st) = ud.state.try_borrow_mut() {
+                        st.validation_tone = ValidationTone::Success;
+                    }
+                } else if let Ok(mut st) = ud.state.try_borrow_mut() {
+                    st.validation_tone = ValidationTone::Error;
                 }
                 set_ctrl_text(lbl_val, status_msg);
             }

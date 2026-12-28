@@ -587,7 +587,11 @@ pub fn resolve_display_from_candidates(
     }
 }
 
-/// Computes even-dimension output size for `Native`, `Fit1080p`, or `Fit720p` without upscaling or stretching.
+/// Computes aspect-ratio-preserving even-dimension `(width, height)` for `OutputPreset`:
+/// - `Native`: exact even-aligned source monitor resolution.
+/// - `Uhd2160p` (`3840×2160`), `Qhd1440p` (`2560×1440`), `Fhd1080p` (`1920×1080`), `Hd720p` (`1280×720`):
+///   scales cleanly BOTH down and up into the target bounding box while preserving source aspect ratio (zero distortion, zero black bars).
+/// - Legacy `Fit1080p` / `Fit720p`: downscale-only fit (never upscales smaller displays).
 pub fn compute_output_dimensions(
     src_width: u32,
     src_height: u32,
@@ -599,10 +603,14 @@ pub fn compute_output_dimensions(
         bail!("Unsupported source capture dimensions: {src_width}x{src_height}");
     }
 
-    let (box_long, box_short) = match preset {
+    let (box_long, box_short, allow_upscale) = match preset {
         OutputPreset::Native => return Ok((clean_w, clean_h)),
-        OutputPreset::Fit1080p => (1920.0_f64, 1080.0_f64),
-        OutputPreset::Fit720p => (1280.0_f64, 720.0_f64),
+        OutputPreset::Uhd2160p => (3840_u32, 2160_u32, true),
+        OutputPreset::Qhd1440p => (2560_u32, 1440_u32, true),
+        OutputPreset::Fhd1080p => (1920_u32, 1080_u32, true),
+        OutputPreset::Hd720p => (1280_u32, 720_u32, true),
+        OutputPreset::Fit1080p => (1920_u32, 1080_u32, false),
+        OutputPreset::Fit720p => (1280_u32, 720_u32, false),
     };
 
     // Orient bounding box for landscape vs portrait monitors:
@@ -612,17 +620,20 @@ pub fn compute_output_dimensions(
         (box_long, box_short)
     };
 
-    let scale = (1.0_f64)
-        .min(box_w / (clean_w as f64))
-        .min(box_h / (clean_h as f64));
+    let raw_scale = ((box_w as f64) / (clean_w as f64)).min((box_h as f64) / (clean_h as f64));
+    let scale = if allow_upscale {
+        raw_scale
+    } else {
+        raw_scale.min(1.0_f64)
+    };
 
-    if scale >= 0.999_999 {
+    if (scale - 1.0_f64).abs() < 1e-6 {
         return Ok((clean_w, clean_h));
     }
 
-    // Round both scaled dimensions down to even integers (`& !1`), ensuring >= 64 px.
-    let out_w = ((((clean_w as f64) * scale).floor() as u32) & !1).max(64);
-    let out_h = ((((clean_h as f64) * scale).floor() as u32) & !1).max(64);
+    // Round scaled dimensions to nearest pixel, clamp strictly inside `(box_w, box_h)`, and align to even integers (`& !1`).
+    let out_w = ((((clean_w as f64) * scale).round() as u32).min(box_w) & !1).max(64);
+    let out_h = ((((clean_h as f64) * scale).round() as u32).min(box_h) & !1).max(64);
     Ok((out_w, out_h))
 }
 

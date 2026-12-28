@@ -472,6 +472,14 @@ impl ReplayRingBuffer {
         &self.current_game_name
     }
 
+    pub fn video_config(&self) -> Option<&VideoCodecConfig> {
+        self.video_config.as_ref()
+    }
+
+    pub fn audio_config(&self) -> Option<&AudioCodecConfig> {
+        self.audio_config.as_ref()
+    }
+
     /// Starts a fresh isolated epoch: purges unsaved live blocks (any detached snapshot keeps its own `Arc` leases)
     /// and requires a fresh IDR + immutable headers before admitting packets.
     pub fn start_new_epoch(

@@ -313,12 +313,12 @@ pub fn suggest_fit_video_bitrate_bps(
     }
 
     let raw_video_bps = total_effective_bps - overhead_bps;
-    // Round down to clean 500_000 bps (0.5 Mb/s) increment, requiring >= 2.0 Mb/s for live master quality.
+    // Round down to clean 500_000 bps (0.5 Mb/s) increment, requiring >= 2.0 Mb/s and <= MAX_VIDEO_BITRATE_BPS.
     let stepped = (raw_video_bps / 500_000) * 500_000;
-    if stepped < 2_000_000 || stepped > (u32::MAX as u128) {
+    if stepped < 2_000_000 {
         None
     } else {
-        Some(stepped as u32)
+        Some((stepped.min(crate::config::MAX_VIDEO_BITRATE_BPS as u128)) as u32)
     }
 }
 

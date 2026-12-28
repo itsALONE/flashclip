@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0] — 2026-12-28
+
+- **Windows 11 Dark Mode UI Redesign (`src/ui_theme.rs`, `src/settings.rs`, `src/trim.rs`, `src/tray.rs`):**
+  - Redesigned `FlashClip Settings`, `Clip Trimmer`, and native system tray popup menus with a cohesive high-contrast Windows 11 dark palette (`#111318` canvas, `#1A1D24` rounded section cards, `#14171D` inputs/dropdowns with `#3B82F6` focus rings, dark `uxtheme` scrollbars/popups, and `DWMWA_USE_IMMERSIVE_DARK_MODE` + `DWMWCP_ROUND` window chrome).
+  - Embedded procedural 4x4-supersampled dark app icons and status-colored tray squircle badges, fixed `&` accelerator escaping across card headers and Win32 tray labels, removed duplicate monitor dimensions in tray status text, and expanded Per-Monitor DPI v2 layouts so long monitor/policy strings never truncate.
+- **On-Demand Direct-to-Disk Manual Recording (`src/recorder.rs`, `src/lib.rs`, `src/control_window.rs`, `src/main.rs`):**
+  - Added start/stop manual MP4 recording (`Alt+F9` configurable `record_hotkey` + Tray `Start Recording` / `● Stop Recording (MM:SS)`) tapping already-encoded H.264/AAC packets from the single live GPU pipeline with zero extra encoder load and flat RAM usage.
+  - Gated recording start on the next IDR keyframe with 0-rebased monotonic timestamps, atomic `.partial.mp4` -> `FlashClip_Rec_YYYYMMDD_HHMMSS.mp4` publishing, reserved non-blocking control-command headroom, crimson recording tray badge, parallel `F8` / `Alt+F10` Instant Replay saves, and strict privacy/epoch segment rolling (`ExcludeDiscord`, `GameOnly`, `VideoOnly`, `mic_muted`, `SessionLocked`, `Manual Pause`).
+- **Explicit 4K / 2K / 1080p / 720p Presets, 120 FPS & 100 Mbps Ceiling (`src/config.rs`, `src/display.rs`, `src/encoder.rs`, `src/budget.rs`):**
+  - Added explicit `4K (2160p — 3840×2160)`, `2K (1440p — 2560×1440)`, `1080p (1920×1080)`, `720p (1280×720)`, and `Native Display Resolution` presets with aspect-ratio-preserving even-dimension GPU upscaling and downscaling (retaining backwards compatibility with legacy `fit_1080p` / `fit_720p`).
+  - Added `30 / 60 / 120 FPS` selection with graceful hardware encoder FPS fallback (`120 -> 60 -> 30`), automatic H.264 Level `4.2..=5.2` + vendor auto-level MFT negotiation (`4 MiB` output buffer sizing for 4K), and raised the video bitrate ceiling to `100 Mbps`.
+  - Added integration and regression coverage in `tests/recording_and_4k.rs` and `tests/phase2_regressions.rs`.
+
 ## [0.2.1] — 2026-12-28
 
 - Fixed intermittent `0xC00D3E85` (`MF_E_SHUTDOWN`) failures during clip trimming and `F8` quick-clip export when the video stream finishes before the audio stream (`src/transcoder.rs`).

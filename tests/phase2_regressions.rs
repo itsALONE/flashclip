@@ -440,6 +440,8 @@ fn test_settings_dpi_window_lifecycle_benign_apply_no_idr_drop_and_mic_privacy_r
         let base_cfg = FlashClipConfig {
             quick_hotkey: "Ctrl+Alt+F7".to_string(),
             full_hotkey: "Ctrl+Alt+F8".to_string(),
+            full_alias_hotkey: String::new(),
+            record_hotkey: String::new(),
             ..Default::default()
         };
         let (mut bindings, warns) = HotkeyBindings::register_initial(win_a.hwnd(), &base_cfg);
@@ -7882,4 +7884,108 @@ fn deferred_manual_refresh_cannot_retry_an_exhausted_epoch() {
     refresh = DeferredDisplayRefresh::Manual(now);
     let recoverable = RuntimePhase::Faulted("Encoder error".into());
     assert_eq!(refresh.take_due(now, &recoverable), Some(true));
+}
+
+#[test]
+fn test_win11_dark_ui_theme_painting_icon_generation_and_zero_subclass_leak() {
+    use flashclip::ui_theme::{
+        create_flashclip_app_hicon, enable_win11_dark_app_and_menus, live_ui_subclass_state_count,
+        render_flashclip_squircle_rgba,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, HGDIOBJ,
+        RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, SelectObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetClientRect, WM_PRINTCLIENT};
+
+    let _serial = P2_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    enable_win11_dark_app_and_menus();
+
+    // 1. Verify 4x-supersampled app & tray squircle RGBA generation + native HICON lifecycle:
+    let app_rgba = render_flashclip_squircle_rgba(32, [0x3B, 0x82, 0xF6], true);
+    assert_eq!(app_rgba.len(), 32 * 32 * 4);
+    assert_eq!(app_rgba[3], 0, "Outer corner pixel must be transparent");
+    let center_idx = (16 * 32 + 16) * 4;
+    assert_eq!(app_rgba[center_idx + 3], 255, "Center glyph must be opaque");
+
+    unsafe {
+        let hicon = create_flashclip_app_hicon(32);
+        assert!(!hicon.is_invalid() && !hicon.0.is_null());
+        DestroyIcon(hicon).unwrap();
+    }
+
+    // 2. Verify SettingsWindow & TrimWindow dark subclass allocations, painting, and zero leaks:
+    let subclass_before = live_ui_subclass_state_count();
+    let settings_ud_before = live_settings_userdata_count();
+    let trim_ud_before = live_trim_userdata_count();
+
+    let (cw_tx, _cw_rx) = bounded(16);
+    let cw = ControlWindow::create(cw_tx).unwrap();
+    let wake = cw.wake_handle();
+
+    let cfg = FlashClipConfig::default();
+    let (set_tx, _set_rx) = bounded::<SettingsUiEvent>(16);
+    let sw = SettingsWindow::open(&cfg, &[], &[], 0, set_tx, wake, false).unwrap();
+    assert!(
+        live_ui_subclass_state_count() >= subclass_before + 25,
+        "Expected all interactive Settings controls to be dark-subclassed"
+    );
+
+    let empty_dir = std::env::temp_dir().join(format!("fc_dark_ui_{}", std::process::id()));
+    let _ = fs::create_dir_all(&empty_dir);
+    let (trim_tx, _trim_rx) = bounded::<TrimUiEvent>(16);
+    let tw = TrimWindow::open(empty_dir.clone(), None, trim_tx, wake, false).unwrap();
+    assert!(
+        live_ui_subclass_state_count() >= subclass_before + 39,
+        "Expected all interactive Settings + Trimmer controls to be dark-subclassed"
+    );
+
+    // Exercise off-screen rendering & client geometry checks on both windows:
+    unsafe {
+        let mut s_rc = RECT::default();
+        GetClientRect(sw.hwnd(), &mut s_rc).unwrap();
+        assert!(
+            (s_rc.right - s_rc.left) >= 740 && (s_rc.bottom - s_rc.top) >= 720,
+            "SettingsWindow client area too cramped: {:?}",
+            s_rc
+        );
+
+        let mut t_rc = RECT::default();
+        GetClientRect(tw.hwnd(), &mut t_rc).unwrap();
+        assert!(
+            (t_rc.right - t_rc.left) >= 640 && (t_rc.bottom - t_rc.top) >= 480,
+            "TrimWindow client area too cramped: {:?}",
+            t_rc
+        );
+
+        let mem_dc = CreateCompatibleDC(None);
+        let mem_bmp = CreateCompatibleBitmap(mem_dc, 1200, 1200);
+        let old = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+        for w in [sw.hwnd(), tw.hwnd()] {
+            let _ = RedrawWindow(
+                Some(w),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+            let _ = SendMessageW(
+                w,
+                WM_PRINTCLIENT,
+                Some(WPARAM(mem_dc.0 as usize)),
+                Some(LPARAM(0x0000_0014 /* PRF_CLIENT | PRF_CHILDREN */)),
+            );
+        }
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+        let _ = DeleteDC(mem_dc);
+    }
+
+    drop(tw);
+    drop(sw);
+    assert_eq!(live_ui_subclass_state_count(), subclass_before);
+    assert_eq!(live_settings_userdata_count(), settings_ud_before);
+    assert_eq!(live_trim_userdata_count(), trim_ud_before);
+
+    let _ = fs::remove_dir_all(&empty_dir);
+    drop(cw);
 }

@@ -10,6 +10,7 @@ pub mod display;
 pub mod encoder;
 pub mod mixer;
 pub mod muxer;
+pub mod recorder;
 pub mod ring_buffer;
 pub mod runtime;
 pub mod save;
@@ -19,6 +20,7 @@ pub mod timeline;
 pub mod transcoder;
 pub mod tray;
 pub mod trim;
+pub mod ui_theme;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,10 +51,11 @@ use crate::config::{AudioMode, FlashClipConfig, MonitorMode};
 use crate::control_window::UiWakeHandle;
 use crate::display::{
     ActiveGameTracker, DisplayCandidate, DisplayResolution, EligibleGameWindow, GameIdentity,
-    MonitorSpec, display_topology_matches, enumerate_displays, is_exe_eligible_for_policy,
-    resolve_display_from_candidates,
+    MonitorSpec, compute_output_dimensions, display_topology_matches, enumerate_displays,
+    is_exe_eligible_for_policy, resolve_display_from_candidates,
 };
 use crate::encoder::HardwareH264Encoder;
+use crate::recorder::{ManualRecorderWorker, RecorderWorkerCmd};
 use crate::ring_buffer::{HNS_PER_SEC, ReplayRingBuffer, ReplaySnapshot};
 use crate::runtime::{
     AppMfGuard, CancelledJobTracker, ComThreadGuard, EffectiveAudioRoute, EffectiveMicStatus,
@@ -512,6 +515,8 @@ struct LivePipeline {
     bound_game: Option<GameIdentity>,
     capturer: GpuScreenCapturer,
     video_encoder: HardwareH264Encoder,
+    effective_fps: u32,
+    fps_clamp_notice: Option<String>,
     timeline: EpochTimeline,
     has_received_idr: bool,
     origin_sent_to_audio: bool,
@@ -3240,6 +3245,11 @@ fn run_supervisor_loop(
     let mut audio_ctrl =
         AudioCaptureController::spawn_with_wake(audio_pkt_tx, cmd_wake_event.clone());
     let mut save_worker = SaveWorker::spawn(ui_tx.clone(), wake);
+    let mut manual_recorder = ManualRecorderWorker::spawn(ui_tx.clone(), wake);
+    let mut recording_wanted = false;
+    let mut recording_session_announced = false;
+    let mut recorder_bound_epoch: u64 = 0;
+    let mut recorder_sent_audio_format = false;
 
     let waitable_timer = create_high_res_timer();
 
@@ -3269,6 +3279,15 @@ fn run_supervisor_loop(
         // 1. Drain supervisor commands strictly in FIFO order so `ApplyConfig` / `SessionLocked`
         // privacy transitions synchronously bump the epoch and flush pre-change audio BEFORE any subsequent `Save`!
         let mut force_rebuild = false;
+
+        // Sync if background manual recorder auto-stopped (e.g. disk headroom safety guard):
+        if recording_wanted && recorder_bound_epoch != 0 && !manual_recorder.is_active() {
+            recording_wanted = false;
+            recording_session_announced = false;
+            recorder_bound_epoch = 0;
+            recorder_sent_audio_format = false;
+            last_ui_status_push = Instant::now() - Duration::from_secs(2);
+        }
 
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -3427,6 +3446,35 @@ fn run_supervisor_loop(
                     );
                 }
                 SupervisorCmd::Pause(reason) => {
+                    // If manual direct-to-disk recording is active, flush & finalize it cleanly BEFORE
+                    // entering hard pause / lock / sleep so pre-pause footage is saved intact and zero post-pause frames record:
+                    if recording_wanted || manual_recorder.is_active() {
+                        if let Some(ref mut pipe) = pipeline_opt
+                            && let Ok(mut ready) = pipe.video_encoder.poll_ready_packets()
+                        {
+                            if let Some(tail) = pipe.video_encoder.flush_pending_tail() {
+                                ready.push(tail);
+                            }
+                            let mut keep = true;
+                            ingest_encoded_video_packets(
+                                pipe,
+                                ready,
+                                &ring_buffer,
+                                &mut current_phase,
+                                epoch_health_opt.as_mut(),
+                                Some(&manual_recorder),
+                                &mut keep,
+                            );
+                        }
+                        recording_wanted = false;
+                        recording_session_announced = false;
+                        recorder_bound_epoch = 0;
+                        recorder_sent_audio_format = false;
+                        manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
+                            play_chime: false,
+                            reason: Some("Recording saved & stopped on pause".to_string()),
+                        });
+                    }
                     // Privacy rule (UPGRADE_PLAN.md §2.2 line 97): lock, suspend, AND manual privacy pause
                     // immediately close capture resources, bump epoch + `privacy_revision`, cancel active exports,
                     // and purge buffered private RAM history — while processing all drained `EncoderFailed` events!
@@ -3635,6 +3683,74 @@ fn run_supervisor_loop(
                 SupervisorCmd::CancelJob { job_id } => {
                     save_worker.request_cancel_job(job_id);
                 }
+                SupervisorCmd::ToggleRecording | SupervisorCmd::SetRecording(_) => {
+                    let target_on = match cmd {
+                        SupervisorCmd::ToggleRecording => !recording_wanted,
+                        SupervisorCmd::SetRecording(v) => v,
+                        _ => unreachable!(),
+                    };
+                    if target_on {
+                        let hard_paused =
+                            manual_paused || session_locked || system_suspended || idle_paused;
+                        if hard_paused || matches!(current_phase, RuntimePhase::Faulted(_)) {
+                            let _ = ui_tx.try_send(UiEvent::RecordingRejected {
+                                reason: "Cannot start recording while capture is paused or faulted"
+                                    .to_string(),
+                            });
+                            if let Some(ref w) = wake {
+                                w.wake();
+                            }
+                        } else if !recording_wanted {
+                            recording_wanted = true;
+                            recording_session_announced = false;
+                            recorder_bound_epoch = 0;
+                            recorder_sent_audio_format = false;
+                            if let Some(ref mut pipe) = pipeline_opt {
+                                arm_manual_recorder_for_epoch(
+                                    pipe,
+                                    &cfg,
+                                    &ring_buffer,
+                                    &effective_audio_route,
+                                    &manual_recorder,
+                                    &mut recorder_bound_epoch,
+                                    &mut recorder_sent_audio_format,
+                                    true,
+                                );
+                                recording_session_announced = true;
+                            }
+                            last_ui_status_push = Instant::now() - Duration::from_secs(2);
+                        }
+                    } else if recording_wanted || manual_recorder.is_active() {
+                        if let Some(ref mut pipe) = pipeline_opt
+                            && let Ok(mut ready) = pipe.video_encoder.poll_ready_packets()
+                        {
+                            if let Some(tail) = pipe.video_encoder.flush_pending_tail() {
+                                ready.push(tail);
+                            }
+                            let mut keep = true;
+                            ingest_encoded_video_packets(
+                                pipe,
+                                ready,
+                                &ring_buffer,
+                                &mut current_phase,
+                                epoch_health_opt.as_mut(),
+                                Some(&manual_recorder),
+                                &mut keep,
+                            );
+                        }
+                        recording_wanted = false;
+                        recording_session_announced = false;
+                        recorder_bound_epoch = 0;
+                        recorder_sent_audio_format = false;
+                        let allow_chime =
+                            cfg.play_sound && !effective_audio_route.would_capture_own_chime();
+                        manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
+                            play_chime: allow_chime,
+                            reason: None,
+                        });
+                        last_ui_status_push = Instant::now() - Duration::from_secs(2);
+                    }
+                }
                 SupervisorCmd::SubmitTrim {
                     job_id,
                     source_path,
@@ -3722,17 +3838,25 @@ fn run_supervisor_loop(
                         continue;
                     }
 
-                    // Flush the 1-frame duration-resolver tail packet into the ring so the very latest frame is included:
+                    // Flush the 1-frame duration-resolver tail packet into BOTH the ring and any active manual recording:
                     if let Some(ref mut pipe) = pipeline_opt
-                        && let Ok(ready) = pipe.video_encoder.poll_ready_packets()
+                        && let Ok(mut ready) = pipe.video_encoder.poll_ready_packets()
                     {
-                        let mut rb = ring_buffer.lock();
-                        for pkt in ready {
-                            rb.push_video_packet_epoch(pipe.epoch, pkt);
-                        }
                         if let Some(tail_pkt) = pipe.video_encoder.flush_pending_tail() {
-                            rb.push_video_packet_epoch(pipe.epoch, tail_pkt);
+                            ready.push(tail_pkt);
                         }
+                        let rec_tap = (recording_wanted && recorder_bound_epoch == pipe.epoch)
+                            .then_some(&manual_recorder);
+                        let mut keep = true;
+                        ingest_encoded_video_packets(
+                            pipe,
+                            ready,
+                            &ring_buffer,
+                            &mut current_phase,
+                            epoch_health_opt.as_mut(),
+                            rec_tap,
+                            &mut keep,
+                        );
                     }
 
                     let pressed_rel_pts = pipeline_opt
@@ -3900,16 +4024,45 @@ fn run_supervisor_loop(
             force_rebuild = true;
         }
 
+        // Propagate newly resolved audio format (or muted no-track audio state) to an active manual recording segment:
+        if recording_wanted && recorder_bound_epoch == epoch && !recorder_sent_audio_format {
+            let live_acfg = ring_buffer.lock().audio_config().cloned();
+            if let Some(acfg) = live_acfg {
+                manual_recorder.send(RecorderWorkerCmd::UpdateAudioFormat {
+                    epoch,
+                    audio_cfg: Some(acfg),
+                });
+                recorder_sent_audio_format = true;
+            } else if !cfg.audio_mode.has_audio()
+                || !effective_audio_route.requires_live_aac_packets_for_health()
+            {
+                manual_recorder.send(RecorderWorkerCmd::UpdateAudioFormat {
+                    epoch,
+                    audio_cfg: None,
+                });
+                recorder_sent_audio_format = true;
+            }
+        }
+
         // 3b. Drain compressed AAC data packets from the bounded packet queue (filtering strictly by active `epoch` and never ingesting while `Faulted`):
         while let Ok(pkt_msg) = audio_pkt_rx.try_recv() {
-            if !matches!(current_phase, RuntimePhase::Faulted(_))
-                && pkt_msg.epoch == epoch
-                && ring_buffer
+            if !matches!(current_phase, RuntimePhase::Faulted(_)) && pkt_msg.epoch == epoch {
+                let in_focus_grace = pipeline_opt
+                    .as_ref()
+                    .is_some_and(|p| p.focus_grace_started.is_some());
+                if recording_wanted && recorder_bound_epoch == pkt_msg.epoch && !in_focus_grace {
+                    manual_recorder.send(RecorderWorkerCmd::AudioPacket {
+                        epoch: pkt_msg.epoch,
+                        packet: pkt_msg.packet.clone(),
+                    });
+                }
+                if ring_buffer
                     .lock()
                     .push_audio_packet_epoch(pkt_msg.epoch, pkt_msg.packet)
-                && let Some(ref mut h) = epoch_health_opt
-            {
-                h.on_audio_packet(pkt_msg.epoch, Instant::now());
+                    && let Some(ref mut h) = epoch_health_opt
+                {
+                    h.on_audio_packet(pkt_msg.epoch, Instant::now());
+                }
             }
         }
 
@@ -4022,6 +4175,16 @@ fn run_supervisor_loop(
                     eligible_game_active,
                 ) {
                     IdleTransition::EnterIdlePause => {
+                        if recording_wanted || manual_recorder.is_active() {
+                            recording_wanted = false;
+                            recording_session_announced = false;
+                            recorder_bound_epoch = 0;
+                            recorder_sent_audio_format = false;
+                            manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
+                                play_chime: false,
+                                reason: Some("Recording saved & stopped on idle pause".to_string()),
+                            });
+                        }
                         idle_paused = true;
                         frozen_unfocused_game = None;
                         let departing_ep = pipeline_opt.as_ref().map(|p| p.epoch).unwrap_or(epoch);
@@ -4293,6 +4456,20 @@ fn run_supervisor_loop(
                                     },
                                 });
                                 pipe.request_immediate_idr();
+                                if recording_wanted {
+                                    let announce_first = !recording_session_announced;
+                                    arm_manual_recorder_for_epoch(
+                                        &mut pipe,
+                                        &cfg,
+                                        &ring_buffer,
+                                        &effective_audio_route,
+                                        &manual_recorder,
+                                        &mut recorder_bound_epoch,
+                                        &mut recorder_sent_audio_format,
+                                        announce_first,
+                                    );
+                                    recording_session_announced = true;
+                                }
                                 current_phase = RuntimePhase::Warming;
                                 // Do NOT reset `recovery_attempt = 0` yet! `EpochHealthGate` resets `recovery_attempt`
                                 // only after BOTH video IDR and expected audio/AAC health survive `EPOCH_HEALTH_STABILITY_WINDOW`!
@@ -4322,32 +4499,42 @@ fn run_supervisor_loop(
         // 7. Drive active 60 FPS GPU capture tick & Active Game focus rules:
         let mut next_wait_ms: u32 = 50;
 
-        if matches!(current_phase, RuntimePhase::Faulted(_))
-            && let Some(stale_pipe) = pipeline_opt.take()
-        {
-            let departing_ep = stale_pipe.epoch;
-            stale_pipe.retire();
-            epoch_health_opt = None;
-            let _ = retire_departing_audio_epoch_for_rebuild(
-                departing_ep,
-                &audio_ctrl,
-                &mut retiring_audio_tracker,
-                &mut epoch,
-                &mut active_privacy_revision,
-                &privacy_gate,
-                &mut epoch_health_opt,
-                &mut effective_audio_route,
-                &mut effective_mic_status,
-                &mut recovery_attempt,
-                &mut retry_after,
-                &mut current_phase,
-                &mut last_error,
-                &ring_buffer,
-                &audio_pkt_rx,
-                &ui_tx,
-                wake.as_ref(),
-                Duration::from_millis(250),
-            );
+        if matches!(current_phase, RuntimePhase::Faulted(_)) {
+            if recording_wanted || manual_recorder.is_active() {
+                recording_wanted = false;
+                recording_session_announced = false;
+                recorder_bound_epoch = 0;
+                recorder_sent_audio_format = false;
+                manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
+                    play_chime: false,
+                    reason: Some("Recording saved & stopped due to capture fault".to_string()),
+                });
+            }
+            if let Some(stale_pipe) = pipeline_opt.take() {
+                let departing_ep = stale_pipe.epoch;
+                stale_pipe.retire();
+                epoch_health_opt = None;
+                let _ = retire_departing_audio_epoch_for_rebuild(
+                    departing_ep,
+                    &audio_ctrl,
+                    &mut retiring_audio_tracker,
+                    &mut epoch,
+                    &mut active_privacy_revision,
+                    &privacy_gate,
+                    &mut epoch_health_opt,
+                    &mut effective_audio_route,
+                    &mut effective_mic_status,
+                    &mut recovery_attempt,
+                    &mut retry_after,
+                    &mut current_phase,
+                    &mut last_error,
+                    &ring_buffer,
+                    &audio_pkt_rx,
+                    &ui_tx,
+                    wake.as_ref(),
+                    Duration::from_millis(250),
+                );
+            }
         }
 
         if let Some(mut pipe) = pipeline_opt.take() {
@@ -4360,6 +4547,19 @@ fn run_supervisor_loop(
                     if let Some((grace_start, _)) = pipe.focus_grace_started {
                         if grace_start.elapsed() >= ACTIVE_GAME_GRACE_DURATION {
                             // 2-second grace expired: close GPU & audio capture resources while PRESERVING frozen gameplay history in RAM!
+                            if recording_wanted || manual_recorder.is_active() {
+                                recording_wanted = false;
+                                recording_session_announced = false;
+                                recorder_bound_epoch = 0;
+                                recorder_sent_audio_format = false;
+                                manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
+                                    play_chime: false,
+                                    reason: Some(
+                                        "Recording saved & stopped (active game unfocused)"
+                                            .to_string(),
+                                    ),
+                                });
+                            }
                             let saved_game_label =
                                 ring_buffer.lock().current_game_name().to_string();
                             keep_pipe = false;
@@ -4417,6 +4617,8 @@ fn run_supervisor_loop(
             }
 
             if keep_pipe && pipe.focus_grace_started.is_none() {
+                let rec_tap = (recording_wanted && recorder_bound_epoch == pipe.epoch)
+                    .then_some(&manual_recorder);
                 // First drain any ready async NVENC output packets & input credits:
                 match pipe.video_encoder.poll_ready_packets() {
                     Ok(ready_pkts) => {
@@ -4426,6 +4628,7 @@ fn run_supervisor_loop(
                             &ring_buffer,
                             &mut current_phase,
                             epoch_health_opt.as_mut(),
+                            rec_tap,
                             &mut keep_pipe,
                         );
                     }
@@ -4482,12 +4685,16 @@ fn run_supervisor_loop(
                                     }
                                     match pipe.video_encoder.encode_frame(frame, pts0) {
                                         Ok(out_pkts) => {
+                                            let rec_tap0 = (recording_wanted
+                                                && recorder_bound_epoch == pipe.epoch)
+                                                .then_some(&manual_recorder);
                                             ingest_encoded_video_packets(
                                                 &mut pipe,
                                                 out_pkts,
                                                 &ring_buffer,
                                                 &mut current_phase,
                                                 epoch_health_opt.as_mut(),
+                                                rec_tap0,
                                                 &mut keep_pipe,
                                             );
                                         }
@@ -4579,12 +4786,16 @@ fn run_supervisor_loop(
                                             }
                                             match pipe.video_encoder.encode_frame(frame, pts_hns) {
                                                 Ok(out_pkts) => {
+                                                    let rec_tap_n = (recording_wanted
+                                                        && recorder_bound_epoch == pipe.epoch)
+                                                        .then_some(&manual_recorder);
                                                     ingest_encoded_video_packets(
                                                         &mut pipe,
                                                         out_pkts,
                                                         &ring_buffer,
                                                         &mut current_phase,
                                                         epoch_health_opt.as_mut(),
+                                                        rec_tap_n,
                                                         &mut keep_pipe,
                                                     );
                                                 }
@@ -4695,6 +4906,22 @@ fn run_supervisor_loop(
             }
         }
 
+        // If the epoch bound to an active manual recording has retired (e.g. display disconnect / backoff / WaitingForDisplay),
+        // finalize & publish that finished segment immediately so `.partial.mp4` never lingers while waiting for the next epoch:
+        if recording_wanted
+            && recorder_bound_epoch != 0
+            && pipeline_opt
+                .as_ref()
+                .is_none_or(|p| p.epoch != recorder_bound_epoch)
+        {
+            let retired_ep = recorder_bound_epoch;
+            recorder_bound_epoch = 0;
+            recorder_sent_audio_format = false;
+            manual_recorder.send(RecorderWorkerCmd::FlushRetiredEpoch {
+                retired_epoch: retired_ep,
+            });
+        }
+
         // 8. Publish compact status snapshot to UI at most ~2 Hz or on state transitions:
         let should_push_status = last_ui_status_push.elapsed() >= Duration::from_millis(500);
         if should_push_status {
@@ -4714,10 +4941,24 @@ fn run_supervisor_loop(
             let gpu_bytes = pipeline_opt.as_ref().and_then(|p| p.capturer.gpu_usage());
             let mut snap = status_snapshot.lock();
             let phase_changed = snap.phase != current_phase;
+            let rec_now = recording_wanted || manual_recorder.is_active();
+            let rec_changed = snap.recording_active != rec_now;
             snap.epoch = epoch;
             snap.phase = current_phase.clone();
             snap.saving_active = save_worker.is_busy();
-            snap.target_fps = cfg.fps;
+            snap.recording_active = rec_now;
+            snap.recording_secs = if rec_now {
+                manual_recorder.recorded_secs()
+            } else {
+                0
+            };
+            snap.target_fps = pipeline_opt
+                .as_ref()
+                .map(|p| p.effective_fps)
+                .unwrap_or(cfg.fps);
+            snap.fps_clamp_notice = pipeline_opt
+                .as_ref()
+                .and_then(|p| p.fps_clamp_notice.clone());
             snap.buffered_secs = rb_stats.0;
             snap.charged_bytes = rb_stats.1;
             snap.detached_bytes = rb_stats.1.saturating_sub(rb_stats.4);
@@ -4776,7 +5017,7 @@ fn run_supervisor_loop(
             }
             drop(snap);
 
-            if phase_changed {
+            if phase_changed || rec_changed {
                 let _ = ui_tx.try_send(UiEvent::StateUpdated);
                 if let Some(ref w) = wake {
                     w.wake();
@@ -4802,8 +5043,45 @@ fn run_supervisor_loop(
     if let Some(pipe) = pipeline_opt.take() {
         pipe.retire();
     }
-    // 3. Finish/join save worker before `AppMfGuard` calls `MFShutdown`.
+    // 3. Finish/join manual recorder & save worker before `AppMfGuard` calls `MFShutdown`.
+    manual_recorder.shutdown_and_join();
     save_worker.shutdown_and_join(false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arm_manual_recorder_for_epoch(
+    pipe: &mut LivePipeline,
+    cfg: &FlashClipConfig,
+    ring_buffer: &Arc<Mutex<ReplayRingBuffer>>,
+    effective_audio_route: &EffectiveAudioRoute,
+    manual_recorder: &ManualRecorderWorker,
+    recorder_bound_epoch: &mut u64,
+    recorder_sent_audio_format: &mut bool,
+    announce_start: bool,
+) {
+    let (game_name, initial_audio_cfg) = {
+        let rb = ring_buffer.lock();
+        (
+            rb.current_game_name().to_string(),
+            rb.audio_config().cloned(),
+        )
+    };
+    let expect_audio =
+        cfg.audio_mode.has_audio() && effective_audio_route.requires_live_aac_packets_for_health();
+    let allow_chime = cfg.play_sound && !effective_audio_route.would_capture_own_chime();
+    *recorder_bound_epoch = pipe.epoch;
+    *recorder_sent_audio_format = initial_audio_cfg.is_some() || !expect_audio;
+    manual_recorder.send(RecorderWorkerCmd::BeginOrRollSegment {
+        epoch: pipe.epoch,
+        game_name,
+        output_root: cfg.output_dir.clone(),
+        video_cfg: pipe.video_encoder.video_codec_config(),
+        initial_audio_cfg,
+        expect_audio,
+        announce_start,
+        play_chime: allow_chime,
+    });
+    pipe.request_immediate_idr();
 }
 
 fn build_epoch_pipeline(
@@ -4836,25 +5114,81 @@ fn build_epoch_pipeline_attempt(
     cfg: &FlashClipConfig,
 ) -> Result<LivePipeline> {
     let d3d = create_d3d11_device_for_display(display.hmonitor(), display.adapter_luid)?;
-    let capturer = GpuScreenCapturer::new(
+    let est_src_w = display.width.max(64);
+    let est_src_h = display.height.max(64);
+    let (est_out_w, est_out_h) =
+        compute_output_dimensions(est_src_w, est_src_h, cfg.output_preset)?;
+
+    // Build graceful hardware FPS candidate ladder (e.g. 120 -> 60 -> 30) so high-res combinations like
+    // `4K @ 120 FPS` clamp cleanly to `60 FPS` on GPUs whose H.264 encoder caps at Level 5.2 instead of boot-looping!
+    let mut fps_candidates = vec![cfg.fps];
+    if cfg.fps > 60 {
+        fps_candidates.push(60);
+    }
+    if cfg.fps > 30 {
+        fps_candidates.push(30);
+    }
+    let _ = (est_out_w, est_out_h);
+
+    let mut capturer = GpuScreenCapturer::new(
         epoch,
         d3d.device.clone(),
-        d3d.context,
+        d3d.context.clone(),
         display,
         cfg.output_preset,
         cfg.fps,
         cfg.capture_cursor,
     )?;
     let (out_w, out_h) = capturer.output_dimensions();
-    let video_encoder = HardwareH264Encoder::new_for_adapter(
-        Some(&d3d.device),
-        d3d.adapter_luid,
-        false,
-        out_w,
-        out_h,
-        cfg.fps,
-        cfg.video_bitrate_bps,
-    )?;
+
+    let mut chosen_encoder: Option<(HardwareH264Encoder, u32)> = None;
+    let mut first_enc_err = None;
+    for &try_fps in &fps_candidates {
+        match HardwareH264Encoder::new_for_adapter(
+            Some(&d3d.device),
+            d3d.adapter_luid,
+            false,
+            out_w,
+            out_h,
+            try_fps,
+            cfg.video_bitrate_bps,
+        ) {
+            Ok(enc) => {
+                chosen_encoder = Some((enc, try_fps));
+                break;
+            }
+            Err(e) => {
+                if first_enc_err.is_none() {
+                    first_enc_err = Some(e);
+                }
+            }
+        }
+    }
+
+    let (video_encoder, effective_fps) = match chosen_encoder {
+        Some(pair) => pair,
+        None => return Err(first_enc_err.unwrap()),
+    };
+
+    let fps_clamp_notice = if effective_fps != cfg.fps {
+        // Recreate capturer with matched `effective_fps` video processor rate descriptor:
+        drop(capturer);
+        capturer = GpuScreenCapturer::new(
+            epoch,
+            d3d.device.clone(),
+            d3d.context,
+            display,
+            cfg.output_preset,
+            effective_fps,
+            cfg.capture_cursor,
+        )?;
+        Some(format!(
+            "Clamped {}fps → {}fps (GPU H.264 limit at {}×{})",
+            cfg.fps, effective_fps, out_w, out_h
+        ))
+    } else {
+        None
+    };
 
     let now = Instant::now();
     Ok(LivePipeline {
@@ -4863,7 +5197,9 @@ fn build_epoch_pipeline_attempt(
         bound_game,
         capturer,
         video_encoder,
-        timeline: EpochTimeline::new(epoch, cfg.fps),
+        effective_fps,
+        fps_clamp_notice,
+        timeline: EpochTimeline::new(epoch, effective_fps),
         has_received_idr: false,
         origin_sent_to_audio: false,
         started_at: now,
@@ -4884,6 +5220,7 @@ fn ingest_encoded_video_packets(
     ring_buffer: &Arc<Mutex<ReplayRingBuffer>>,
     current_phase: &mut RuntimePhase,
     mut epoch_health: Option<&mut EpochHealthGate>,
+    recorder_tap: Option<&ManualRecorderWorker>,
     keep_pipe: &mut bool,
 ) {
     if packets.is_empty() {
@@ -4891,16 +5228,27 @@ fn ingest_encoded_video_packets(
     }
 
     if let Some(new_hdr) = pipe.video_encoder.take_sequence_header_changed() {
-        let header_compatible = ring_buffer.lock().try_bind_sequence_header(new_hdr);
+        let header_compatible = ring_buffer.lock().try_bind_sequence_header(new_hdr.clone());
         if !header_compatible {
             // Mid-stream SPS/PPS change underneath existing GOPs: retire pipeline to start a fresh epoch!
             *keep_pipe = false;
             return;
         }
+        if let Some(rec) = recorder_tap {
+            rec.send(RecorderWorkerCmd::UpdateSequenceHeader {
+                epoch: pipe.epoch,
+                sequence_header: new_hdr,
+            });
+        }
     } else if !pipe.video_encoder.sequence_header().is_empty() {
-        let _ = ring_buffer
-            .lock()
-            .try_bind_sequence_header(pipe.video_encoder.sequence_header().to_vec());
+        let hdr = pipe.video_encoder.sequence_header().to_vec();
+        let _ = ring_buffer.lock().try_bind_sequence_header(hdr.clone());
+        if let Some(rec) = recorder_tap {
+            rec.send(RecorderWorkerCmd::UpdateSequenceHeader {
+                epoch: pipe.epoch,
+                sequence_header: hdr,
+            });
+        }
     }
 
     let mut rb = ring_buffer.lock();
@@ -4915,6 +5263,12 @@ fn ingest_encoded_video_packets(
                 .last_idr_pts
                 .replace(pkt.pts_hns)
                 .map(|prev| pkt.pts_hns.saturating_sub(prev).max(0) as u64 / 10000);
+        }
+        if let Some(rec) = recorder_tap {
+            rec.send(RecorderWorkerCmd::VideoPacket {
+                epoch: pipe.epoch,
+                packet: pkt.clone(),
+            });
         }
         if rb.push_video_packet_epoch(pipe.epoch, pkt) {
             pipe.encoded_frames_window += 1;

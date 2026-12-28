@@ -21,7 +21,7 @@ use windows_core::HSTRING;
 use crate::encoder::{inspect_h264_annex_b, pack_u32_pair};
 use crate::ring_buffer::{AudioCodecConfig, EncodedPacket, ReplaySnapshot, VideoCodecConfig};
 
-fn create_h264_passthrough_type(
+pub(crate) fn create_h264_passthrough_type(
     cfg: &VideoCodecConfig,
     fallback_seq_hdr: &[u8],
 ) -> Result<IMFMediaType> {
@@ -51,7 +51,7 @@ fn create_h264_passthrough_type(
     }
 }
 
-fn create_aac_passthrough_type(cfg: &AudioCodecConfig) -> Result<IMFMediaType> {
+pub(crate) fn create_aac_passthrough_type(cfg: &AudioCodecConfig) -> Result<IMFMediaType> {
     unsafe {
         let mt: IMFMediaType = MFCreateMediaType()?;
         mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
@@ -69,7 +69,7 @@ fn create_aac_passthrough_type(cfg: &AudioCodecConfig) -> Result<IMFMediaType> {
     }
 }
 
-fn packet_to_mf_sample(pkt: &EncodedPacket) -> Result<IMFSample> {
+pub(crate) fn packet_to_mf_sample(pkt: &EncodedPacket) -> Result<IMFSample> {
     unsafe {
         let len = pkt.data.len() as u32;
         let buf = MFCreateMemoryBuffer(len)?;

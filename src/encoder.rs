@@ -19,20 +19,23 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFAudioFormat_AAC,
-    MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateTrackedSample,
-    MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup,
-    MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateTrackedSample, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_FULL,
+    MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_AUDIO_ENCODER,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VLevel3_1,
+    eAVEncH264VLevel3_2, eAVEncH264VLevel4, eAVEncH264VLevel4_1, eAVEncH264VLevel4_2,
+    eAVEncH264VLevel5, eAVEncH264VLevel5_1, eAVEncH264VLevel5_2, eAVEncH264VProfile_High,
+    eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
@@ -203,6 +206,49 @@ fn get_activate_friendly_name(activate: &IMFActivate) -> String {
         }
         "Media Foundation H.264 MFT".to_string()
     }
+}
+
+/// Computes the H.264 Annex A `MF_MT_MPEG2_LEVEL` value required for `(width, height, fps, bitrate_bps)`
+/// (e.g. `Level 4.2` for `1080p60`, `Level 5.1` for `2K60` / `4K30` / `1080p120`, `Level 5.2` for `4K60` / `2K120`).
+/// Returns `None` when macroblock throughput exceeds Level 5.2 (e.g. `4K @ 120 FPS` = `3,888,000` MB/s) so the
+/// hardware MFT can negotiate Level 6.0+ automatically if supported by the GPU generation.
+pub fn select_h264_level_for_stream(
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+) -> Option<u32> {
+    let mb_w = width.max(16).div_ceil(16) as u64;
+    let mb_h = height.max(16).div_ceil(16) as u64;
+    let mbs_per_frame = mb_w * mb_h;
+    let mbs_per_sec = mbs_per_frame * (fps.max(1) as u64);
+
+    if mbs_per_frame <= 3_600 && mbs_per_sec <= 108_000 && bitrate_bps <= 14_000_000 {
+        Some(eAVEncH264VLevel3_1.0 as u32)
+    } else if mbs_per_frame <= 5_120 && mbs_per_sec <= 216_000 && bitrate_bps <= 20_000_000 {
+        Some(eAVEncH264VLevel3_2.0 as u32)
+    } else if mbs_per_frame <= 8_192 && mbs_per_sec <= 245_760 && bitrate_bps <= 20_000_000 {
+        Some(eAVEncH264VLevel4.0 as u32)
+    } else if mbs_per_frame <= 8_192 && mbs_per_sec <= 245_760 && bitrate_bps <= 50_000_000 {
+        Some(eAVEncH264VLevel4_1.0 as u32)
+    } else if mbs_per_frame <= 8_704 && mbs_per_sec <= 522_240 && bitrate_bps <= 50_000_000 {
+        Some(eAVEncH264VLevel4_2.0 as u32)
+    } else if mbs_per_frame <= 22_080 && mbs_per_sec <= 589_824 && bitrate_bps <= 135_000_000 {
+        Some(eAVEncH264VLevel5.0 as u32)
+    } else if mbs_per_frame <= 36_864 && mbs_per_sec <= 983_040 && bitrate_bps <= 240_000_000 {
+        Some(eAVEncH264VLevel5_1.0 as u32)
+    } else if mbs_per_frame <= 36_864 && mbs_per_sec <= 2_073_600 && bitrate_bps <= 240_000_000 {
+        Some(eAVEncH264VLevel5_2.0 as u32)
+    } else {
+        None
+    }
+}
+
+/// Minimum CPU fallback buffer size for synchronous H.264 MFTs that do not allocate their own output samples.
+#[inline]
+pub fn recommended_h264_output_buffer_bytes(width: u32, height: u32) -> u32 {
+    let pixels = (width as usize).saturating_mul(height as usize);
+    ((pixels * 3) / 4).clamp(256 * 1024, 4 * 1024 * 1024) as u32
 }
 
 /// Scans an H.264 Annex-B bitstream packet for IDR keyframes (NAL type 5) and extracts SPS/PPS (NAL 7 & 8).
@@ -533,19 +579,67 @@ impl HardwareH264Encoder {
                 set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
             }
 
-            let out_mt: IMFMediaType = MFCreateMediaType()?;
-            out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
-            out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
-            out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
-            out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
-            out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
-            crate::color::tag_bt709(&out_mt)?;
+            let required_level = select_h264_level_for_stream(width, height, fps, bitrate_bps);
+            let prefer_high_profile =
+                width >= 2560 || height >= 1440 || fps > 60 || bitrate_bps > 25_000_000;
+            let profiles = if prefer_high_profile {
+                [
+                    eAVEncH264VProfile_High.0 as u32,
+                    eAVEncH264VProfile_Main.0 as u32,
+                ]
+            } else {
+                [
+                    eAVEncH264VProfile_Main.0 as u32,
+                    eAVEncH264VProfile_High.0 as u32,
+                ]
+            };
 
-            mft.SetOutputType(out_stream_id, &out_mt, 0)
-                .context("IMFTransform::SetOutputType(H264) failed")?;
+            // Try explicit required H.264 level first (e.g. Level 5.1 / 5.2 for 2K/4K @ 60fps & 1080p/2K @ 120fps),
+            // then fall back to omitting `MF_MT_MPEG2_LEVEL` so vendor MFTs can auto-negotiate (including Level 6.x):
+            let level_candidates: [Option<u32>; 2] = [required_level, None];
+            let mut output_negotiated = false;
+            let mut last_out_err = None;
+
+            'negotiate: for &level_opt in &level_candidates {
+                for &profile in &profiles {
+                    let out_mt: IMFMediaType = MFCreateMediaType()?;
+                    out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                    out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+                    out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
+                    out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(width, height))?;
+                    out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+                    out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u32_pair(1, 1))?;
+                    out_mt
+                        .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
+                    if let Some(lvl) = level_opt {
+                        out_mt.SetUINT32(&MF_MT_MPEG2_LEVEL, lvl)?;
+                    }
+                    crate::color::tag_bt709(&out_mt)?;
+
+                    match mft.SetOutputType(out_stream_id, &out_mt, 0) {
+                        Ok(()) => {
+                            output_negotiated = true;
+                            break 'negotiate;
+                        }
+                        Err(e) => {
+                            last_out_err = Some(e);
+                        }
+                    }
+                }
+            }
+
+            if !output_negotiated {
+                let err = last_out_err
+                    .map(|e| anyhow!(e))
+                    .unwrap_or_else(|| anyhow!("No accepted H.264 output media type"));
+                return Err(err).with_context(|| {
+                    format!(
+                        "IMFTransform::SetOutputType(H264 {width}x{height} @ {fps}fps, {} kbps) failed",
+                        bitrate_bps / 1000
+                    )
+                });
+            }
 
             let mut input_set = false;
             for idx in 0..32 {
@@ -591,7 +685,9 @@ impl HardwareH264Encoder {
                 & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
                     as u32))
                 != 0;
-            let output_sample_size = out_stream_info.cbSize.max(256 * 1024);
+            let output_sample_size = out_stream_info
+                .cbSize
+                .max(recommended_h264_output_buffer_bytes(width, height));
 
             let sequence_header = mft
                 .GetOutputCurrentType(out_stream_id)
