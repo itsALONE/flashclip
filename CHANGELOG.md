@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.2.1] — 2026-12-28
+
+- Fixed intermittent `0xC00D3E85` (`MF_E_SHUTDOWN`) failures during clip trimming and `F8` quick-clip export when the video stream finishes before the audio stream (`src/transcoder.rs`).
+- Enforced `ID3D11Multithread::SetMultithreadProtected(true)` automatically in `create_dxgi_device_manager` for hardware, hybrid, and WARP Direct3D 11 devices (`src/encoder.rs`).
+- Added regression test coverage in `tests/cut_range.rs` (verified with 20/20 consecutive stress runs passing).
+
 ## 0.2.0 — 2026-12-28
 
 - Added HDR-to-SDR conversion for active HDR monitors using FP16 scRGB, Direct2D and the Windows SDR white level. Unsupported HDR mapping now retries the same monitor through SDR capture. A change in the display color profile restarts capture.
