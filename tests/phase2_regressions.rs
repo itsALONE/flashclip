@@ -3963,28 +3963,33 @@ fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_conf
                 encode_error: format!("Post-timeout retiring AAC failure #{step}"),
             },
         );
-        std::thread::sleep(Duration::from_millis(18));
-
-        // Tick 1: Drains `PrivacyRouteChanged`, advances `epoch`, and `stop_stream_and_wait` TIMES OUT (12ms):
-        let tick1_out = drain_and_process_audio_control_with_stop_fence_timeout(
-            &audio_ctrl,
-            &mut retiring_tracker,
-            &mut epoch,
-            &mut active_privacy_rev,
-            &privacy_gate,
-            &mut epoch_health,
-            &mut effective_route,
-            &mut effective_mic,
-            &mut recovery_attempt,
-            &mut retry_after,
-            &mut current_phase,
-            &mut last_error,
-            &rb,
-            &pkt_rx,
-            &ui_tx,
-            None,
-            Duration::from_millis(12),
-        );
+        // Wait for actual worker delivery. The 12 ms stop fence must still time out while held.
+        let delivery_deadline = Instant::now() + Duration::from_secs(2);
+        let tick1_out = loop {
+            let outcome = drain_and_process_audio_control_with_stop_fence_timeout(
+                &audio_ctrl,
+                &mut retiring_tracker,
+                &mut epoch,
+                &mut active_privacy_rev,
+                &privacy_gate,
+                &mut epoch_health,
+                &mut effective_route,
+                &mut effective_mic,
+                &mut recovery_attempt,
+                &mut retry_after,
+                &mut current_phase,
+                &mut last_error,
+                &rb,
+                &pkt_rx,
+                &ui_tx,
+                None,
+                Duration::from_millis(12),
+            );
+            if epoch != prev_epoch || Instant::now() >= delivery_deadline {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
         assert_eq!(epoch, prev_epoch + 1);
         assert!(active_privacy_rev > pre_rev);
         assert!(matches!(
@@ -4029,27 +4034,33 @@ fn regression_p2_r5_01_stop_fence_timeout_keeps_retiring_epoch_active_until_conf
 
         // Tick 3: Outgoing audio thread emits `EncoderFailed { epoch: prev_epoch }` BEFORE finishing stop!
         audio_ctrl.allow_held_teardown_failure_emit_for_test();
-        std::thread::sleep(Duration::from_millis(15));
-
-        let tick3_out = drain_and_process_audio_control_with_stop_fence_timeout(
-            &audio_ctrl,
-            &mut retiring_tracker,
-            &mut epoch,
-            &mut active_privacy_rev,
-            &privacy_gate,
-            &mut epoch_health,
-            &mut effective_route,
-            &mut effective_mic,
-            &mut recovery_attempt,
-            &mut retry_after,
-            &mut current_phase,
-            &mut last_error,
-            &rb,
-            &pkt_rx,
-            &ui_tx,
-            None,
-            Duration::from_millis(12),
-        );
+        // Poll until the held worker emits the failure, without releasing its stop fence.
+        let delivery_deadline = Instant::now() + Duration::from_secs(2);
+        let tick3_out = loop {
+            let outcome = drain_and_process_audio_control_with_stop_fence_timeout(
+                &audio_ctrl,
+                &mut retiring_tracker,
+                &mut epoch,
+                &mut active_privacy_rev,
+                &privacy_gate,
+                &mut epoch_health,
+                &mut effective_route,
+                &mut effective_mic,
+                &mut recovery_attempt,
+                &mut retry_after,
+                &mut current_phase,
+                &mut last_error,
+                &rb,
+                &pkt_rx,
+                &ui_tx,
+                None,
+                Duration::from_millis(12),
+            );
+            if outcome.encoder_failed_handled || Instant::now() >= delivery_deadline {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
         assert!(
             tick3_out.encoder_failed_handled,
             "Late post-timeout EncoderFailed for retiring epoch #{prev_epoch} was discarded!"

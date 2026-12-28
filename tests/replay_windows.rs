@@ -37,6 +37,30 @@ fn pkt(bytes: usize, pts_s: f64, dur_s: f64, key: bool) -> EncodedPacket {
 }
 
 #[test]
+fn reported_retention_waits_for_the_same_boundary_as_full_replay() {
+    let mut rb = ReplayRingBuffer::new(300, 4 * MIB);
+    rb.set_video_config(v_cfg(&[0, 0, 0, 1, 0x67, 1]));
+    rb.set_audio_config(Some(a_cfg()));
+    for sec in 0..300 {
+        rb.push_video_packet(pkt(1024, sec as f64, 1.0, true));
+        let duration = if sec == 299 { 0.95 } else { 1.0 };
+        rb.push_audio_packet(pkt(128, sec as f64, duration, true));
+    }
+    assert_eq!(rb.latest_video_end_pts_hns(), Some(300 * HNS_PER_SEC));
+    assert_eq!(rb.buffered_duration_secs(), 299.95);
+    assert_eq!(
+        rb.snapshot().unwrap().target_cut_duration_hns,
+        2_999_500_000
+    );
+    rb.push_audio_packet(pkt(128, 299.95, 0.05, true));
+    assert_eq!(rb.buffered_duration_secs(), 300.0);
+    assert_eq!(
+        rb.snapshot().unwrap().target_cut_duration_hns,
+        300 * HNS_PER_SEC
+    );
+}
+
+#[test]
 fn test_runaway_single_gop_dropped_and_orphan_deltas_rejected() {
     let mut rb = ReplayRingBuffer::new(45, 32 * MIB);
     rb.set_video_config(v_cfg(&[0, 0, 0, 1, 0x67, 1, 2, 3]));

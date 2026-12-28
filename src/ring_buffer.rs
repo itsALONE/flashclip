@@ -699,14 +699,17 @@ impl ReplayRingBuffer {
         }
     }
 
+    fn snapshot_end_pts_hns(&self) -> Option<i64> {
+        self.frozen_end_pts_hns
+            .or_else(|| self.latest_common_end_pts_hns())
+    }
+
+    /// Report the time available to Full Replay, including normal AAC encoder lag.
     pub fn buffered_duration_secs(&self) -> f64 {
         let Some(start) = self.oldest_video_pts_hns() else {
             return 0.0;
         };
-        let end = self
-            .frozen_end_pts_hns
-            .or_else(|| self.latest_video_end_pts_hns())
-            .unwrap_or(start);
+        let end = self.snapshot_end_pts_hns().unwrap_or(start);
         ((end - start).max(0) as f64) / (HNS_PER_SEC as f64)
     }
 
@@ -1024,9 +1027,7 @@ impl ReplayRingBuffer {
         }
 
         // Determine inclusive end boundary:
-        let available_end = self
-            .frozen_end_pts_hns
-            .or_else(|| self.latest_common_end_pts_hns())?;
+        let available_end = self.snapshot_end_pts_hns()?;
         let selection_end_pts_hns = match pressed_end_pts_hns {
             Some(p) if p > 0 => available_end.min(p),
             _ => available_end,
