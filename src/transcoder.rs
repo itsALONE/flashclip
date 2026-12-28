@@ -14,10 +14,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MFAudioFormat_AAC,
-    MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
@@ -426,6 +427,11 @@ fn execute_single_transcode_pass(
     unsafe {
         let dxgi_mgr = d3d_device.and_then(|dev| create_dxgi_device_manager(dev).ok());
 
+        let backend = if dxgi_mgr.is_some() {
+            "DXGI"
+        } else {
+            "system memory"
+        };
         let mut reader_attrs_opt: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut reader_attrs_opt, 3)?;
         let reader_attrs = reader_attrs_opt.context("Null reader IMFAttributes")?;
@@ -506,8 +512,9 @@ fn execute_single_transcode_pass(
                 &decode_v_mt,
             )
             .context("Failed configuring SourceReader NV12 video decode")?;
-        let actual_decoded_v_mt =
-            reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?;
+        let actual_decoded_v_mt = reader
+            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+            .context("Reading negotiated NV12 type failed")?;
 
         // Decode AAC -> 16-bit PCM (fail explicitly if source had audio and decode setup fails!):
         let actual_decoded_a_mt = if source_has_audio {
@@ -562,7 +569,9 @@ fn execute_single_transcode_pass(
             let mut pos_var = PROPVARIANT::default();
             (*pos_var.Anonymous.Anonymous).vt = VT_I8;
             (*pos_var.Anonymous.Anonymous).Anonymous.hVal = seek_target_hns;
-            let _ = reader.SetCurrentPosition(&GUID::zeroed(), &pos_var);
+            reader
+                .SetCurrentPosition(&GUID::zeroed(), &pos_var)
+                .context("Seeking to trim preroll failed")?;
         }
 
         let mut writer_attrs_opt: Option<IMFAttributes> = None;
@@ -594,9 +603,13 @@ fn execute_single_transcode_pass(
         target_v_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
         crate::color::tag_bt709(&target_v_mt)?;
 
-        let out_v_stream = writer.AddStream(&target_v_mt)?;
+        let out_v_stream = writer
+            .AddStream(&target_v_mt)
+            .with_context(|| format!("SinkWriter::AddStream video failed ({backend})"))?;
         crate::color::tag_bt709(&actual_decoded_v_mt)?;
-        writer.SetInputMediaType(out_v_stream, &actual_decoded_v_mt, None)?;
+        writer
+            .SetInputMediaType(out_v_stream, &actual_decoded_v_mt, None)
+            .with_context(|| format!("SinkWriter::SetInputMediaType video failed ({backend})"))?;
 
         let (out_a_stream, decoded_sr, decoded_ch) = if let Some(ref in_a_mt) = actual_decoded_a_mt
         {
@@ -648,7 +661,9 @@ fn execute_single_transcode_pass(
         let v_src_id =
             src_video_idx.ok_or_else(|| anyhow!("Failed locating video stream index"))?;
 
-        writer.BeginWriting()?;
+        writer
+            .BeginWriting()
+            .with_context(|| format!("SinkWriter::BeginWriting failed ({backend})"))?;
 
         let target_frame_dur_hns = (HNS_PER_SEC / (plan.fps.max(1) as i64)).max(1);
         let needs_fps_decimation = (plan.fps as u64 * fps_den.max(1) as u64) < (fps_num as u64);
@@ -676,7 +691,12 @@ fn execute_single_transcode_pass(
                 Some(&mut stream_flags),
                 Some(&mut timestamp),
                 Some(&mut sample_opt),
-            )?;
+            ).with_context(|| {
+ format!("SourceReader::ReadSample failed ({backend}, video_done={video_done}, audio_done={audio_done})")
+ })?;
+            if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                bail!("SourceReader reported a fatal error on stream {actual_stream} ({backend})");
+            }
 
             let is_eos = (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0;
             if is_eos {
@@ -734,7 +754,9 @@ fn execute_single_transcode_pass(
                     }
                 }
 
-                writer.WriteSample(out_v_stream, &sample)?;
+                writer.WriteSample(out_v_stream, &sample).with_context(|| {
+                    format!("SinkWriter::WriteSample video failed at {timestamp} hns ({backend})")
+                })?;
             } else if Some(actual_stream) == src_audio_idx
                 && !audio_done
                 && let Some(out_a) = out_a_stream
@@ -747,25 +769,35 @@ fn execute_single_transcode_pass(
                         }
                         continue;
                     }
-                    if let Some((clipped_sample, _pts)) = slice_pcm_sample_to_range(
+                    let clipped = slice_pcm_sample_to_range(
                         &sample,
                         timestamp,
                         trim_start_hns,
                         trim_end_hns,
                         decoded_sr,
                         decoded_ch,
-                    )? {
-                        writer.WriteSample(out_a, &clipped_sample)?;
+                    )
+                    .context("Trimming decoded PCM failed")?;
+                    if let Some((clipped_sample, _pts)) = clipped {
+                        writer.WriteSample(out_a, &clipped_sample).with_context(|| {
+ format!("SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})")
+})?;
                     }
                 } else {
                     let _ = sample.SetSampleTime(timestamp.max(0));
-                    writer.WriteSample(out_a, &sample)?;
+                    writer.WriteSample(out_a, &sample).with_context(|| {
+                        format!(
+                            "SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})"
+                        )
+                    })?;
                 }
             }
         }
 
         let _ = hns_to_frames(0); // link check
-        writer.Finalize()?;
+        writer
+            .Finalize()
+            .with_context(|| format!("SinkWriter::Finalize failed ({backend})"))?;
         Ok(TranscodePlanDecision::Ready(plan))
     }
 }
