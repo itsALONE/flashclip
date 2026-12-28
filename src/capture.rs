@@ -827,12 +827,7 @@ impl GpuScreenCapturer {
         }
         self.cached_static_slot = None;
         self.frame_pool
-            .Recreate(
-                &self.winrt_device,
-                pool_format(false),
-                2,
-                self.pool_size,
-            )
+            .Recreate(&self.winrt_device, pool_format(false), 2, self.pool_size)
             .context("SDR fallback frame-pool recreation failed")?;
         self.gpu_converter = GpuNv12Converter::new(
             &self.device,
@@ -1012,7 +1007,9 @@ impl GpuScreenCapturer {
                         is_duplicate: false,
                     });
                 }
-                Err(e) if self.profile.is_some() && format!("{e:#}").contains("HDR unsupported") => {
+                Err(e)
+                    if self.profile.is_some() && format!("{e:#}").contains("HDR unsupported") =>
+                {
                     self.fallback_to_sdr()?;
                     return Ok(AcquireFrameOutcome::WarmingEmpty);
                 }
