@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{LUID, VARIANT_FALSE, VARIANT_TRUE};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
@@ -59,7 +59,30 @@ pub fn init_media_foundation() -> Result<()> {
     Ok(())
 }
 
+/// Enables and verifies `ID3D11Multithread::SetMultithreadProtected(TRUE)` on `device`
+/// before sharing it with Media Foundation (`IMFDXGIDeviceManager`, `IMFSourceReader`, `IMFSinkWriter`, or MFTs).
+pub fn ensure_d3d11_multithread_protected(device: &ID3D11Device) -> Result<()> {
+    unsafe {
+        let mt: ID3D11Multithread = match device.cast() {
+            Ok(m) => m,
+            Err(_) => {
+                let ctx = device
+                    .GetImmediateContext()
+                    .context("ID3D11Device::GetImmediateContext failed")?;
+                ctx.cast()
+                    .context("D3D11 device/context missing ID3D11Multithread")?
+            }
+        };
+        let _ = mt.SetMultithreadProtected(true);
+        if !mt.GetMultithreadProtected().as_bool() {
+            bail!("ID3D11Multithread::GetMultithreadProtected returned false after enabling");
+        }
+        Ok(())
+    }
+}
+
 pub fn create_dxgi_device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
+    ensure_d3d11_multithread_protected(device)?;
     unsafe {
         let mut reset_token: u32 = 0;
         let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;

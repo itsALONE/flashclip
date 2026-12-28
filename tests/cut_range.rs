@@ -10,13 +10,20 @@ use flashclip::muxer::mux_snapshot_streaming_to_mp4;
 use flashclip::ring_buffer::{EncodedPacket, HNS_PER_SEC, ReplayRingBuffer};
 use flashclip::runtime::{AppMfGuard, ComThreadGuard, SaveKind, active_mf_guard_count};
 use flashclip::save::{TrimExportJob, execute_trim_job};
-use flashclip::transcoder::{DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file};
+use flashclip::transcoder::{
+    DISCORD_MAX_BYTES, is_valid_discord_file_size, probe_mp4_file, transcode_for_discord_range,
+};
 use flashclip::trim::{
     MIN_TRIM_DURATION_HNS, SLIDER_MAX_PERMILLE, TrimClipInfo, TrimRangeStatus, TrimWindow,
     apply_tail_preset, discover_recent_local_clips, evaluate_trim_selection, format_hns_timecode,
     hns_to_slider_permille, parse_timecode_to_hns, probe_trim_source, slider_permille_to_hns_range,
 };
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11Multithread,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -25,7 +32,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSourceReaderFromURL, MFMediaType_Audio,
 };
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
-use windows_core::HSTRING;
+use windows_core::{HSTRING, Interface};
 
 #[test]
 fn test_timecode_parsing_slider_clamping_and_trim_budget_evaluation() {
@@ -202,8 +209,11 @@ fn decode_all_mp4_pcm_i16(path: &std::path::Path) -> Vec<i16> {
     }
 }
 
+static CUT_RANGE_MF_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn test_cut_5min_master_middle_and_tail_non_idr_zero_preroll_cancel_and_handle_release() {
+    let _serial = CUT_RANGE_MF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mf_before = active_mf_guard_count();
     {
         let _com = ComThreadGuard::init(COINIT_MULTITHREADED).unwrap();
@@ -572,6 +582,168 @@ fn test_cut_5min_master_middle_and_tail_non_idr_zero_preroll_cancel_and_handle_r
         fs::rename(&master_5min_path, &renamed_master)
             .expect("File handle leaked after repeated TrimWindow open/close!");
         fs::remove_file(&renamed_master).expect("Failed removing renamed master MP4");
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+    assert_eq!(active_mf_guard_count(), mf_before);
+}
+
+#[test]
+fn test_repeated_trim_when_video_ends_before_audio_and_unprotected_warp_d3d11_device() {
+    let _serial = CUT_RANGE_MF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mf_before = active_mf_guard_count();
+    {
+        let _com = ComThreadGuard::init(COINIT_MULTITHREADED).unwrap();
+        let _mf = AppMfGuard::acquire().unwrap();
+
+        let temp_root = std::env::temp_dir()
+            .join("FlashClip_CutRange_MfShutdownRegression")
+            .join(format!("run_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        let game_dir = temp_root.join("ShutdownArena");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        // Encode a clip where video is 3.0s (90 frames @ 30 FPS) and audio extends to 3.6s (180 x 20ms chunks),
+        // guaranteeing video reaches both cut end AND physical EOS while audio is still actively being read!
+        let width = 640u32;
+        let height = 360u32;
+        let fps = 30u32;
+
+        let mut v_enc = HardwareH264Encoder::new_for_adapter(
+            None,
+            LUID::default(),
+            true,
+            width,
+            height,
+            fps,
+            2_000_000,
+        )
+        .unwrap();
+        let mut a_enc = AudioAacEncoder::new(160_000).unwrap();
+
+        let mut rb = ReplayRingBuffer::new(30, 32 * 1024 * 1024);
+        rb.start_new_epoch(
+            1,
+            Some(v_enc.video_codec_config()),
+            Some(a_enc.audio_codec_config()),
+            "ShutdownArena",
+        );
+
+        let total_v_frames = (fps * 3) as usize;
+        for f in 0..total_v_frames {
+            if f % (fps as usize) == 0 {
+                v_enc.request_keyframe();
+            }
+            for _ in 0..25 {
+                if let Ok(ready) = v_enc.poll_ready_packets() {
+                    if !v_enc.sequence_header().is_empty() {
+                        let _ = rb.try_bind_sequence_header(v_enc.sequence_header().to_vec());
+                    }
+                    for p in ready {
+                        rb.push_video_packet_epoch(1, p);
+                    }
+                }
+                if v_enc.has_input_credit() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let pts_hns = ((f as i128 * HNS_PER_SEC as i128) / (fps as i128)) as i64;
+            let nv12 = make_nv12_buffer(width, height, 80 + ((f % 90) as u8));
+            let pkts = v_enc
+                .encode_frame(CapturedNv12Frame::CpuBuffer(nv12), pts_hns)
+                .unwrap();
+            if !v_enc.sequence_header().is_empty() {
+                let _ = rb.try_bind_sequence_header(v_enc.sequence_header().to_vec());
+            }
+            for p in pkts {
+                rb.push_video_packet_epoch(1, p);
+            }
+        }
+        if let Ok(drained) = v_enc.drain() {
+            if !v_enc.sequence_header().is_empty() {
+                let _ = rb.try_bind_sequence_header(v_enc.sequence_header().to_vec());
+            }
+            for p in drained {
+                rb.push_video_packet_epoch(1, p);
+            }
+        }
+        v_enc.flush_and_shutdown();
+
+        for chunk_idx in 0..180usize {
+            let start_frame = chunk_idx * 960;
+            let start_pts_hns = ((start_frame as i128 * HNS_PER_SEC as i128) / 48_000) as i64;
+            let end_pts_hns = (((start_frame + 960) as i128 * HNS_PER_SEC as i128) / 48_000) as i64;
+            let mut pcm = Vec::with_capacity(960 * 2);
+            for s in 0..960usize {
+                let t_sec = ((start_frame + s) as f64) / 48_000.0;
+                let sample = ((t_sec * 2.0 * std::f64::consts::PI * 520.0).sin() * 14_000.0) as i16;
+                pcm.push(sample);
+                pcm.push(sample);
+            }
+            for apkt in a_enc
+                .encode_grid_pcm(&pcm, start_pts_hns, end_pts_hns - start_pts_hns)
+                .unwrap()
+            {
+                rb.push_audio_packet_epoch(1, apkt);
+            }
+        }
+
+        let snap = rb.snapshot().expect("snapshot with longer audio tail");
+        let src_mp4 = game_dir.join("master_video_shorter_than_audio.mp4");
+        mux_snapshot_streaming_to_mp4(snap, &src_mp4, None).unwrap();
+
+        // Intentionally create a raw WARP D3D11 device WITHOUT calling SetMultithreadProtected(true)
+        // in the test so `create_dxgi_device_manager` must enforce multithread protection itself!
+        let warp_dev: ID3D11Device = unsafe {
+            let mut dev_opt: Option<ID3D11Device> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                None,
+            )
+            .expect("WARP D3D11CreateDevice");
+            dev_opt.expect("non-null WARP ID3D11Device")
+        };
+
+        for iter in 0..12usize {
+            let out_mp4 = game_dir.join(format!("trimmed_iter_{iter}.mp4"));
+            // Alternate non-IDR mid-clip cut `[0.45s, 2.35s)` and tail cut `[1.15s, 3.45s)` where video hits EOS at 3.0s while audio continues to 3.45s:
+            let range = if iter % 2 == 0 {
+                (4_500_000_i64, 23_500_000_i64)
+            } else {
+                (11_500_000_i64, 34_500_000_i64)
+            };
+            let cut_secs = ((range.1 - range.0) as f64) / (HNS_PER_SEC as f64);
+            let dev_arg = if iter % 3 == 0 { Some(&warp_dev) } else { None };
+
+            transcode_for_discord_range(&src_mp4, &out_mp4, Some(range), cut_secs, dev_arg, None)
+                .unwrap_or_else(|e| {
+                    panic!("Repeated A/V trim failed on iteration #{iter} (range={range:?}): {e:#}")
+                });
+
+            if iter == 0 {
+                unsafe {
+                    let mt: ID3D11Multithread = warp_dev.cast().unwrap();
+                    assert!(
+                        mt.GetMultithreadProtected().as_bool(),
+                        "create_dxgi_device_manager must enable ID3D11Multithread protection on shared D3D11 devices"
+                    );
+                }
+            }
+
+            let probe = probe_mp4_file(&out_mp4).unwrap();
+            assert!(is_valid_discord_file_size(probe.file_bytes));
+            assert!(probe.has_audio && probe.decoded_audio_packets > 0);
+            assert!(probe.decoded_video_frames > 0 && probe.monotonic_timestamps);
+            fs::remove_file(&out_mp4).unwrap();
+        }
 
         let _ = fs::remove_dir_all(&temp_root);
     }

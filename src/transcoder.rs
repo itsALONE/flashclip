@@ -12,13 +12,13 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-    MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-    MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
+    MF_SINK_WRITER_D3D_MANAGER, MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ANY_STREAM,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
@@ -334,7 +334,7 @@ fn slice_pcm_sample_to_range(
     trim_end_hns: i64,
     sample_rate: u32,
     channels: u32,
-) -> Result<Option<(IMFSample, i64)>> {
+) -> Result<Option<(IMFSample, i64, bool)>> {
     unsafe {
         let contig: IMFMediaBuffer = sample.ConvertToContiguousBuffer()?;
         let mut ptr_data: *mut u8 = ptr::null_mut();
@@ -355,6 +355,7 @@ fn slice_pcm_sample_to_range(
             let _ = contig.Unlock();
             return Ok(None);
         }
+        let reached_trim_end = sample_end_hns >= trim_end_hns;
 
         let skip_frames = if sample_start_hns < trim_start_hns {
             let delta = (trim_start_hns - sample_start_hns) as u64;
@@ -400,7 +401,7 @@ fn slice_pcm_sample_to_range(
         new_sample.SetSampleTime(rebased_pts)?;
         new_sample.SetSampleDuration(new_dur_hns)?;
 
-        Ok(Some((new_sample, rebased_pts)))
+        Ok(Some((new_sample, rebased_pts, reached_trim_end)))
     }
 }
 
@@ -668,6 +669,8 @@ fn execute_single_transcode_pass(
         let target_frame_dur_hns = (HNS_PER_SEC / (plan.fps.max(1) as i64)).max(1);
         let needs_fps_decimation = (plan.fps as u64 * fps_den.max(1) as u64) < (fps_num as u64);
         let mut next_rational_v_slot: u64 = 0;
+        let mut last_written_v_pts: Option<i64> = None;
+        let mut last_written_a_pts: Option<i64> = None;
 
         let mut video_done = false;
         let mut audio_done = out_a_stream.is_none() || src_audio_idx.is_none();
@@ -684,112 +687,153 @@ fn execute_single_transcode_pass(
             let mut timestamp = 0i64;
             let mut sample_opt: Option<IMFSample> = None;
 
-            reader.ReadSample(
-                MF_SOURCE_READER_ALL_STREAMS.0 as u32,
-                0,
-                Some(&mut actual_stream),
-                Some(&mut stream_flags),
-                Some(&mut timestamp),
-                Some(&mut sample_opt),
-            ).with_context(|| {
- format!("SourceReader::ReadSample failed ({backend}, video_done={video_done}, audio_done={audio_done})")
- })?;
-            if stream_flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            // Keep both stream selections stable for the entire lifetime of `IMFSourceReader`:
+            // deselecting a stream mid-read (`SetStreamSelection(..., false)`) while its decoder MFT
+            // still has async work queued can transition the reader into `MF_E_SHUTDOWN` (`0xC00D3E85`)
+            // before the remaining stream finishes draining.
+            let requested_stream = if video_done {
+                src_audio_idx.unwrap_or(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+            } else if audio_done {
+                v_src_id
+            } else {
+                MF_SOURCE_READER_ANY_STREAM.0 as u32
+            };
+            reader
+                .ReadSample(
+                    requested_stream,
+                    0,
+                    Some(&mut actual_stream),
+                    Some(&mut stream_flags),
+                    Some(&mut timestamp),
+                    Some(&mut sample_opt),
+                )
+                .with_context(|| {
+                    format!(
+                        "SourceReader::ReadSample failed ({backend}, requested_stream={requested_stream}, video_done={video_done}, audio_done={audio_done})"
+                    )
+                })?;
+            if stream_flags & (MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
                 bail!("SourceReader reported a fatal error on stream {actual_stream} ({backend})");
             }
 
             let is_eos = (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0;
-            if is_eos {
-                if actual_stream == v_src_id {
-                    video_done = true;
-                } else if Some(actual_stream) == src_audio_idx {
-                    audio_done = true;
+
+            if let Some(sample) = sample_opt {
+                if actual_stream == v_src_id && !video_done {
+                    // Allow 250 µs (`2,500` hns) container timescale rounding tolerance so an exact boundary frame is never skipped:
+                    if timestamp + 2_500 >= trim_start_hns {
+                        if trim_range_hns.is_some() && timestamp >= trim_end_hns - 2_500 {
+                            video_done = true;
+                        } else {
+                            let rebased_pts = (timestamp - trim_start_hns).max(0);
+
+                            if needs_fps_decimation {
+                                let due_pts = ((next_rational_v_slot as u128 * HNS_PER_SEC as u128)
+                                    / (plan.fps as u128))
+                                    as i64;
+                                if rebased_pts + half_src_frame_hns >= due_pts {
+                                    let slot_now = (((rebased_pts + half_src_frame_hns) as u128
+                                        * (plan.fps as u128))
+                                        / (HNS_PER_SEC as u128))
+                                        as u64;
+                                    let chosen_slot = slot_now.max(next_rational_v_slot);
+                                    let raw_pts = ((chosen_slot as u128 * HNS_PER_SEC as u128)
+                                        / (plan.fps as u128))
+                                        as i64;
+                                    let scheduled_pts = last_written_v_pts
+                                        .map_or(raw_pts, |prev| raw_pts.max(prev + 1));
+                                    next_rational_v_slot = chosen_slot + 1;
+                                    last_written_v_pts = Some(scheduled_pts);
+
+                                    sample.SetSampleTime(scheduled_pts)?;
+                                    sample.SetSampleDuration(target_frame_dur_hns)?;
+                                    writer.WriteSample(out_v_stream, &sample).with_context(
+                                        || {
+                                            format!(
+                                                "SinkWriter::WriteSample video failed at {timestamp} hns ({backend})"
+                                            )
+                                        },
+                                    )?;
+                                }
+                            } else {
+                                let scheduled_pts = last_written_v_pts
+                                    .map_or(rebased_pts, |prev| rebased_pts.max(prev + 1));
+                                last_written_v_pts = Some(scheduled_pts);
+                                sample.SetSampleTime(scheduled_pts)?;
+                                if trim_range_hns.is_some() {
+                                    let rem = (trim_end_hns - timestamp).max(1);
+                                    let dur = sample
+                                        .GetSampleDuration()
+                                        .unwrap_or(target_frame_dur_hns)
+                                        .max(1)
+                                        .min(rem);
+                                    sample.SetSampleDuration(dur)?;
+                                }
+                                writer.WriteSample(out_v_stream, &sample).with_context(|| {
+                                    format!(
+                                        "SinkWriter::WriteSample video failed at {timestamp} hns ({backend})"
+                                    )
+                                })?;
+                            }
+                        }
+                    }
+                } else if Some(actual_stream) == src_audio_idx
+                    && !audio_done
+                    && let Some(out_a) = out_a_stream
+                {
+                    if trim_range_hns.is_some() {
+                        if timestamp >= trim_end_hns {
+                            audio_done = true;
+                        } else {
+                            let clipped = slice_pcm_sample_to_range(
+                                &sample,
+                                timestamp,
+                                trim_start_hns,
+                                trim_end_hns,
+                                decoded_sr,
+                                decoded_ch,
+                            )
+                            .context("Trimming decoded PCM failed")?;
+                            if let Some((clipped_sample, rebased_a_pts, reached_trim_end)) = clipped
+                            {
+                                let scheduled_a_pts = last_written_a_pts
+                                    .map_or(rebased_a_pts, |prev| rebased_a_pts.max(prev));
+                                last_written_a_pts = Some(scheduled_a_pts);
+                                clipped_sample.SetSampleTime(scheduled_a_pts)?;
+                                writer.WriteSample(out_a, &clipped_sample).with_context(|| {
+                                    format!(
+                                        "SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})"
+                                    )
+                                })?;
+                                if reached_trim_end {
+                                    audio_done = true;
+                                }
+                            }
+                        }
+                    } else {
+                        let raw_a_pts = timestamp.max(0);
+                        let scheduled_a_pts =
+                            last_written_a_pts.map_or(raw_a_pts, |prev| raw_a_pts.max(prev));
+                        last_written_a_pts = Some(scheduled_a_pts);
+                        sample.SetSampleTime(scheduled_a_pts)?;
+                        writer.WriteSample(out_a, &sample).with_context(|| {
+                            format!(
+                                "SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})"
+                            )
+                        })?;
+                    }
                 }
             }
 
-            let Some(sample) = sample_opt else {
-                continue;
-            };
-
-            if actual_stream == v_src_id && !video_done {
-                // Allow 250 µs (`2,500` hns) container timescale rounding tolerance so an exact boundary frame is never skipped:
-                if timestamp + 2_500 < trim_start_hns {
-                    // Decoded IDR preroll frame prior to requested cut start: drop after updating decoder reference state!
-                    continue;
-                }
-                if trim_range_hns.is_some() && timestamp >= trim_end_hns - 2_500 {
+            if is_eos {
+                if actual_stream == v_src_id || requested_stream == v_src_id {
                     video_done = true;
-                    let _ = reader.SetStreamSelection(v_src_id, false);
-                    continue;
                 }
-
-                let rebased_pts = (timestamp - trim_start_hns).max(0);
-
-                if needs_fps_decimation {
-                    let due_pts = ((next_rational_v_slot as u128 * HNS_PER_SEC as u128)
-                        / (plan.fps as u128)) as i64;
-                    if rebased_pts + half_src_frame_hns < due_pts {
-                        continue;
-                    }
-                    let slot_now = (((rebased_pts + half_src_frame_hns) as u128
-                        * (plan.fps as u128))
-                        / (HNS_PER_SEC as u128)) as u64;
-                    let chosen_slot = slot_now.max(next_rational_v_slot);
-                    let scheduled_pts =
-                        ((chosen_slot as u128 * HNS_PER_SEC as u128) / (plan.fps as u128)) as i64;
-                    next_rational_v_slot = chosen_slot + 1;
-
-                    let _ = sample.SetSampleTime(scheduled_pts);
-                    let _ = sample.SetSampleDuration(target_frame_dur_hns);
-                } else {
-                    let _ = sample.SetSampleTime(rebased_pts);
-                    if trim_range_hns.is_some() {
-                        let rem = (trim_end_hns - timestamp).max(1);
-                        let dur = sample
-                            .GetSampleDuration()
-                            .unwrap_or(target_frame_dur_hns)
-                            .max(1)
-                            .min(rem);
-                        let _ = sample.SetSampleDuration(dur);
-                    }
-                }
-
-                writer.WriteSample(out_v_stream, &sample).with_context(|| {
-                    format!("SinkWriter::WriteSample video failed at {timestamp} hns ({backend})")
-                })?;
-            } else if Some(actual_stream) == src_audio_idx
-                && !audio_done
-                && let Some(out_a) = out_a_stream
-            {
-                if trim_range_hns.is_some() {
-                    if timestamp >= trim_end_hns {
-                        audio_done = true;
-                        if let Some(a_src) = src_audio_idx {
-                            let _ = reader.SetStreamSelection(a_src, false);
-                        }
-                        continue;
-                    }
-                    let clipped = slice_pcm_sample_to_range(
-                        &sample,
-                        timestamp,
-                        trim_start_hns,
-                        trim_end_hns,
-                        decoded_sr,
-                        decoded_ch,
-                    )
-                    .context("Trimming decoded PCM failed")?;
-                    if let Some((clipped_sample, _pts)) = clipped {
-                        writer.WriteSample(out_a, &clipped_sample).with_context(|| {
- format!("SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})")
-})?;
-                    }
-                } else {
-                    let _ = sample.SetSampleTime(timestamp.max(0));
-                    writer.WriteSample(out_a, &sample).with_context(|| {
-                        format!(
-                            "SinkWriter::WriteSample audio failed at {timestamp} hns ({backend})"
-                        )
-                    })?;
+                if Some(actual_stream) == src_audio_idx
+                    || Some(requested_stream) == src_audio_idx
+                    || requested_stream == MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32
+                {
+                    audio_done = true;
                 }
             }
         }
