@@ -6,19 +6,23 @@ The test desktop ran Windows build 26300.10251 with a GeForce RTX 4070 Ti SUPER 
 
 | Check | Observed result |
 | --- | --- |
-| MSVC x64 release | 2,310,144 bytes (2.203125 MiB), up 55,808 bytes from Phase 2 |
+| MSVC x64 release | 2,307,584 bytes (2.200684 MiB), up 53,248 bytes from Phase 2 |
 | Import table | AMD64 PE32+, 24 descriptors for 23 distinct Windows DLLs, no external CRT or delay imports |
 | Formatting and Clippy | Passed with warnings denied on all targets |
-| Tests | 107 passed, including the original 98. The separate GPU test also passed. |
+| Tests | 108 passed, including the original 98. The separate GPU test also passed. |
 | Direct2D FP16 test | With a 1,000-nit peak and 200-nit white, eight gray levels mapped to 0, 76, 142, 194, 230, 244, 250 and 252. The warm patch retained R > G > B. |
-| Native 1440p60, 300 s | Prior runs ended when the desktop session was interrupted before export. The isolated folder contained zero files at 132 s. |
-| Fit 1080p60, 32 MiB fixed | 31.36 MiB charged with no pressure drops. Full 18.75 s, Quick 5,117,080 bytes, Trim 8,989,324 bytes. Limited BT.709 and audio probes passed. |
-| Preset changes and steady capture | 720p and native ready in 501 and 601 ms. In 30 s, 1,788 submissions with zero additional dropped slots, 59.99 encoded fps at the last sample and 589 handles. Maximum of two snapshot measurements was 6 µs. |
-| Pause and resume | Replay charges returned to zero. Paused process working set 47.05 MiB, private memory 106.30 MiB and 431 handles. Resume reached Ready in a new epoch. |
+| Native 1440p60, 300 s | Passed. Full 300.03198 s (8,497,109 bytes), Quick 20.01665 s (430,184 bytes), Trim 20.01065 s (429,773 bytes). Full and Quick contained limited BT.709 tags. All three had decodable audio and monotonic sample probes. |
+| Fit 1080p60, 32 MiB fixed | 31.86 MiB charged with no pressure drops. The 24 s run saw 571 fresh frames. Full 18.77 s, Quick 5,776,178 bytes, Trim 7,497,121 bytes. Limited BT.709 and audio probes passed. |
+| Preset changes and steady capture | An earlier two-switch trial reached 720p and native in 501 and 601 ms. In 30 s, 1,788 submissions with zero additional dropped slots, 59.99 encoded fps at the last sample and 589 handles. Maximum of two snapshot measurements was 6 µs. |
+| Pause and resume | Replay charges returned to zero. In that two-switch trial the paused process used 47.05 MiB working set, 106.30 MiB private memory and 431 handles. Resume reached Ready in a new epoch. |
 
-The standalone probe detected both SDR displays. It reported 2,076,672 private bytes and 180 handles. The smoke and soak checks left the clipboard untouched. The release verification script also rejected a test file with a substituted DLL and a file at exactly 3,000,000 bytes.
+The five-minute check saw one fresh WGC frame and 18,001 duplicate submissions. It establishes retention and export on a static input. It cannot establish motion fidelity or rule out a stalled source. The isolated folder was empty before saving. Full and Quick snapshots took 100 and 15 µs. Full, Trim and Quick saves took 6,529, 2,336 and 2,696 ms. The replay charge was 11.89 MiB. Sampling every 0.5 seconds gave peaks of 165.42 MiB private and 90.62 MiB working set before 300 seconds. During the remaining 13 seconds including export the peaks were 571.16 and 362.25 MiB, respectively. These are sampled maxima from one run.
 
-The local candidate SHA-256 is `8C1D764F40BE2B3881425B8EDDC5DDF972B82367DC6DDAC6F73A5D0ED3A09559`. Recompute the digest for the exact executable selected for distribution. The Phase 2 reference was 2,254,336 bytes. The shipping target is below 3,000,000 bytes and the absolute ceiling is below 4,000,000.
+The standalone probe detected both SDR displays. It reported 2,068,480 private bytes and 179 handles. The smoke and soak checks left the clipboard untouched. The release verification script also rejected a test file with a substituted DLL and a file at exactly 3,000,000 bytes.
+
+The local candidate SHA-256 is `0E20AD8F919FEA6BEFAAFCE49FBD21DB892CAE57A897D0B7746678F14D1CE3E8`. Recompute the digest for the exact executable selected for distribution. The Phase 2 reference was 2,254,336 bytes. The shipping target is below 3,000,000 bytes and the absolute ceiling is below 4,000,000.
+
+One five-minute trial saved 299.95 seconds. The readiness check had counted video ahead of the last complete AAC packet. The reported duration now uses the same end point as the snapshot. A regression test covers the 50 ms lag and subsequent recovery. Under load a separate stop-fence test occasionally polled before the worker published a privacy change. It now waits for delivery with a deadline, preserving the 12 ms stop timeout and all original assertions.
 
 A five-second trial initially counted startup losses against steady capture. The harness now measures submitted and dropped slot deltas starting at the first Ready sample and rejects loss of 1% or more. A regression test covers that exact boundary. The synthetic two-hour test exercises 432,000 slots and 120 epochs with snapshot pins and lease turnover. It does not exercise the driver for two hours.
 
