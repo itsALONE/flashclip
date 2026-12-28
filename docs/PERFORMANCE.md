@@ -6,7 +6,7 @@ The test desktop ran Windows build 26300.10251 with a GeForce RTX 4070 Ti SUPER 
 
 | Check | Observed result |
 | --- | --- |
-| MSVC x64 release | 2,307,584 bytes (2.200684 MiB), up 53,248 bytes from Phase 2 |
+| MSVC x64 release | 2,312,192 bytes (2.205078 MiB), up 57,856 bytes from Phase 2 |
 | Import table | AMD64 PE32+, 24 descriptors for 23 distinct Windows DLLs, no external CRT or delay imports |
 | Formatting and Clippy | Passed with warnings denied on all targets |
 | Tests | 108 passed, including the original 98. The separate GPU test also passed. |
@@ -20,7 +20,7 @@ The five-minute check saw one fresh WGC frame and 18,001 duplicate submissions. 
 
 The standalone probe detected both SDR displays. It reported 2,068,480 private bytes and 179 handles. The smoke and soak checks left the clipboard untouched. The release verification script also rejected a test file with a substituted DLL and a file at exactly 3,000,000 bytes.
 
-The local candidate SHA-256 is `0E20AD8F919FEA6BEFAAFCE49FBD21DB892CAE57A897D0B7746678F14D1CE3E8`. Recompute the digest for the exact executable selected for distribution. The Phase 2 reference was 2,254,336 bytes. The shipping target is below 3,000,000 bytes and the absolute ceiling is below 4,000,000.
+The local candidate SHA-256 is `59DFAB08993B989C88D602816669D2E8345E3A046FD0576417D092FED70D9655`. Recompute the digest for the exact executable selected for distribution. The Phase 2 reference was 2,254,336 bytes. The shipping target is below 3,000,000 bytes and the absolute ceiling is below 4,000,000.
 
 One five-minute trial saved 299.95 seconds. The readiness check had counted video ahead of the last complete AAC packet. The reported duration now uses the same end point as the snapshot. A regression test covers the 50 ms lag and subsequent recovery. Under load a separate stop-fence test occasionally polled before the worker published a privacy change. It now waits for delivery with a deadline, preserving the 12 ms stop timeout and all original assertions.
 

@@ -23,7 +23,7 @@ FlashClip keeps an instant replay of a Windows 11 x64 monitor in RAM. Run `flash
 
 The single Rust executable uses the static MSVC CRT and Windows Graphics Capture, D3D11, Direct2D, Media Foundation and WASAPI. It needs working Windows media components and a compatible hardware H.264 encoder. No separate runtime, capture driver, FFmpeg package or administrator setup is required. Windows capture permission, protected content, remote sessions and individual games can restrict capture. Close other recorders if the hardware encoder is busy.
 
-On active HDR outputs FlashClip requests FP16 scRGB and uses the display peak and Windows SDR white level to map highlights into SDR before NV12 conversion. The target is limited-range BT.709. There is no HDR10 passthrough. If HDR metadata or GPU mapping fails, switch to SDR and refresh the displays. Physical HDR comparisons and additional GPU combinations are tracked in [the verification report](docs/PERFORMANCE.md).
+On active HDR outputs FlashClip requests FP16 scRGB and uses the display peak and Windows SDR white level to map highlights into SDR before NV12 conversion. The target is limited-range BT.709. There is no HDR10 passthrough. If HDR metadata, adapter support or GPU mapping fails, FlashClip retries the same monitor through its SDR capture path and reports that HDR mapping was unavailable. Physical HDR comparisons and additional GPU combinations are tracked in [the verification report](docs/PERFORMANCE.md).
 
 ## Portable use and upgrades
 

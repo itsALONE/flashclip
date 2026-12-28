@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use windows::Win32::System::Com::COINIT_MULTITHREADED;
@@ -4752,7 +4752,7 @@ fn run_supervisor_loop(
                 snap.encoded_fps = pipe.measured_fps;
                 snap.encoder_name = pipe.video_encoder.encoder_name().to_string();
                 snap.is_hardware_encoder = pipe.video_encoder.is_hardware();
-                snap.hdr_warning = pipe.display.hdr_active;
+                snap.hdr_warning = pipe.display.hdr_active && pipe.capturer.hdr_mapped();
                 snap.frames = pipe.frames;
                 snap.frames.gpu_bytes = gpu_bytes;
                 snap.frames.submitted = pipe.video_encoder.submitted();
@@ -4807,6 +4807,29 @@ fn run_supervisor_loop(
 }
 
 fn build_epoch_pipeline(
+    epoch: u64,
+    display: &DisplayCandidate,
+    bound_game: Option<GameIdentity>,
+    cfg: &FlashClipConfig,
+) -> Result<LivePipeline> {
+    match build_epoch_pipeline_attempt(epoch, display, bound_game.clone(), cfg) {
+        Ok(pipe) => Ok(pipe),
+        Err(error) if display.hdr_active && format!("{error:#}").contains("HDR unsupported") => {
+            // Keep the monitor and adapter selection, but use the SDR WGC path when the
+            // optional FP16/Direct2D graph is unavailable on this adapter or driver.
+            // The failed attempt owns only local COM/GPU handles, so dropping its error
+            // and retrying here releases them before the fallback starts.
+            let mut sdr_display = display.clone();
+            sdr_display.hdr_active = false;
+            sdr_display.hdr_profile = None;
+            build_epoch_pipeline_attempt(epoch, &sdr_display, bound_game, cfg)
+                .with_context(|| format!("HDR mapping unavailable, using SDR capture: {error:#}"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn build_epoch_pipeline_attempt(
     epoch: u64,
     display: &DisplayCandidate,
     bound_game: Option<GameIdentity>,

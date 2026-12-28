@@ -814,6 +814,39 @@ impl GpuScreenCapturer {
         (self.out_width, self.out_height)
     }
 
+    pub fn hdr_mapped(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// Switch an active HDR pool to the ordinary SDR path after a runtime tone-map
+    /// failure. Recreate drops the old pool and converter before the new graph is
+    /// published, so no frame can retain the retired FP16 resources.
+    fn fallback_to_sdr(&mut self) -> Result<()> {
+        if self.profile.is_none() {
+            return Ok(());
+        }
+        self.cached_static_slot = None;
+        self.frame_pool
+            .Recreate(
+                &self.winrt_device,
+                pool_format(false),
+                2,
+                self.pool_size,
+            )
+            .context("SDR fallback frame-pool recreation failed")?;
+        self.gpu_converter = GpuNv12Converter::new(
+            &self.device,
+            &self.context,
+            (self.src_width, self.src_height),
+            None,
+            self.out_width,
+            self.out_height,
+            self.fps,
+        )?;
+        self.profile = None;
+        Ok(())
+    }
+
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }
@@ -978,6 +1011,10 @@ impl GpuScreenCapturer {
                         qpc_hns: frame_qpc_hns,
                         is_duplicate: false,
                     });
+                }
+                Err(e) if self.profile.is_some() && format!("{e:#}").contains("HDR unsupported") => {
+                    self.fallback_to_sdr()?;
+                    return Ok(AcquireFrameOutcome::WarmingEmpty);
                 }
                 Err(e) => {
                     let reason_res = unsafe { self.device.GetDeviceRemovedReason() };
