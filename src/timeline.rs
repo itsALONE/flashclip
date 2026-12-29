@@ -140,6 +140,15 @@ impl EpochTimeline {
         }
     }
 
+    /// Absorbs a transient `VideoTickDecision::Discontinuity` gap in standalone preview capture
+    /// so the timeline resumes pacing smoothly instead of repeatedly returning `Discontinuity`.
+    pub fn absorb_discontinuity(&mut self, gap_hns: i64) {
+        let shift = gap_hns
+            .saturating_sub(self.nominal_frame_duration_hns())
+            .max(0);
+        self.paused_accum_hns = self.paused_accum_hns.saturating_add(shift);
+    }
+
     /// Maps a raw 100-ns QPC timestamp (`SystemRelativeTime` or WASAPI `u64QPCPosition`)
     /// onto this epoch's pause-adjusted relative timeline (`None` if before video origin).
     pub fn qpc_to_epoch_pts(&self, sample_qpc_hns: i64) -> Option<i64> {

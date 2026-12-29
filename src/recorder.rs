@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
-use crossbeam_channel::{Receiver, Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSinkWriter, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFCreateAttributes,
     MFCreateSinkWriterFromURL,
@@ -37,10 +37,6 @@ const MAX_STARTUP_QUEUE_PACKETS: usize = 64;
 const DISK_SPACE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum queued media packets before dropping high-rate A/V frames on a stalled disk.
 pub const MEDIA_PACKET_QUEUE_CAP: usize = 1024;
-/// Dedicated FIFO headroom slots reserved exclusively for control commands (`BeginOrRollSegment`,
-/// `UpdateSequenceHeader`, `UpdateAudioFormat`, `FlushRetiredEpoch`, `FinalizeStop`, `Shutdown`)
-/// so `ManualRecorderWorker::send` NEVER blocks the real-time capture/privacy supervisor thread!
-const CONTROL_HEADROOM_SLOTS: usize = 128;
 
 fn allocate_unique_rec_partial_path(dir: &Path) -> PathBuf {
     let ts = Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
@@ -548,35 +544,100 @@ pub enum RecorderWorkerCmd {
     Shutdown,
 }
 
+enum RecorderControlMsg {
+    BeginOrRollSegment {
+        session_id: u64,
+        epoch: u64,
+        game_name: String,
+        output_root: PathBuf,
+        video_cfg: VideoCodecConfig,
+        initial_audio_cfg: Option<AudioCodecConfig>,
+        expect_audio: bool,
+        announce_start: bool,
+        play_chime: bool,
+    },
+    UpdateSequenceHeader {
+        epoch: u64,
+        sequence_header: Vec<u8>,
+    },
+    UpdateAudioFormat {
+        epoch: u64,
+        audio_cfg: Option<AudioCodecConfig>,
+    },
+    FlushRetiredEpoch {
+        retired_epoch: u64,
+    },
+    FinalizeStop {
+        play_chime: bool,
+        reason: Option<String>,
+    },
+    Shutdown,
+}
+
+enum RecorderMediaMsg {
+    VideoPacket { epoch: u64, packet: EncodedPacket },
+    AudioPacket { epoch: u64, packet: EncodedPacket },
+}
+
 /// Background MTA worker streaming already-encoded live H.264/AAC packets directly to disk with flat RAM usage.
+///
+/// Architecture invariants:
+/// 1. High-rate media packets use a strictly bounded (`MEDIA_PACKET_QUEUE_CAP`) non-blocking channel so disk stalls
+///    can NEVER block the live capture supervisor or grow RAM unboundedly.
+/// 2. Control boundaries (`BeginOrRollSegment`, `UpdateSequenceHeader`, `UpdateAudioFormat`, `FlushRetiredEpoch`,
+///    `FinalizeStop`, `Shutdown`) flow over a dedicated lossless control channel stamped with a shared monotonic
+///    sequence number (`seq`) so control commands are NEVER evicted by media backpressure while preserving exact
+///    FIFO ordering against queued media packets.
+/// 3. Each recording session carries a monotonic `session_id`; only involuntary worker errors (e.g. disk full)
+///    set `auto_stopped_session_id == current_session_id`, eliminating startup and rapid `Stop -> Start` races.
 pub struct ManualRecorderWorker {
-    tx: Option<Sender<RecorderWorkerCmd>>,
+    ctrl_tx: Option<Sender<(u64, RecorderControlMsg)>>,
+    media_tx: Option<Sender<(u64, RecorderMediaMsg)>>,
+    next_seq: AtomicU64,
+    current_session_id: AtomicU64,
+    auto_stopped_session_id: Arc<AtomicU64>,
     active_flag: Arc<AtomicBool>,
     recorded_hns: Arc<AtomicU64>,
+    dropped_media_packets: AtomicU64,
     handle: Option<JoinHandle<()>>,
 }
 
 impl ManualRecorderWorker {
     pub fn spawn(ui_tx: Sender<UiEvent>, wake: Option<UiWakeHandle>) -> Self {
-        let (tx, rx) =
-            bounded::<RecorderWorkerCmd>(MEDIA_PACKET_QUEUE_CAP + CONTROL_HEADROOM_SLOTS);
+        let (ctrl_tx, ctrl_rx) = unbounded::<(u64, RecorderControlMsg)>();
+        let (media_tx, media_rx) = bounded::<(u64, RecorderMediaMsg)>(MEDIA_PACKET_QUEUE_CAP);
         let active_flag = Arc::new(AtomicBool::new(false));
         let recorded_hns = Arc::new(AtomicU64::new(0));
+        let auto_stopped_session_id = Arc::new(AtomicU64::new(0));
 
         let active_cl = Arc::clone(&active_flag);
         let rec_hns_cl = Arc::clone(&recorded_hns);
+        let auto_stop_cl = Arc::clone(&auto_stopped_session_id);
 
         let handle = thread::Builder::new()
             .name("flashclip-manual-recorder".to_string())
             .spawn(move || {
-                Self::worker_loop(rx, active_cl, rec_hns_cl, ui_tx, wake);
+                Self::worker_loop(
+                    ctrl_rx,
+                    media_rx,
+                    active_cl,
+                    rec_hns_cl,
+                    auto_stop_cl,
+                    ui_tx,
+                    wake,
+                );
             })
             .expect("Failed spawning flashclip-manual-recorder thread");
 
         Self {
-            tx: Some(tx),
+            ctrl_tx: Some(ctrl_tx),
+            media_tx: Some(media_tx),
+            next_seq: AtomicU64::new(1),
+            current_session_id: AtomicU64::new(0),
+            auto_stopped_session_id,
             active_flag,
             recorded_hns,
+            dropped_media_packets: AtomicU64::new(0),
             handle: Some(handle),
         }
     }
@@ -586,49 +647,157 @@ impl ManualRecorderWorker {
         self.active_flag.load(Ordering::Acquire)
     }
 
+    /// Returns `true` ONLY when the background worker involuntarily aborted the currently armed recording session
+    /// (e.g. disk full or unrecoverable I/O error)—never falsely `true` during async startup or rapid `Stop -> Start`.
+    #[inline]
+    pub fn was_current_session_auto_stopped(&self) -> bool {
+        let cur = self.current_session_id.load(Ordering::Acquire);
+        cur != 0 && self.auto_stopped_session_id.load(Ordering::Acquire) == cur
+    }
+
+    #[inline]
+    pub fn dropped_media_packets(&self) -> u64 {
+        self.dropped_media_packets.load(Ordering::Acquire)
+    }
+
     #[inline]
     pub fn recorded_secs(&self) -> u32 {
         (self.recorded_hns.load(Ordering::Acquire) / (HNS_PER_SEC as u64)) as u32
     }
 
     pub fn send(&self, cmd: RecorderWorkerCmd) -> bool {
-        let Some(ref tx) = self.tx else {
-            return false;
-        };
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
         match cmd {
-            // Control boundaries use the 128 reserved FIFO headroom slots above `MEDIA_PACKET_QUEUE_CAP`
-            // via non-blocking `try_send`, guaranteeing strict FIFO ordering with zero supervisor blocking:
-            RecorderWorkerCmd::BeginOrRollSegment { .. }
-            | RecorderWorkerCmd::UpdateSequenceHeader { .. }
-            | RecorderWorkerCmd::UpdateAudioFormat { .. }
-            | RecorderWorkerCmd::FlushRetiredEpoch { .. }
-            | RecorderWorkerCmd::FinalizeStop { .. }
-            | RecorderWorkerCmd::Shutdown => tx.try_send(cmd).is_ok(),
-            // High-rate media packets stop at `MEDIA_PACKET_QUEUE_CAP`, preserving all 128 control slots
-            // and never freezing the live 60/120fps capture supervisor if a disk stalls:
-            RecorderWorkerCmd::VideoPacket { .. } | RecorderWorkerCmd::AudioPacket { .. } => {
-                if tx.len() >= MEDIA_PACKET_QUEUE_CAP {
+            RecorderWorkerCmd::VideoPacket { epoch, packet } => {
+                let Some(ref mtx) = self.media_tx else {
                     return false;
+                };
+                if mtx
+                    .try_send((seq, RecorderMediaMsg::VideoPacket { epoch, packet }))
+                    .is_ok()
+                {
+                    true
+                } else {
+                    self.dropped_media_packets.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
-                tx.try_send(cmd).is_ok()
+            }
+            RecorderWorkerCmd::AudioPacket { epoch, packet } => {
+                let Some(ref mtx) = self.media_tx else {
+                    return false;
+                };
+                if mtx
+                    .try_send((seq, RecorderMediaMsg::AudioPacket { epoch, packet }))
+                    .is_ok()
+                {
+                    true
+                } else {
+                    self.dropped_media_packets.fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            }
+            RecorderWorkerCmd::BeginOrRollSegment {
+                epoch,
+                game_name,
+                output_root,
+                video_cfg,
+                initial_audio_cfg,
+                expect_audio,
+                announce_start,
+                play_chime,
+            } => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                let session_id =
+                    if announce_start || self.current_session_id.load(Ordering::Acquire) == 0 {
+                        self.current_session_id.fetch_add(1, Ordering::AcqRel) + 1
+                    } else {
+                        self.current_session_id.load(Ordering::Acquire)
+                    };
+                ctx.send((
+                    seq,
+                    RecorderControlMsg::BeginOrRollSegment {
+                        session_id,
+                        epoch,
+                        game_name,
+                        output_root,
+                        video_cfg,
+                        initial_audio_cfg,
+                        expect_audio,
+                        announce_start,
+                        play_chime,
+                    },
+                ))
+                .is_ok()
+            }
+            RecorderWorkerCmd::UpdateSequenceHeader {
+                epoch,
+                sequence_header,
+            } => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                ctx.send((
+                    seq,
+                    RecorderControlMsg::UpdateSequenceHeader {
+                        epoch,
+                        sequence_header,
+                    },
+                ))
+                .is_ok()
+            }
+            RecorderWorkerCmd::UpdateAudioFormat { epoch, audio_cfg } => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                ctx.send((
+                    seq,
+                    RecorderControlMsg::UpdateAudioFormat { epoch, audio_cfg },
+                ))
+                .is_ok()
+            }
+            RecorderWorkerCmd::FlushRetiredEpoch { retired_epoch } => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                ctx.send((seq, RecorderControlMsg::FlushRetiredEpoch { retired_epoch }))
+                    .is_ok()
+            }
+            RecorderWorkerCmd::FinalizeStop { play_chime, reason } => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                ctx.send((seq, RecorderControlMsg::FinalizeStop { play_chime, reason }))
+                    .is_ok()
+            }
+            RecorderWorkerCmd::Shutdown => {
+                let Some(ref ctx) = self.ctrl_tx else {
+                    return false;
+                };
+                ctx.send((seq, RecorderControlMsg::Shutdown)).is_ok()
             }
         }
     }
 
     pub fn shutdown_and_join(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.try_send(RecorderWorkerCmd::Shutdown);
-            drop(tx);
+        if let Some(ctx) = self.ctrl_tx.take() {
+            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+            let _ = ctx.send((seq, RecorderControlMsg::Shutdown));
+            drop(ctx);
         }
+        drop(self.media_tx.take());
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
 
     fn worker_loop(
-        rx: Receiver<RecorderWorkerCmd>,
+        ctrl_rx: Receiver<(u64, RecorderControlMsg)>,
+        media_rx: Receiver<(u64, RecorderMediaMsg)>,
         active_flag: Arc<AtomicBool>,
         recorded_hns: Arc<AtomicU64>,
+        auto_stopped_session_id: Arc<AtomicU64>,
         ui_tx: Sender<UiEvent>,
         wake: Option<UiWakeHandle>,
     ) {
@@ -648,7 +817,9 @@ impl ManualRecorderWorker {
         };
 
         let mut current_seg: Option<StreamingMp4Segment> = None;
+        let mut active_session_id: u64 = 0;
         let mut cumulative_prior_segments_hns: u64 = 0;
+        let mut peeked_media: Option<(u64, RecorderMediaMsg)> = None;
 
         let notify_ui = |ev: UiEvent| {
             let _ = ui_tx.try_send(ev);
@@ -657,9 +828,168 @@ impl ManualRecorderWorker {
             }
         };
 
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                RecorderWorkerCmd::BeginOrRollSegment {
+        let process_media = |msg: RecorderMediaMsg,
+                             current_seg: &mut Option<StreamingMp4Segment>,
+                             active_session_id: u64,
+                             cumulative_prior_segments_hns: &mut u64| {
+            let mut write_err = None;
+            match msg {
+                RecorderMediaMsg::VideoPacket { epoch, packet } => {
+                    if let Some(seg) = current_seg.as_mut()
+                        && seg.epoch() == epoch
+                    {
+                        match seg.push_video_packet(packet) {
+                            Ok(_) => {
+                                let total_hns = cumulative_prior_segments_hns
+                                    .saturating_add(seg.recorded_duration_hns().max(0) as u64);
+                                recorded_hns.store(total_hns, Ordering::Release);
+                            }
+                            Err(e) => write_err = Some(e),
+                        }
+                    }
+                }
+                RecorderMediaMsg::AudioPacket { epoch, packet } => {
+                    if let Some(seg) = current_seg.as_mut()
+                        && seg.epoch() == epoch
+                        && let Err(e) = seg.push_audio_packet(packet)
+                    {
+                        write_err = Some(e);
+                    }
+                }
+            }
+            if let Some(err) = write_err {
+                // Auto-salvage already-written frames cleanly on disk full or mid-stream I/O error!
+                let salvaged = current_seg
+                    .take()
+                    .and_then(|s| s.finalize_and_publish().ok().flatten());
+                active_flag.store(false, Ordering::Release);
+                recorded_hns.store(0, Ordering::Release);
+                *cumulative_prior_segments_hns = 0;
+                if active_session_id != 0 {
+                    auto_stopped_session_id.store(active_session_id, Ordering::Release);
+                }
+                if let Some(fin) = salvaged {
+                    notify_ui(UiEvent::RecordingStopped {
+                        path: Some(fin.path),
+                        bytes: fin.bytes,
+                        duration_secs: fin.duration_secs,
+                        play_chime: false,
+                        reason: Some(format!("Auto-saved & stopped ({err})")),
+                    });
+                } else {
+                    notify_ui(UiEvent::RecordingFailed {
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        };
+
+        let drain_media_before_seq =
+            |ctrl_seq: u64,
+             peeked_media: &mut Option<(u64, RecorderMediaMsg)>,
+             current_seg: &mut Option<StreamingMp4Segment>,
+             active_session_id: u64,
+             cumulative_prior_segments_hns: &mut u64| {
+                for _ in 0..=MEDIA_PACKET_QUEUE_CAP {
+                    if peeked_media.is_none() {
+                        match media_rx.try_recv() {
+                            Ok(m) => *peeked_media = Some(m),
+                            Err(_) => break,
+                        }
+                    }
+                    if peeked_media
+                        .as_ref()
+                        .is_some_and(|(mseq, _)| *mseq < ctrl_seq)
+                    {
+                        let (_, m) = peeked_media.take().unwrap();
+                        process_media(
+                            m,
+                            current_seg,
+                            active_session_id,
+                            cumulative_prior_segments_hns,
+                        );
+                    } else {
+                        break;
+                    }
+                }
+            };
+
+        loop {
+            // Check already-peeked media against any ready control command first so exact `seq` order is preserved:
+            let next_ctrl = match ctrl_rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    if let Some((_, m)) = peeked_media.take() {
+                        process_media(
+                            m,
+                            &mut current_seg,
+                            active_session_id,
+                            &mut cumulative_prior_segments_hns,
+                        );
+                        continue;
+                    }
+                    // Block cleanly until either control or media arrives:
+                    let mut got_ctrl = None;
+                    let mut got_media = None;
+                    let mut disconnected = false;
+                    select! {
+                        recv(ctrl_rx) -> res => match res {
+                            Ok(c) => got_ctrl = Some(c),
+                            Err(_) => disconnected = true,
+                        },
+                        recv(media_rx) -> res => match res {
+                            Ok(m) => got_media = Some(m),
+                            Err(_) => {
+                                // Media channel closed; fall back to draining remaining control channel:
+                                match ctrl_rx.recv() {
+                                    Ok(c) => got_ctrl = Some(c),
+                                    Err(_) => disconnected = true,
+                                }
+                            }
+                        }
+                    }
+                    if disconnected {
+                        break;
+                    }
+                    if let Some(m) = got_media {
+                        // Re-check if a lower-seq control command arrived concurrently:
+                        if let Ok(c) = ctrl_rx.try_recv() {
+                            peeked_media = Some(m);
+                            Some(c)
+                        } else {
+                            process_media(
+                                m.1,
+                                &mut current_seg,
+                                active_session_id,
+                                &mut cumulative_prior_segments_hns,
+                            );
+                            continue;
+                        }
+                    } else {
+                        got_ctrl
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+            };
+
+            let Some((ctrl_seq, ctrl_cmd)) = next_ctrl else {
+                continue;
+            };
+
+            // Preserve exact FIFO ordering for non-shutdown control commands against queued media packets:
+            if !matches!(ctrl_cmd, RecorderControlMsg::Shutdown) {
+                drain_media_before_seq(
+                    ctrl_seq,
+                    &mut peeked_media,
+                    &mut current_seg,
+                    active_session_id,
+                    &mut cumulative_prior_segments_hns,
+                );
+            }
+
+            match ctrl_cmd {
+                RecorderControlMsg::BeginOrRollSegment {
+                    session_id,
                     epoch,
                     game_name,
                     output_root,
@@ -690,6 +1020,7 @@ impl ManualRecorderWorker {
                         }
                     }
 
+                    active_session_id = session_id;
                     if announce_start {
                         cumulative_prior_segments_hns = 0;
                         recorded_hns.store(0, Ordering::Release);
@@ -710,7 +1041,7 @@ impl ManualRecorderWorker {
                         });
                     }
                 }
-                RecorderWorkerCmd::UpdateSequenceHeader {
+                RecorderControlMsg::UpdateSequenceHeader {
                     epoch,
                     sequence_header,
                 } => {
@@ -720,7 +1051,7 @@ impl ManualRecorderWorker {
                         seg.update_sequence_header(&sequence_header);
                     }
                 }
-                RecorderWorkerCmd::UpdateAudioFormat { epoch, audio_cfg } => {
+                RecorderControlMsg::UpdateAudioFormat { epoch, audio_cfg } => {
                     let res = if let Some(ref mut seg) = current_seg
                         && seg.epoch() == epoch
                     {
@@ -733,79 +1064,15 @@ impl ManualRecorderWorker {
                         active_flag.store(false, Ordering::Release);
                         recorded_hns.store(0, Ordering::Release);
                         cumulative_prior_segments_hns = 0;
+                        if active_session_id != 0 {
+                            auto_stopped_session_id.store(active_session_id, Ordering::Release);
+                        }
                         notify_ui(UiEvent::RecordingFailed {
                             error: format!("{e:#}"),
                         });
                     }
                 }
-                RecorderWorkerCmd::VideoPacket { epoch, packet } => {
-                    let mut write_err = None;
-                    if let Some(ref mut seg) = current_seg
-                        && seg.epoch() == epoch
-                    {
-                        match seg.push_video_packet(packet) {
-                            Ok(_) => {
-                                let total_hns = cumulative_prior_segments_hns
-                                    .saturating_add(seg.recorded_duration_hns().max(0) as u64);
-                                recorded_hns.store(total_hns, Ordering::Release);
-                            }
-                            Err(e) => write_err = Some(e),
-                        }
-                    }
-                    if let Some(err) = write_err {
-                        // Auto-salvage already-written frames cleanly on disk full or mid-stream I/O error!
-                        let salvaged = current_seg
-                            .take()
-                            .and_then(|s| s.finalize_and_publish().ok().flatten());
-                        active_flag.store(false, Ordering::Release);
-                        recorded_hns.store(0, Ordering::Release);
-                        cumulative_prior_segments_hns = 0;
-                        if let Some(fin) = salvaged {
-                            notify_ui(UiEvent::RecordingStopped {
-                                path: Some(fin.path),
-                                bytes: fin.bytes,
-                                duration_secs: fin.duration_secs,
-                                play_chime: false,
-                                reason: Some(format!("Auto-saved & stopped ({err})")),
-                            });
-                        } else {
-                            notify_ui(UiEvent::RecordingFailed {
-                                error: format!("{err:#}"),
-                            });
-                        }
-                    }
-                }
-                RecorderWorkerCmd::AudioPacket { epoch, packet } => {
-                    let mut write_err = None;
-                    if let Some(ref mut seg) = current_seg
-                        && seg.epoch() == epoch
-                        && let Err(e) = seg.push_audio_packet(packet)
-                    {
-                        write_err = Some(e);
-                    }
-                    if let Some(err) = write_err {
-                        let salvaged = current_seg
-                            .take()
-                            .and_then(|s| s.finalize_and_publish().ok().flatten());
-                        active_flag.store(false, Ordering::Release);
-                        recorded_hns.store(0, Ordering::Release);
-                        cumulative_prior_segments_hns = 0;
-                        if let Some(fin) = salvaged {
-                            notify_ui(UiEvent::RecordingStopped {
-                                path: Some(fin.path),
-                                bytes: fin.bytes,
-                                duration_secs: fin.duration_secs,
-                                play_chime: false,
-                                reason: Some(format!("Auto-saved & stopped ({err})")),
-                            });
-                        } else {
-                            notify_ui(UiEvent::RecordingFailed {
-                                error: format!("{err:#}"),
-                            });
-                        }
-                    }
-                }
-                RecorderWorkerCmd::FlushRetiredEpoch { retired_epoch } => {
+                RecorderControlMsg::FlushRetiredEpoch { retired_epoch } => {
                     if current_seg
                         .as_ref()
                         .is_some_and(|seg| seg.epoch() == retired_epoch)
@@ -833,7 +1100,7 @@ impl ManualRecorderWorker {
                         }
                     }
                 }
-                RecorderWorkerCmd::FinalizeStop { play_chime, reason } => {
+                RecorderControlMsg::FinalizeStop { play_chime, reason } => {
                     let had_active = active_flag.swap(false, Ordering::AcqRel);
                     recorded_hns.store(0, Ordering::Release);
                     cumulative_prior_segments_hns = 0;
@@ -877,7 +1144,7 @@ impl ManualRecorderWorker {
                         });
                     }
                 }
-                RecorderWorkerCmd::Shutdown => {
+                RecorderControlMsg::Shutdown => {
                     active_flag.store(false, Ordering::Release);
                     recorded_hns.store(0, Ordering::Release);
                     if let Some(seg) = current_seg.take() {
@@ -886,6 +1153,13 @@ impl ManualRecorderWorker {
                     break;
                 }
             }
+        }
+
+        // Unconditional safety finalize on channel disconnect so an open segment is NEVER left unfinalized!
+        active_flag.store(false, Ordering::Release);
+        recorded_hns.store(0, Ordering::Release);
+        if let Some(seg) = current_seg.take() {
+            let _ = seg.finalize_and_publish();
         }
     }
 }

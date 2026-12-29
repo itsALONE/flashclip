@@ -846,6 +846,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let mut settings_win: Option<SettingsWindow> = None;
     let mut trim_win: Option<TrimWindow> = None;
     let mut preview_worker = QualityPreviewWorker::new(wake_handle);
+    let mut active_preview_job_id: Option<u64> = None;
 
     let (mut hotkeys, hk_warnings) = HotkeyBindings::register_initial(control_win.hwnd(), &cfg);
     let mut known_displays = enumerate_displays();
@@ -1023,17 +1024,22 @@ fn run_desktop_tray_app() -> Result<()> {
         while let Ok(sev) = settings_ev_rx.try_recv() {
             match sev {
                 SettingsUiEvent::WindowClosed => {
+                    preview_worker.request_cancel();
+                    active_preview_job_id = None;
                     settings_win = None;
                 }
-                SettingsUiEvent::PreviewRequested(req) => {
-                    if !preview_worker.try_start(*req)
-                        && let Some(ref sw) = settings_win
-                    {
-                        sw.notify_preview_finished(Err(
-                            "A 3-second quality preview is already running.",
-                        ));
+                SettingsUiEvent::PreviewRequested(req) => match preview_worker.try_start(*req) {
+                    Some(job_id) => {
+                        active_preview_job_id = Some(job_id);
                     }
-                }
+                    None => {
+                        if let Some(ref sw) = settings_win {
+                            sw.notify_preview_finished(Err(
+                                "A 3-second quality preview is already running.",
+                            ));
+                        }
+                    }
+                },
                 SettingsUiEvent::ApplyRequested {
                     draft,
                     dirty,
@@ -1136,6 +1142,8 @@ fn run_desktop_tray_app() -> Result<()> {
                         );
                     }
                     if close_on_success {
+                        preview_worker.request_cancel();
+                        active_preview_job_id = None;
                         settings_win = None;
                     }
                     transient_notice = Some((status_note, Instant::now() + Duration::from_secs(6)));
@@ -1143,19 +1151,24 @@ fn run_desktop_tray_app() -> Result<()> {
             }
         }
 
-        // 1d. Drain finished 3-second video-only quality preview results (safely guarded if Settings was closed):
-        if let Some(preview_res) = preview_worker.try_recv_outcome()
-            && let Some(ref sw) = settings_win
-            && sw.is_alive()
+        // 1d. Drain finished 3-second video-only quality preview results — strictly matching `active_preview_job_id`
+        // so closing & reopening Settings mid-preview NEVER launches a stale video player or overwrites the new window!
+        if let Some((job_id, preview_res)) = preview_worker.try_recv_outcome()
+            && active_preview_job_id == Some(job_id)
         {
-            match preview_res {
-                Ok(outcome) => {
-                    open_in_explorer_or_default(&outcome.path);
-                    let summary = format_preview_ready_summary(&outcome, true);
-                    sw.notify_preview_finished(Ok(&summary));
-                }
-                Err(err_msg) => {
-                    sw.notify_preview_finished(Err(&err_msg));
+            active_preview_job_id = None;
+            if let Some(ref sw) = settings_win
+                && sw.is_alive()
+            {
+                match preview_res {
+                    Ok(outcome) => {
+                        open_in_explorer_or_default(&outcome.path);
+                        let summary = format_preview_ready_summary(&outcome, true);
+                        sw.notify_preview_finished(Ok(&summary));
+                    }
+                    Err(err_msg) => {
+                        sw.notify_preview_finished(Err(&err_msg));
+                    }
                 }
             }
         }
@@ -1711,7 +1724,16 @@ fn run_desktop_tray_app() -> Result<()> {
                                     &exe_path,
                                 );
                             }
+                            let mut reloaded = reloaded;
                             let hk_diff_res = hotkeys.apply_config_diff(&cfg, &reloaded);
+                            if hk_diff_res.is_err() {
+                                // Keep `cfg`'s active hotkeys synchronized with rolled-back `HotkeyBindings`!
+                                reloaded.quick_hotkey = cfg.quick_hotkey.clone();
+                                reloaded.full_hotkey = cfg.full_hotkey.clone();
+                                reloaded.full_alias_hotkey = cfg.full_alias_hotkey.clone();
+                                reloaded.record_hotkey = cfg.record_hotkey.clone();
+                                reloaded.mic_mute_hotkey = cfg.mic_mute_hotkey.clone();
+                            }
                             cfg = reloaded;
                             persisted_disk_cfg = cfg.sanitized_for_toml_persistence(None).0;
                             config_revision += 1;

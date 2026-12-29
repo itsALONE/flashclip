@@ -1,6 +1,6 @@
 [package]
 name = "flashclip"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Pure-Rust Windows 11 GPU Instant Replay with Dynamic Multi-Minute RAM Buffer & <9.5MB Discord Auto-Clip"
 license = "MIT"

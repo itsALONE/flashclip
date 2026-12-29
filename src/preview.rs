@@ -32,6 +32,7 @@ use crate::transcoder::probe_mp4_file;
 
 static PREVIEW_EPOCH_SEQ: AtomicU64 = AtomicU64::new(0x7FF0_0000_0000_0001);
 static PREVIEW_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+static PREVIEW_JOB_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Default reusable temporary preview file (`%TEMP%\FlashClip\quality_preview.mp4`),
 /// keeping `%USERPROFILE%\Videos\FlashClip` completely clean.
@@ -411,6 +412,7 @@ pub fn run_video_only_quality_preview(
     let mut first_idr_pts: Option<i64> = None;
     let mut latest_end_pts: i64 = 0;
     let mut frames_submitted: u64 = 0;
+    let mut last_idr_nudge: Option<Instant> = None;
 
     let collect_out = |pkts: Vec<EncodedPacket>,
                        packets_acc: &mut Vec<EncodedPacket>,
@@ -450,7 +452,12 @@ pub fn run_video_only_quality_preview(
             if frames_submitted == 0 {
                 bail!("Timed out waiting for display frames during 3s preview");
             }
-            guard.video_encoder.as_mut().unwrap().request_keyframe();
+            let should_nudge =
+                last_idr_nudge.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+            if should_nudge {
+                guard.video_encoder.as_mut().unwrap().request_keyframe();
+                last_idr_nudge = Some(Instant::now());
+            }
         }
 
         let now_qpc = qpc_now_hns();
@@ -492,8 +499,10 @@ pub fn run_video_only_quality_preview(
                     let sleep_ns = ((wait_hns.clamp(5_000, 50_000)) as u64) * 100;
                     thread::sleep(Duration::from_nanos(sleep_ns));
                 }
-                VideoTickDecision::Discontinuity { .. } => {
-                    thread::sleep(Duration::from_millis(1));
+                VideoTickDecision::Discontinuity { gap_hns } => {
+                    // Absorb transient >500ms GPU/driver hiccup so the preview resumes capturing
+                    // frames instead of livelocking until `wall_deadline`!
+                    timeline.absorb_discontinuity(gap_hns);
                 }
                 VideoTickDecision::Emit { pts_hns, .. } => {
                     if guard.video_encoder.as_mut().unwrap().has_input_credit() {
@@ -573,11 +582,16 @@ pub fn run_video_only_quality_preview(
 }
 
 /// Non-blocking single-flight background runner for `Test (3s)` quality previews in `SettingsWindow`.
+///
+/// Tracks monotonic `job_id` + non-blocking `request_cancel()` so closing and immediately reopening
+/// `SettingsWindow` mid-preview NEVER launches a stale video player or corrupts the new window's UI.
 pub struct QualityPreviewWorker {
     wake: UiWakeHandle,
+    active_job_id: Option<u64>,
     active_cancel: Arc<AtomicBool>,
+    cancel_requested: bool,
     busy: Arc<AtomicBool>,
-    result_rx: Option<Receiver<std::result::Result<QualityPreviewOutcome, String>>>,
+    result_rx: Option<Receiver<(u64, std::result::Result<QualityPreviewOutcome, String>)>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -585,7 +599,9 @@ impl QualityPreviewWorker {
     pub fn new(wake: UiWakeHandle) -> Self {
         Self {
             wake,
+            active_job_id: None,
             active_cancel: Arc::new(AtomicBool::new(false)),
+            cancel_requested: false,
             busy: Arc::new(AtomicBool::new(false)),
             result_rx: None,
             handle: None,
@@ -597,20 +613,62 @@ impl QualityPreviewWorker {
         self.busy.load(Ordering::Acquire)
     }
 
-    pub fn try_start(&mut self, req: QualityPreviewRequest) -> bool {
+    #[inline]
+    pub fn active_job_id(&self) -> Option<u64> {
+        self.active_job_id
+    }
+
+    /// Requests asynchronous cancellation of any in-flight preview WITHOUT blocking the Win32 UI thread.
+    pub fn request_cancel(&mut self) {
+        self.active_cancel.store(true, Ordering::Release);
+        self.cancel_requested = true;
+        self.active_job_id = None;
+    }
+
+    /// Starts a new 3-second preview on a background thread and returns its monotonic `job_id`.
+    /// Rejects double-trigger (`None`) while an uncancelled preview is active; if a previously *cancelled*
+    /// preview is in its final teardown milliseconds, waits briefly (up to 300 ms) to reap it cleanly.
+    pub fn try_start(&mut self, req: QualityPreviewRequest) -> Option<u64> {
+        self.try_start_with_runner(req, |r, c| run_video_only_quality_preview(r, Some(c)))
+    }
+
+    /// Deterministic test-injectable variant of `try_start` using a custom background runner closure.
+    pub fn try_start_with_runner<F>(&mut self, req: QualityPreviewRequest, runner: F) -> Option<u64>
+    where
+        F: FnOnce(QualityPreviewRequest, &AtomicBool) -> Result<QualityPreviewOutcome>
+            + Send
+            + 'static,
+    {
+        if self.busy.load(Ordering::Acquire) {
+            if !self.cancel_requested {
+                return None;
+            }
+            // Previous window was closed and cancelled; wait briefly for its thread to release GPU/WGC:
+            let wait_deadline = Instant::now() + Duration::from_millis(300);
+            while self.busy.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if self.busy.load(Ordering::Acquire) {
+                return None;
+            }
+        }
+
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return false;
+            return None;
         }
         if let Some(prev_h) = self.handle.take() {
             let _ = prev_h.join();
         }
 
+        let job_id = PREVIEW_JOB_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Arc::clone(&cancel);
+        self.cancel_requested = false;
+        self.active_job_id = Some(job_id);
         let busy_cl = Arc::clone(&self.busy);
         let wake = self.wake;
         let (tx, rx) = bounded(1);
@@ -619,36 +677,42 @@ impl QualityPreviewWorker {
         let handle = thread::Builder::new()
             .name("flashclip-quality-preview".to_string())
             .spawn(move || {
-                let res =
-                    run_video_only_quality_preview(req, Some(&cancel)).map_err(|e| format!("{e}"));
+                let res = runner(req, &cancel).map_err(|e| format!("{e}"));
                 busy_cl.store(false, Ordering::Release);
-                let _ = tx.send(res);
+                let _ = tx.send((job_id, res));
                 wake.wake();
             })
             .expect("Failed spawning flashclip-quality-preview thread");
 
         self.handle = Some(handle);
-        true
+        Some(job_id)
     }
 
     pub fn try_recv_outcome(
         &mut self,
-    ) -> Option<std::result::Result<QualityPreviewOutcome, String>> {
+    ) -> Option<(u64, std::result::Result<QualityPreviewOutcome, String>)> {
         let out = self.result_rx.as_ref()?.try_recv().ok()?;
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         self.result_rx = None;
+        if self.active_job_id == Some(out.0) {
+            self.active_job_id = None;
+        }
+        self.cancel_requested = false;
         Some(out)
     }
 
     pub fn cancel_and_join(&mut self) {
         self.active_cancel.store(true, Ordering::Release);
+        self.cancel_requested = true;
+        self.active_job_id = None;
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
         self.busy.store(false, Ordering::Release);
         self.result_rx = None;
+        self.cancel_requested = false;
     }
 }
 

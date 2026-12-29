@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.1] — 2026-12-29
+
+- **Manual Recording Reliability & Lossless Control Channel (`src/recorder.rs`, `src/lib.rs`):**
+  - Fixed a startup and rapid `Stop -> Start` (`Alt+F9`) race where `!manual_recorder.is_active()` could silently disarm `recording_wanted` before `BeginOrRollSegment` completed; added monotonic `session_id` tracking and `was_current_session_auto_stopped()` so only involuntary worker errors disarm active recording intent.
+  - Decoupled lossless FIFO control boundaries (`BeginOrRollSegment`, `UpdateSequenceHeader`, `UpdateAudioFormat`, `FlushRetiredEpoch`, `FinalizeStop`, `Shutdown`) onto a dedicated sequence-ordered control channel separate from the bounded (`1024`) non-blocking media packet queue, stopped sending redundant per-frame `UpdateSequenceHeader` commands, and added unconditional segment finalization on channel disconnect.
+  - Fixed `GameOnly` and post-muted epoch rebuild audio arming (`src/lib.rs`) by resetting stale non-active `effective_audio_route` to `Initializing` before arming manual recording, ensuring `IMFSinkWriter` waits cleanly for `AudioFormat` instead of opening video-only.
+- **`Test (3s)` Quality Preview Resilience (`src/preview.rs`, `src/timeline.rs`, `src/main.rs`):**
+  - Added monotonic `job_id` tracking and non-blocking `request_cancel()` when `Settings` is closed mid-preview (with 300 ms reaping on immediate reopen), preventing stale previews from launching the media player or overwriting a reopened `Settings` window's status.
+  - Added `EpochTimeline::absorb_discontinuity` so transient >500 ms GPU/encoder hiccups recover smoothly instead of spinning until the 7-second preview deadline, and throttled warmup keyframe retries to 500 ms.
+- **Win32 UI & Hotkey Safety Hardening (`src/ui_theme.rs`, `src/main.rs`):**
+  - Fixed `ReloadConfig` hotkey rollback desynchronization (`src/main.rs`) so rolled-back hotkey bindings remain strictly matched in live `cfg` and `Settings`.
+  - Upgraded `SubclassCtrlState` (`src/ui_theme.rs`) to stack-pinned `Rc` across `dark_ctrl_subclass_proc` for re-entrant `WM_COMMAND` / `DefSubclassProc` safety, handled `WM_CAPTURECHANGED` on custom dark checkboxes, and added defensive `hbm_color` cleanup in `create_flashclip_app_hicon`.
+- **Adversarial Hardening & Leak Stress Test Suite (`tests/v030_hardening.rs`):**
+  - Added 4 deterministic stress suites covering 40-cycle dark `Settings`/`Trim`/DPI/icon `GetGuiResources` handle verification (`delta = 0` GDI and USER handles), rapid manual start/stop + concurrent `F8`/`Alt+F10` replay + privacy matrix + disk-stall backpressure, `Test (3s)` cancellation/discontinuity/locked-file fallback (`_2.._4`), and `v0.2.x` config migration + hotkey diff edge cases (`118` automated tests passing).
+
 ## [0.3.0] — 2026-12-29
 
 - **Modern Windows 11 Dark Mode UI Overhaul (`src/ui_theme.rs`, `src/settings.rs`, `src/trim.rs`, `src/tray.rs`):**

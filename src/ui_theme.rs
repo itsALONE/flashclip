@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -235,6 +236,8 @@ pub const CLR_STATUS_ERR: COLORREF = rgb(0xF8, 0x71, 0x71);
 
 /// Win32 `WM_MOUSELEAVE` constant (`0x02A3`).
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+/// Win32 `WM_CAPTURECHANGED` constant (`0x0215`).
+const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
 /// `<commctrl.h>` `TBM_GETPOS` (`WM_USER`).
 const TBM_GETPOS_MSG: u32 = WM_USER;
 /// `<winuser.h>` `CB_SETITEMHEIGHT` (`0x0153`).
@@ -803,6 +806,9 @@ pub unsafe fn create_flashclip_app_hicon(size: usize) -> HICON {
             return HICON::default();
         };
         if hbm_color.is_invalid() || hbm_color.0.is_null() || bits.is_null() {
+            if !hbm_color.is_invalid() && !hbm_color.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            }
             return HICON::default();
         }
 
@@ -1164,9 +1170,9 @@ struct SubclassCtrlState {
 }
 
 impl SubclassCtrlState {
-    fn new(kind: SubclassCtrlKind) -> Box<Self> {
+    fn new(kind: SubclassCtrlKind) -> Rc<Self> {
         LIVE_SUBCLASS_STATE_COUNT.fetch_add(1, Ordering::AcqRel);
-        Box::new(Self {
+        Rc::new(Self {
             kind,
             hovered: Cell::new(false),
             pressed: Cell::new(false),
@@ -1198,8 +1204,8 @@ unsafe fn install_ctrl_subclass(hwnd: HWND, kind: SubclassCtrlKind) {
     if hwnd.0.is_null() {
         return;
     }
-    let boxed = SubclassCtrlState::new(kind);
-    let raw = Box::into_raw(boxed);
+    let state = SubclassCtrlState::new(kind);
+    let raw = Rc::into_raw(state);
     unsafe {
         if !SetWindowSubclass(
             hwnd,
@@ -1209,7 +1215,7 @@ unsafe fn install_ctrl_subclass(hwnd: HWND, kind: SubclassCtrlKind) {
         )
         .as_bool()
         {
-            drop(Box::from_raw(raw));
+            drop(Rc::from_raw(raw));
         }
     }
 }
@@ -1422,7 +1428,7 @@ unsafe extern "system" fn dark_ctrl_subclass_proc(
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, Some(dark_ctrl_subclass_proc), uid_subclass);
             if ref_data != 0 {
-                drop(Box::from_raw(ref_data as *mut SubclassCtrlState));
+                drop(Rc::from_raw(ref_data as *const SubclassCtrlState));
             }
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
@@ -1430,7 +1436,11 @@ unsafe extern "system" fn dark_ctrl_subclass_proc(
         if ref_data == 0 {
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
-        let st = &*(ref_data as *const SubclassCtrlState);
+        // Hold a strong stack `Rc` for the full duration of this frame so re-entrant `DestroyWindow`
+        // inside `WM_COMMAND` or `DefSubclassProc` can NEVER free `SubclassCtrlState` out from under us!
+        let ptr = ref_data as *const SubclassCtrlState;
+        Rc::increment_strong_count(ptr);
+        let st = Rc::from_raw(ptr);
 
         if msg == WM_SETFONT {
             st.font_raw.set(wparam.0 as isize);
@@ -1536,6 +1546,12 @@ unsafe extern "system" fn dark_ctrl_subclass_proc(
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     LRESULT(0)
+                }
+                WM_CAPTURECHANGED_MSG => {
+                    if st.pressed.replace(false) {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    DefSubclassProc(hwnd, msg, wparam, lparam)
                 }
                 BM_SETCHECK | WM_SETTEXT | WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE => {
                     if msg == WM_KILLFOCUS {

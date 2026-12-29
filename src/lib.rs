@@ -3251,6 +3251,7 @@ fn run_supervisor_loop(
     let mut recording_session_announced = false;
     let mut recorder_bound_epoch: u64 = 0;
     let mut recorder_sent_audio_format = false;
+    let mut recorder_sent_seq_hdr = false;
 
     let waitable_timer = create_high_res_timer();
 
@@ -3281,12 +3282,17 @@ fn run_supervisor_loop(
         // privacy transitions synchronously bump the epoch and flush pre-change audio BEFORE any subsequent `Save`!
         let mut force_rebuild = false;
 
-        // Sync if background manual recorder auto-stopped (e.g. disk headroom safety guard):
-        if recording_wanted && recorder_bound_epoch != 0 && !manual_recorder.is_active() {
+        // Sync ONLY if the background manual recorder explicitly auto-stopped this exact session
+        // (e.g. disk full / unrecoverable I/O error)—never falsely disarming during async startup or rapid toggle!
+        if recording_wanted
+            && recorder_bound_epoch != 0
+            && manual_recorder.was_current_session_auto_stopped()
+        {
             recording_wanted = false;
             recording_session_announced = false;
             recorder_bound_epoch = 0;
             recorder_sent_audio_format = false;
+            recorder_sent_seq_hdr = false;
             last_ui_status_push = Instant::now() - Duration::from_secs(2);
         }
 
@@ -3464,6 +3470,7 @@ fn run_supervisor_loop(
                                 &mut current_phase,
                                 epoch_health_opt.as_mut(),
                                 Some(&manual_recorder),
+                                &mut recorder_sent_seq_hdr,
                                 &mut keep,
                             );
                         }
@@ -3471,6 +3478,7 @@ fn run_supervisor_loop(
                         recording_session_announced = false;
                         recorder_bound_epoch = 0;
                         recorder_sent_audio_format = false;
+                        recorder_sent_seq_hdr = false;
                         manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
                             play_chime: false,
                             reason: Some("Recording saved & stopped on pause".to_string()),
@@ -3706,6 +3714,7 @@ fn run_supervisor_loop(
                             recording_session_announced = false;
                             recorder_bound_epoch = 0;
                             recorder_sent_audio_format = false;
+                            recorder_sent_seq_hdr = false;
                             if let Some(ref mut pipe) = pipeline_opt {
                                 arm_manual_recorder_for_epoch(
                                     pipe,
@@ -3715,6 +3724,7 @@ fn run_supervisor_loop(
                                     &manual_recorder,
                                     &mut recorder_bound_epoch,
                                     &mut recorder_sent_audio_format,
+                                    &mut recorder_sent_seq_hdr,
                                     true,
                                 );
                                 recording_session_announced = true;
@@ -3736,6 +3746,7 @@ fn run_supervisor_loop(
                                 &mut current_phase,
                                 epoch_health_opt.as_mut(),
                                 Some(&manual_recorder),
+                                &mut recorder_sent_seq_hdr,
                                 &mut keep,
                             );
                         }
@@ -3743,6 +3754,7 @@ fn run_supervisor_loop(
                         recording_session_announced = false;
                         recorder_bound_epoch = 0;
                         recorder_sent_audio_format = false;
+                        recorder_sent_seq_hdr = false;
                         let allow_chime =
                             cfg.play_sound && !effective_audio_route.would_capture_own_chime();
                         manual_recorder.send(RecorderWorkerCmd::FinalizeStop {
@@ -3856,6 +3868,7 @@ fn run_supervisor_loop(
                             &mut current_phase,
                             epoch_health_opt.as_mut(),
                             rec_tap,
+                            &mut recorder_sent_seq_hdr,
                             &mut keep,
                         );
                     }
@@ -4442,6 +4455,16 @@ fn run_supervisor_loop(
                                     );
                                     rb.set_paused(false);
                                 }
+                                let epoch_expects_audio = match cfg.audio_mode {
+                                    AudioMode::VideoOnly => false,
+                                    AudioMode::IncludeAll | AudioMode::ExcludeDiscord => true,
+                                    AudioMode::GameOnly => resolved_audio.game_target.is_some(),
+                                };
+                                if epoch_expects_audio
+                                    && !effective_audio_route.requires_live_aac_packets_for_health()
+                                {
+                                    effective_audio_route = EffectiveAudioRoute::Initializing;
+                                }
                                 audio_ctrl.send(AudioWorkerCmd::StartEpochWithMix {
                                     epoch,
                                     mode: cfg.audio_mode,
@@ -4467,6 +4490,7 @@ fn run_supervisor_loop(
                                         &manual_recorder,
                                         &mut recorder_bound_epoch,
                                         &mut recorder_sent_audio_format,
+                                        &mut recorder_sent_seq_hdr,
                                         announce_first,
                                     );
                                     recording_session_announced = true;
@@ -4630,6 +4654,7 @@ fn run_supervisor_loop(
                             &mut current_phase,
                             epoch_health_opt.as_mut(),
                             rec_tap,
+                            &mut recorder_sent_seq_hdr,
                             &mut keep_pipe,
                         );
                     }
@@ -4696,6 +4721,7 @@ fn run_supervisor_loop(
                                                 &mut current_phase,
                                                 epoch_health_opt.as_mut(),
                                                 rec_tap0,
+                                                &mut recorder_sent_seq_hdr,
                                                 &mut keep_pipe,
                                             );
                                         }
@@ -4797,6 +4823,7 @@ fn run_supervisor_loop(
                                                         &mut current_phase,
                                                         epoch_health_opt.as_mut(),
                                                         rec_tap_n,
+                                                        &mut recorder_sent_seq_hdr,
                                                         &mut keep_pipe,
                                                     );
                                                 }
@@ -4918,6 +4945,7 @@ fn run_supervisor_loop(
             let retired_ep = recorder_bound_epoch;
             recorder_bound_epoch = 0;
             recorder_sent_audio_format = false;
+            recorder_sent_seq_hdr = false;
             manual_recorder.send(RecorderWorkerCmd::FlushRetiredEpoch {
                 retired_epoch: retired_ep,
             });
@@ -5058,6 +5086,7 @@ fn arm_manual_recorder_for_epoch(
     manual_recorder: &ManualRecorderWorker,
     recorder_bound_epoch: &mut u64,
     recorder_sent_audio_format: &mut bool,
+    recorder_sent_seq_hdr: &mut bool,
     announce_start: bool,
 ) {
     let (game_name, initial_audio_cfg) = {
@@ -5067,16 +5096,18 @@ fn arm_manual_recorder_for_epoch(
             rb.audio_config().cloned(),
         )
     };
+    let vcfg = pipe.video_encoder.video_codec_config();
     let expect_audio =
         cfg.audio_mode.has_audio() && effective_audio_route.requires_live_aac_packets_for_health();
     let allow_chime = cfg.play_sound && !effective_audio_route.would_capture_own_chime();
     *recorder_bound_epoch = pipe.epoch;
     *recorder_sent_audio_format = initial_audio_cfg.is_some() || !expect_audio;
+    *recorder_sent_seq_hdr = !vcfg.sequence_header.is_empty();
     manual_recorder.send(RecorderWorkerCmd::BeginOrRollSegment {
         epoch: pipe.epoch,
         game_name,
         output_root: cfg.output_dir.clone(),
-        video_cfg: pipe.video_encoder.video_codec_config(),
+        video_cfg: vcfg,
         initial_audio_cfg,
         expect_audio,
         announce_start,
@@ -5215,6 +5246,7 @@ fn build_epoch_pipeline_attempt(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_encoded_video_packets(
     pipe: &mut LivePipeline,
     packets: Vec<crate::ring_buffer::EncodedPacket>,
@@ -5222,6 +5254,7 @@ fn ingest_encoded_video_packets(
     current_phase: &mut RuntimePhase,
     mut epoch_health: Option<&mut EpochHealthGate>,
     recorder_tap: Option<&ManualRecorderWorker>,
+    recorder_sent_seq_hdr: &mut bool,
     keep_pipe: &mut bool,
 ) {
     if packets.is_empty() {
@@ -5240,15 +5273,19 @@ fn ingest_encoded_video_packets(
                 epoch: pipe.epoch,
                 sequence_header: new_hdr,
             });
+            *recorder_sent_seq_hdr = true;
         }
     } else if !pipe.video_encoder.sequence_header().is_empty() {
-        let hdr = pipe.video_encoder.sequence_header().to_vec();
-        let _ = ring_buffer.lock().try_bind_sequence_header(hdr.clone());
-        if let Some(rec) = recorder_tap {
+        let hdr = pipe.video_encoder.sequence_header();
+        let _ = ring_buffer.lock().try_bind_sequence_header(hdr.to_vec());
+        if let Some(rec) = recorder_tap
+            && !*recorder_sent_seq_hdr
+        {
             rec.send(RecorderWorkerCmd::UpdateSequenceHeader {
                 epoch: pipe.epoch,
-                sequence_header: hdr,
+                sequence_header: hdr.to_vec(),
             });
+            *recorder_sent_seq_hdr = true;
         }
     }
 
