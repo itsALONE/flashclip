@@ -35,6 +35,7 @@ use flashclip::config::{
 };
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
 use flashclip::display::{compute_output_dimensions, enumerate_displays};
+use flashclip::preview::{QualityPreviewWorker, format_preview_ready_summary};
 use flashclip::ring_buffer::HNS_PER_SEC;
 use flashclip::runtime::{
     AppMfGuard, CancelledJobTracker, ClipboardStatus, ComThreadGuard, PauseReason, RuntimePhase,
@@ -844,6 +845,7 @@ fn run_desktop_tray_app() -> Result<()> {
     let (trim_ev_tx, trim_ev_rx) = bounded::<TrimUiEvent>(32);
     let mut settings_win: Option<SettingsWindow> = None;
     let mut trim_win: Option<TrimWindow> = None;
+    let mut preview_worker = QualityPreviewWorker::new(wake_handle);
 
     let (mut hotkeys, hk_warnings) = HotkeyBindings::register_initial(control_win.hwnd(), &cfg);
     let mut known_displays = enumerate_displays();
@@ -1023,6 +1025,15 @@ fn run_desktop_tray_app() -> Result<()> {
                 SettingsUiEvent::WindowClosed => {
                     settings_win = None;
                 }
+                SettingsUiEvent::PreviewRequested(req) => {
+                    if !preview_worker.try_start(*req)
+                        && let Some(ref sw) = settings_win
+                    {
+                        sw.notify_preview_finished(Err(
+                            "A 3-second quality preview is already running.",
+                        ));
+                    }
+                }
                 SettingsUiEvent::ApplyRequested {
                     draft,
                     dirty,
@@ -1040,20 +1051,26 @@ fn run_desktop_tray_app() -> Result<()> {
                         continue;
                     }
 
-                    // 1. Transactional OS hotkey registration FIRST (rolls back automatically on conflict!):
-                    if let Err(hk_err) = hotkeys.try_rebind(&merged) {
-                        if let Some(ref sw) = settings_win {
-                            sw.notify_apply_outcome(
-                                None,
-                                &format!("Shortcut conflict (rolled back): {hk_err}"),
-                                false,
-                            );
+                    // 1. Diff-aware OS hotkey update:
+                    //    - Unchanged hotkeys are NEVER torn down or re-registered.
+                    //    - Already-conflicted unchanged hotkeys (e.g. NVIDIA Overlay holding Alt+F10) emit a
+                    //      non-blocking warning without rolling back audio/capture settings!
+                    //    - Only newly edited conflicting hotkeys reject & roll back cleanly.
+                    let hk_diff = match hotkeys.apply_config_diff(&cfg, &merged) {
+                        Ok(outcome) => outcome,
+                        Err(hk_err) => {
+                            if let Some(ref sw) = settings_win {
+                                sw.notify_apply_outcome(None, &format!("{hk_err}"), false);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
+                    };
 
                     // 2. Sync per-user Windows Startup registry entry if changed:
                     let mut extra_warnings: Vec<String> = Vec::new();
+                    if let Some(hk_warn) = hk_diff.conflict_warning {
+                        extra_warnings.push(hk_warn);
+                    }
                     if merged.start_with_windows != cfg.start_with_windows
                         && let Ok(exe_path) = std::env::current_exe()
                     {
@@ -1089,6 +1106,7 @@ fn run_desktop_tray_app() -> Result<()> {
                         &hotkeys.record_label,
                     );
 
+                    let has_warning = !extra_warnings.is_empty();
                     let status_note = match cfg
                         .save_to_atomic_with_fallback(&cfg_path, Some(&persisted_disk_cfg))
                     {
@@ -1103,18 +1121,41 @@ fn run_desktop_tray_app() -> Result<()> {
                             if extra_warnings.is_empty() {
                                 "Settings applied and saved.".to_string()
                             } else {
-                                format!("Settings applied ({})", extra_warnings.join(" · "))
+                                format!("Settings saved · {}", extra_warnings.join(" · "))
                             }
                         }
                     };
+                    let has_warning = has_warning || !extra_warnings.is_empty();
 
                     if let Some(ref sw) = settings_win {
-                        sw.notify_apply_outcome(Some(&cfg), &status_note, close_on_success);
+                        sw.notify_apply_outcome_with_warning(
+                            Some(&cfg),
+                            &status_note,
+                            has_warning,
+                            close_on_success,
+                        );
                     }
                     if close_on_success {
                         settings_win = None;
                     }
                     transient_notice = Some((status_note, Instant::now() + Duration::from_secs(6)));
+                }
+            }
+        }
+
+        // 1d. Drain finished 3-second video-only quality preview results (safely guarded if Settings was closed):
+        if let Some(preview_res) = preview_worker.try_recv_outcome()
+            && let Some(ref sw) = settings_win
+            && sw.is_alive()
+        {
+            match preview_res {
+                Ok(outcome) => {
+                    open_in_explorer_or_default(&outcome.path);
+                    let summary = format_preview_ready_summary(&outcome, true);
+                    sw.notify_preview_finished(Ok(&summary));
+                }
+                Err(err_msg) => {
+                    sw.notify_preview_finished(Err(&err_msg));
                 }
             }
         }
@@ -1629,7 +1670,12 @@ fn run_desktop_tray_app() -> Result<()> {
                             wake_handle,
                             true,
                         ) {
-                            Ok(win) => settings_win = Some(win),
+                            Ok(win) => {
+                                if let Some(hk_warn) = hotkeys.conflict_summary_warning() {
+                                    win.set_validation_warning(&hk_warn);
+                                }
+                                settings_win = Some(win);
+                            }
                             Err(e) => {
                                 transient_notice = Some((
                                     format!("Failed opening settings: {e}"),
@@ -1665,7 +1711,7 @@ fn run_desktop_tray_app() -> Result<()> {
                                     &exe_path,
                                 );
                             }
-                            let hk_rebind_err = hotkeys.try_rebind(&reloaded).err();
+                            let hk_diff_res = hotkeys.apply_config_diff(&cfg, &reloaded);
                             cfg = reloaded;
                             persisted_disk_cfg = cfg.sanitized_for_toml_persistence(None).0;
                             config_revision += 1;
@@ -1682,13 +1728,15 @@ fn run_desktop_tray_app() -> Result<()> {
                             if let Some(ref sw) = settings_win {
                                 sw.sync_external_live_config(&cfg);
                             }
-                            let note = if let Some(hk_err) = hk_rebind_err {
-                                format!("Reloaded config · Kept previous hotkeys ({hk_err})")
-                            } else {
-                                rep.notices
-                                    .first()
-                                    .cloned()
-                                    .unwrap_or_else(|| "Reloaded config.toml".to_string())
+                            let note = match hk_diff_res {
+                                Err(hk_err) => {
+                                    format!("Reloaded config · Kept previous hotkeys ({hk_err})")
+                                }
+                                Ok(diff_out) => diff_out
+                                    .conflict_warning
+                                    .map(|w| format!("Reloaded config · {w}"))
+                                    .or_else(|| rep.notices.first().cloned())
+                                    .unwrap_or_else(|| "Reloaded config.toml".to_string()),
                             };
                             transient_notice =
                                 Some((note, Instant::now() + Duration::from_secs(8)));
@@ -1761,6 +1809,7 @@ fn run_desktop_tray_app() -> Result<()> {
         );
     }
 
+    preview_worker.cancel_and_join();
     drop(settings_win);
     drop(trim_win);
     hotkeys.unregister_all();

@@ -415,6 +415,7 @@ fn test_settings_dpi_window_lifecycle_benign_apply_no_idr_drop_and_mic_privacy_r
     while let Ok(ev) = set_rx.try_recv() {
         match ev {
             SettingsUiEvent::ApplyRequested { .. } => saw_apply = true,
+            SettingsUiEvent::PreviewRequested(_) => {}
             SettingsUiEvent::WindowClosed => close_count += 1,
         }
     }

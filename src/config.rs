@@ -87,6 +87,205 @@ impl OutputPreset {
     }
 }
 
+/// Smart H.264 gameplay quality tier for interactive bitrate guidance in `FlashClip Settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityPreset {
+    Compact,
+    #[default]
+    Balanced,
+    High,
+    Ultra,
+    Custom,
+}
+
+impl QualityPreset {
+    pub const ALL_DROPDOWN: [Self; 5] = [
+        Self::Compact,
+        Self::Balanced,
+        Self::High,
+        Self::Ultra,
+        Self::Custom,
+    ];
+
+    pub const AUTO_TIERS: [Self; 4] = [Self::Compact, Self::Balanced, Self::High, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn dropdown_label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Balanced => "Balanced (Recommended)",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn short_hint(self) -> &'static str {
+        match self {
+            Self::Compact => "Space-saving for long sessions",
+            Self::Balanced => "Balanced clarity & size",
+            Self::High => "Great for fast gameplay",
+            Self::Ultra => "Maximum showcase detail",
+            Self::Custom => "Custom manual bitrate",
+        }
+    }
+
+    pub fn dropdown_index(self) -> usize {
+        match self {
+            Self::Compact => 0,
+            Self::Balanced => 1,
+            Self::High => 2,
+            Self::Ultra => 3,
+            Self::Custom => 4,
+        }
+    }
+
+    pub fn from_dropdown_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Compact,
+            1 => Self::Balanced,
+            2 => Self::High,
+            3 => Self::Ultra,
+            _ => Self::Custom,
+        }
+    }
+}
+
+fn interpolate_fps_anchors(anchors_30_60_120: [f64; 3], fps: u32) -> f64 {
+    let f = fps.max(1) as f64;
+    let [b30, b60, b120] = anchors_30_60_120;
+    if fps == 30 {
+        b30
+    } else if fps == 60 {
+        b60
+    } else if fps == 120 {
+        b120
+    } else if f < 30.0 {
+        b30 * (f / 30.0).powf(0.75)
+    } else if f < 60.0 {
+        let t = (f - 30.0) / 30.0;
+        b30 + t * (b60 - b30)
+    } else if f < 120.0 {
+        let t = (f - 60.0) / 60.0;
+        b60 + t * (b120 - b60)
+    } else {
+        b120 * (f / 120.0).powf(0.75)
+    }
+}
+
+/// Deterministic H.264 gameplay bitrate recommendation (`4..=100` Mbps) for `(width, height, fps, preset)`:
+/// - `1080p`: `30fps` (`6 / 10 / 16 / 24`), `60fps` (`10 / 16 / 24 / 35`), `120fps` (`16 / 24 / 38 / 55`)
+/// - `2K (1440p)`: `30fps` (`10 / 16 / 24 / 36`), `60fps` (`16 / 28 / 42 / 60`), `120fps` (`26 / 44 / 65 / 90`)
+/// - `4K (2160p)`: `30fps` (`20 / 32 / 48 / 70`), `60fps` (`35 / 55 / 75 / 100`), `120fps` (`50 / 75 / 95 / 100`)
+/// - Smoothly interpolates / scales by pixel count & frame rate for non-standard native resolutions (e.g. `3440×1440`, `1280×720`).
+pub fn recommended_video_mbps(width: u32, height: u32, fps: u32, preset: QualityPreset) -> u32 {
+    let tier_idx = match preset {
+        QualityPreset::Compact => 0,
+        QualityPreset::Balanced | QualityPreset::Custom => 1,
+        QualityPreset::High => 2,
+        QualityPreset::Ultra => 3,
+    };
+
+    // Per-resolution `[30fps, 60fps, 120fps]` anchors for `[Compact, Balanced, High, Ultra]`:
+    const TABLE_1080P: [[f64; 3]; 4] = [
+        [6.0, 10.0, 16.0],
+        [10.0, 16.0, 24.0],
+        [16.0, 24.0, 38.0],
+        [24.0, 35.0, 55.0],
+    ];
+    const TABLE_1440P: [[f64; 3]; 4] = [
+        [10.0, 16.0, 26.0],
+        [16.0, 28.0, 44.0],
+        [24.0, 42.0, 65.0],
+        [36.0, 60.0, 90.0],
+    ];
+    const TABLE_2160P: [[f64; 3]; 4] = [
+        [20.0, 35.0, 50.0],
+        [32.0, 55.0, 75.0],
+        [48.0, 75.0, 95.0],
+        [70.0, 100.0, 100.0],
+    ];
+
+    const PIX_1080: u64 = 1920 * 1080; // 2,073,600
+    const PIX_1440: u64 = 2560 * 1440; // 3,686,400
+    const PIX_2160: u64 = 3840 * 2160; // 8,294,400
+
+    let pixels = (width.max(1) as u64).saturating_mul(height.max(1) as u64);
+    let m1080 = interpolate_fps_anchors(TABLE_1080P[tier_idx], fps);
+    let m1440 = interpolate_fps_anchors(TABLE_1440P[tier_idx], fps);
+    let m2160 = interpolate_fps_anchors(TABLE_2160P[tier_idx], fps);
+
+    let raw_mbps = if pixels == PIX_1080 {
+        m1080
+    } else if pixels == PIX_1440 {
+        m1440
+    } else if pixels == PIX_2160 {
+        m2160
+    } else if pixels < PIX_1080 {
+        m1080 * ((pixels as f64) / (PIX_1080 as f64)).powf(0.80)
+    } else if pixels < PIX_1440 {
+        let t = ((pixels - PIX_1080) as f64) / ((PIX_1440 - PIX_1080) as f64);
+        m1080 + t * (m1440 - m1080)
+    } else if pixels < PIX_2160 {
+        let t = ((pixels - PIX_1440) as f64) / ((PIX_2160 - PIX_1440) as f64);
+        m1440 + t * (m2160 - m1440)
+    } else {
+        m2160 * ((pixels as f64) / (PIX_2160 as f64)).powf(0.80)
+    };
+
+    (raw_mbps.round() as i64).clamp(4, 100) as u32
+}
+
+/// Infers the matching `QualityPreset` for an existing `video_bitrate_bps` at `(width, height, fps)`,
+/// returning `QualityPreset::Custom` whenever `video_bitrate_bps` is not an exact preset match.
+pub fn infer_quality_preset(
+    width: u32,
+    height: u32,
+    fps: u32,
+    video_bitrate_bps: u32,
+) -> QualityPreset {
+    for preset in QualityPreset::AUTO_TIERS {
+        let rec_bps = recommended_video_mbps(width, height, fps, preset) * 1_000_000;
+        if video_bitrate_bps == rec_bps {
+            return preset;
+        }
+    }
+    QualityPreset::Custom
+}
+
+/// Formats the live muted `Capture` card quality & disk-rate guidance line, e.g.:
+/// `2560×1440 @ 60 FPS · High (42 Mbps · ~315 MB/min · Great for fast gameplay)`
+pub fn format_capture_quality_guidance(
+    width: u32,
+    height: u32,
+    fps: u32,
+    video_bitrate_bps: u32,
+    preset: QualityPreset,
+) -> String {
+    let mbps = (video_bitrate_bps as f64) / 1_000_000.0;
+    let mbps_txt = if (mbps - mbps.round()).abs() < 1e-3 {
+        format!("{:.0}", mbps.round())
+    } else {
+        format!("{mbps:.1}")
+    };
+    let mb_per_min = ((mbps * 60.0) / 8.0).round().max(1.0) as u64;
+    format!(
+        "{width}×{height} @ {fps} FPS · {} ({mbps_txt} Mbps · ~{mb_per_min} MB/min · {})",
+        preset.label(),
+        preset.short_hint()
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RamMode {

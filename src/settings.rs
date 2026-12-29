@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
@@ -34,14 +35,16 @@ use crate::budget::{
     ReplayBudgetPlan, SystemMemorySnapshot, plan_replay_budget, probe_system_memory,
 };
 use crate::config::{
-    AudioMode, FlashClipConfig, MonitorMode, OutputPreset, RamMode,
-    is_persistent_monitor_device_path,
+    AudioMode, FlashClipConfig, MonitorMode, OutputPreset, QualityPreset, RamMode,
+    format_capture_quality_guidance, infer_quality_preset, is_persistent_monitor_device_path,
+    recommended_video_mbps,
 };
 use crate::control_window::{
     UiWakeHandle, WM_APP_TEST_REENTRANT_DESTROY, WindowCreationGuard,
     attach_rc_userdata_on_nccreate, clone_rc_userdata_from_hwnd, take_rc_userdata_on_ncdestroy,
 };
-use crate::display::DisplayCandidate;
+use crate::display::{DisplayCandidate, compute_output_dimensions};
+use crate::preview::{QualityPreviewRequest, default_quality_preview_path};
 use crate::ui_theme::{
     CB_SETITEMHEIGHT_MSG, CB_SETMINVISIBLE_MSG, CLR_ACCENT, CLR_ACCENT_LIGHT, CLR_CANVAS, CLR_CARD,
     CLR_DROPDOWN_BG, CLR_INPUT_BG, CLR_INPUT_DISABLED, CLR_STATUS_ERR, CLR_STATUS_OK,
@@ -55,7 +58,9 @@ use crate::ui_theme::{
 };
 
 const SETTINGS_CLIENT_W_96: i32 = 772;
-const SETTINGS_CLIENT_H_96: i32 = 758;
+const SETTINGS_CLIENT_H_96: i32 = 834;
+/// Word-wrapping `STATIC` style (`SS_LEFT | SS_NOPREFIX`, without `SS_ENDELLIPSIS`) for the 2-line footer status label.
+const STATIC_WRAP_NOPREFIX_STYLE: u32 = 0x0000_0080;
 
 const BST_CHECKED_U: usize = 1;
 const BST_UNCHECKED_U: usize = 0;
@@ -397,6 +402,7 @@ pub enum SettingsUiEvent {
         dirty: SettingsDirtyFields,
         close_on_success: bool,
     },
+    PreviewRequested(Box<QualityPreviewRequest>),
     WindowClosed,
 }
 
@@ -405,6 +411,8 @@ struct MonitorOption {
     mode: MonitorMode,
     device_path: String,
     label: String,
+    native_w: u32,
+    native_h: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +430,8 @@ const IDC_CMB_PRESET: usize = 302;
 const IDC_CMB_FPS: usize = 303;
 const IDC_EDT_VBPS_MBPS: usize = 304;
 const IDC_CHK_CURSOR: usize = 305;
+const IDC_CMB_QUALITY: usize = 306;
+const IDC_BTN_TEST_PREVIEW: usize = 307;
 
 const IDC_CMB_BUF_PRESET: usize = 310;
 const IDC_EDT_BUF_SECS: usize = 311;
@@ -474,6 +484,7 @@ enum ValidationTone {
     #[default]
     Neutral,
     Success,
+    Warning,
     Error,
 }
 
@@ -486,8 +497,12 @@ struct SettingsControls {
     cmb_preset: HWND,
     lbl_fps: HWND,
     cmb_fps: HWND,
+    lbl_quality: HWND,
+    cmb_quality: HWND,
     lbl_vbps: HWND,
     edt_vbps_mbps: HWND,
+    btn_test_preview: HWND,
+    lbl_quality_hint: HWND,
     chk_cursor: HWND,
 
     // 2. Replay & Memory card:
@@ -549,6 +564,8 @@ struct SettingsWindowState {
     fps_options: Vec<u32>,
     mic_options: Vec<MicOption>,
     suggested_fit_bps: Option<u32>,
+    selected_quality_preset: QualityPreset,
+    preview_running: bool,
     ram_has_shortfall: bool,
     impact_tone_color: COLORREF,
     validation_tone: ValidationTone,
@@ -599,6 +616,8 @@ impl SettingsWindowUserData {
                 fps_options,
                 mic_options,
                 suggested_fit_bps: None,
+                selected_quality_preset: QualityPreset::Custom,
+                preview_running: false,
                 ram_has_shortfall: false,
                 impact_tone_color: CLR_TEXT_SECONDARY,
                 validation_tone: ValidationTone::Neutral,
@@ -651,6 +670,7 @@ unsafe fn set_ctrl_text(hwnd: HWND, text: &str) {
         let h = HSTRING::from(text);
         unsafe {
             let _ = SetWindowTextW(hwnd, &h);
+            let _ = InvalidateRect(Some(hwnd), None, true);
         }
     }
 }
@@ -698,26 +718,41 @@ fn build_monitor_options(
     displays: &[DisplayCandidate],
     cfg: &FlashClipConfig,
 ) -> Vec<MonitorOption> {
+    let (pri_w, pri_h) = displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| (d.width.max(64), d.height.max(64)))
+        .unwrap_or((1920, 1080));
+
     let mut opts = vec![
         MonitorOption {
             mode: MonitorMode::Primary,
             device_path: String::new(),
             label: "Primary Monitor (Default)".to_string(),
+            native_w: pri_w,
+            native_h: pri_h,
         },
         MonitorOption {
             mode: MonitorMode::ActiveGame,
             device_path: String::new(),
             label: "Active Game Monitor (Auto-Follow)".to_string(),
+            native_w: pri_w,
+            native_h: pri_h,
         },
     ];
 
     for d in displays {
         let trimmed_path = d.device_path.trim();
+        let nw = d.width.max(64);
+        let nh = d.height.max(64);
         if is_persistent_monitor_device_path(trimmed_path) {
             opts.push(MonitorOption {
                 mode: MonitorMode::Specific,
                 device_path: trimmed_path.to_string(),
                 label: format!("Specific: {}", d.display_label()),
+                native_w: nw,
+                native_h: nh,
             });
         } else {
             // Session-only choice when hardware `monitorDevicePath` is unavailable (`UPGRADE_PLAN.md` §2.2.3):
@@ -730,6 +765,8 @@ fn build_monitor_options(
                     "Specific (Session Only — no hardware ID): {}",
                     d.display_label()
                 ),
+                native_w: nw,
+                native_h: nh,
             });
         }
     }
@@ -750,6 +787,8 @@ fn build_monitor_options(
                 "Specific (Disconnected): {}",
                 cfg.monitor_device_path.trim()
             ),
+            native_w: pri_w,
+            native_h: pri_h,
         });
     }
 
@@ -805,8 +844,12 @@ impl SettingsWindowUserData {
                 ctrls.cmb_preset,
                 ctrls.lbl_fps,
                 ctrls.cmb_fps,
+                ctrls.lbl_quality,
+                ctrls.cmb_quality,
                 ctrls.lbl_vbps,
                 ctrls.edt_vbps_mbps,
+                ctrls.btn_test_preview,
+                ctrls.lbl_quality_hint,
                 ctrls.chk_cursor,
                 ctrls.lbl_buf_preset,
                 ctrls.cmb_buf_preset,
@@ -874,6 +917,7 @@ impl SettingsWindowUserData {
                 ctrls.cmb_monitor,
                 ctrls.cmb_preset,
                 ctrls.cmb_fps,
+                ctrls.cmb_quality,
                 ctrls.cmb_buf_preset,
                 ctrls.cmb_ram_mode,
                 ctrls.cmb_audio_mode,
@@ -929,7 +973,7 @@ impl SettingsWindowUserData {
 
             // 1. Capture Card:
             let mut y = scale_dpi_px(14, dpi);
-            let g1_h = scale_dpi_px(150, dpi);
+            let g1_h = scale_dpi_px(214, dpi);
             cards[0] = SectionCardSpec {
                 rect: RECT {
                     left: m,
@@ -946,40 +990,55 @@ impl SettingsWindowUserData {
 
             let r2 = y + scale_dpi_px(81, dpi);
             mv(ctrls.lbl_preset, ix, r2 + lbl_dy, lbl_col, lbl_h);
-            // 254px wide — displays "Native Display Resolution" and "4K (2160p — 3840×2160)" in full without clipping:
-            mv(ctrls.cmb_preset, cx, r2, scale_dpi_px(254, dpi), drop_h);
+            // 320px wide — displays "Native Display Resolution" and "4K (2160p — 3840×2160)" in full without clipping:
+            mv(ctrls.cmb_preset, cx, r2, scale_dpi_px(320, dpi), drop_h);
             mv(
                 ctrls.lbl_fps,
-                cx + scale_dpi_px(268, dpi),
+                cx + scale_dpi_px(338, dpi),
                 r2 + lbl_dy,
-                scale_dpi_px(36, dpi),
+                scale_dpi_px(42, dpi),
                 lbl_h,
             );
             mv(
                 ctrls.cmb_fps,
-                cx + scale_dpi_px(306, dpi),
+                cx + scale_dpi_px(382, dpi),
                 r2,
-                scale_dpi_px(106, dpi),
+                full_cw - scale_dpi_px(382, dpi),
                 drop_h,
             );
+
+            let r3 = y + scale_dpi_px(119, dpi);
+            mv(ctrls.lbl_quality, ix, r3 + lbl_dy, lbl_col, lbl_h);
+            // 224px wide — displays "Balanced (Recommended)" cleanly without truncation:
+            mv(ctrls.cmb_quality, cx, r3, scale_dpi_px(224, dpi), drop_h);
             mv(
                 ctrls.lbl_vbps,
-                cx + scale_dpi_px(422, dpi),
-                r2 + lbl_dy,
-                scale_dpi_px(82, dpi),
+                cx + scale_dpi_px(240, dpi),
+                r3 + lbl_dy,
+                scale_dpi_px(84, dpi),
                 lbl_h,
             );
             edits[0] = position_padded_edit_control(
                 ctrls.edt_vbps_mbps,
-                cx + scale_dpi_px(506, dpi),
-                r2,
-                full_cw - scale_dpi_px(506, dpi),
+                cx + scale_dpi_px(326, dpi),
+                r3,
+                scale_dpi_px(116, dpi),
                 ctrl_h,
                 dpi,
             );
+            mv(
+                ctrls.btn_test_preview,
+                cx + scale_dpi_px(454, dpi),
+                r3,
+                full_cw - scale_dpi_px(454, dpi),
+                ctrl_h,
+            );
 
-            let r3 = y + scale_dpi_px(117, dpi);
-            mv(ctrls.chk_cursor, cx, r3, scale_dpi_px(240, dpi), chk_h);
+            let r4 = y + scale_dpi_px(156, dpi);
+            mv(ctrls.lbl_quality_hint, cx, r4, full_cw, lbl_h);
+
+            let r5 = y + scale_dpi_px(180, dpi);
+            mv(ctrls.chk_cursor, cx, r5, scale_dpi_px(260, dpi), chk_h);
 
             // 2. Replay & Memory Budget Card:
             y += g1_h + scale_dpi_px(8, dpi);
@@ -1225,9 +1284,10 @@ impl SettingsWindowUserData {
                 chk_h,
             );
 
-            // Footer Bar (inline validation status on the left + Save / Apply / Cancel CTAs on the right):
-            y += g4_h + scale_dpi_px(12, dpi);
+            // Footer Bar (2-line non-truncating inline validation/warning status on the left + Save / Apply / Cancel CTAs on the right):
+            y += g4_h + scale_dpi_px(10, dpi);
             let btn_h = scale_dpi_px(34, dpi);
+            let btn_y = y + scale_dpi_px(3, dpi);
             let save_w = scale_dpi_px(108, dpi);
             let apply_w = scale_dpi_px(100, dpi);
             let cancel_w = scale_dpi_px(96, dpi);
@@ -1237,21 +1297,33 @@ impl SettingsWindowUserData {
             mv(
                 ctrls.lbl_validation,
                 m + scale_dpi_px(2, dpi),
-                y + scale_dpi_px(7, dpi),
-                (w - btns_total_w - scale_dpi_px(16, dpi)).max(120),
-                scale_dpi_px(20, dpi),
+                y + scale_dpi_px(1, dpi),
+                (w - btns_total_w - scale_dpi_px(14, dpi)).max(160),
+                scale_dpi_px(38, dpi),
             );
 
             let right_edge = m + w;
-            mv(ctrls.btn_ok, right_edge - btns_total_w, y, save_w, btn_h);
+            mv(
+                ctrls.btn_ok,
+                right_edge - btns_total_w,
+                btn_y,
+                save_w,
+                btn_h,
+            );
             mv(
                 ctrls.btn_apply,
                 right_edge - apply_w - cancel_w - btn_gap,
-                y,
+                btn_y,
                 apply_w,
                 btn_h,
             );
-            mv(ctrls.btn_cancel, right_edge - cancel_w, y, cancel_w, btn_h);
+            mv(
+                ctrls.btn_cancel,
+                right_edge - cancel_w,
+                btn_y,
+                cancel_w,
+                btn_h,
+            );
 
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.cards = cards;
@@ -1341,6 +1413,31 @@ impl SettingsWindowUserData {
                     set_ctrl_text(
                         ctrls.edt_vbps_mbps,
                         &format_mbps_text(cfg.video_bitrate_bps),
+                    );
+                    let mon_opt = monitor_options
+                        .iter()
+                        .find(|o| {
+                            o.mode == cfg.monitor_mode
+                                && (cfg.monitor_mode != MonitorMode::Specific
+                                    || o.device_path
+                                        .eq_ignore_ascii_case(cfg.monitor_device_path.trim()))
+                        })
+                        .or_else(|| monitor_options.first());
+                    let (src_w, src_h) = mon_opt
+                        .map(|o| (o.native_w, o.native_h))
+                        .unwrap_or((1920, 1080));
+                    let (out_w, out_h) = compute_output_dimensions(src_w, src_h, cfg.output_preset)
+                        .unwrap_or((src_w, src_h));
+                    let inferred =
+                        infer_quality_preset(out_w, out_h, cfg.fps, cfg.video_bitrate_bps);
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.selected_quality_preset = inferred;
+                    }
+                    let _ = SendMessageW(
+                        ctrls.cmb_quality,
+                        CB_SETCURSEL,
+                        Some(WPARAM(inferred.dropdown_index())),
+                        Some(LPARAM(0)),
                     );
                 }
                 if should_write(d.capture_cursor) {
@@ -1651,13 +1748,122 @@ impl SettingsWindowUserData {
         }
     }
 
+    unsafe fn resolve_draft_capture_dimensions(&self) -> (u32, u32, u32) {
+        unsafe {
+            let (ctrls, monitor_options, fps_options) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return (1920, 1080, 60);
+                };
+                (st.ctrls, st.monitor_options.clone(), st.fps_options.clone())
+            };
+
+            let mon_sel = SendMessageW(
+                ctrls.cmb_monitor,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let (src_w, src_h) = monitor_options
+                .get(mon_sel.max(0) as usize)
+                .or_else(|| monitor_options.first())
+                .map(|o| (o.native_w, o.native_h))
+                .unwrap_or((1920, 1080));
+
+            let preset_sel = SendMessageW(
+                ctrls.cmb_preset,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let preset = match preset_sel {
+                1 => OutputPreset::Uhd2160p,
+                2 => OutputPreset::Qhd1440p,
+                3 => OutputPreset::Fhd1080p,
+                4 => OutputPreset::Hd720p,
+                _ => OutputPreset::Native,
+            };
+            let (out_w, out_h) =
+                compute_output_dimensions(src_w, src_h, preset).unwrap_or((src_w, src_h));
+
+            let fps_sel = SendMessageW(
+                ctrls.cmb_fps,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let fps = fps_options
+                .get(fps_sel.max(0) as usize)
+                .copied()
+                .unwrap_or(60);
+
+            (out_w, out_h, fps)
+        }
+    }
+
+    /// When a non-`Custom` quality preset is active, recalculates `Video Mbps` for the drafted
+    /// `(Monitor Source / Output Size, FPS)` under `SuppressNotificationsGuard` (zero re-entrant `EN_CHANGE`).
+    unsafe fn recalculate_bitrate_if_preset_active(&self) {
+        unsafe {
+            let (selected_quality, edt_vbps) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (st.selected_quality_preset, st.ctrls.edt_vbps_mbps)
+            };
+            if selected_quality != QualityPreset::Custom {
+                let (out_w, out_h, fps) = self.resolve_draft_capture_dimensions();
+                let rec_mbps = recommended_video_mbps(out_w, out_h, fps, selected_quality);
+                self.mark_dirty(|d| d.video_bitrate = true);
+                let _sup = SuppressNotificationsGuard::enter(&self.suppress_notifications);
+                set_ctrl_text(edt_vbps, &rec_mbps.to_string());
+            }
+        }
+    }
+
+    /// Infers the matching `QualityPreset` (or `Custom`) after manual typing in `Video Mbps` or `Fit Bitrate`.
+    unsafe fn sync_quality_combo_from_typed_bitrate(&self) {
+        unsafe {
+            let (edt_vbps, cmb_qual) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (st.ctrls.edt_vbps_mbps, st.ctrls.cmb_quality)
+            };
+            let (out_w, out_h, fps) = self.resolve_draft_capture_dimensions();
+            let inferred = read_ctrl_text(edt_vbps)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (1.0..=100.0).contains(v))
+                .map(|mbps| {
+                    let bps = (mbps * 1_000_000.0).round() as u32;
+                    infer_quality_preset(out_w, out_h, fps, bps)
+                })
+                .unwrap_or(QualityPreset::Custom);
+
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.selected_quality_preset = inferred;
+            }
+            let _sup = SuppressNotificationsGuard::enter(&self.suppress_notifications);
+            let _ = SendMessageW(
+                cmb_qual,
+                CB_SETCURSEL,
+                Some(WPARAM(inferred.dropdown_index())),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
     unsafe fn refresh_live_preview(&self) {
         unsafe {
             if self.suppress_notifications.get() {
                 return;
             }
             let fresh_mem_opt = probe_system_memory().ok();
-            let (parent_hwnd, active_cfg, sys_mem, charged_bytes, ctrls) = {
+            let (parent_hwnd, active_cfg, sys_mem, charged_bytes, ctrls, preview_running) = {
                 let Ok(mut st) = self.state.try_borrow_mut() else {
                     return;
                 };
@@ -1670,11 +1876,24 @@ impl SettingsWindowUserData {
                     st.sys_mem,
                     st.charged_bytes,
                     st.ctrls,
+                    st.preview_running,
                 )
             };
 
             match self.collect_draft_from_controls() {
                 Ok((draft, _dirty)) => {
+                    let (out_w, out_h, _ctrl_fps) = self.resolve_draft_capture_dimensions();
+                    let eff_quality =
+                        infer_quality_preset(out_w, out_h, draft.fps, draft.video_bitrate_bps);
+                    let guidance = format_capture_quality_guidance(
+                        out_w,
+                        out_h,
+                        draft.fps,
+                        draft.video_bitrate_bps,
+                        eff_quality,
+                    );
+                    set_ctrl_text(ctrls.lbl_quality_hint, &guidance);
+
                     match evaluate_settings_draft(&active_cfg, &draft, sys_mem, charged_bytes) {
                         Ok(eval) => {
                             let fit_opt = eval.budget.suggested_fit_video_bps;
@@ -1700,7 +1919,9 @@ impl SettingsWindowUserData {
                                 st.suggested_fit_bps = fit_opt;
                                 st.ram_has_shortfall = has_shortfall;
                                 st.impact_tone_color = impact_clr;
-                                st.validation_tone = ValidationTone::Neutral;
+                                if !preview_running {
+                                    st.validation_tone = ValidationTone::Neutral;
+                                }
                                 if st.telemetry_banner.accent_color != banner_accent {
                                     st.telemetry_banner.accent_color = banner_accent;
                                     banner_rc_to_invalidate = Some(st.telemetry_banner.rect);
@@ -1713,31 +1934,156 @@ impl SettingsWindowUserData {
                             }
                             set_ctrl_text(ctrls.lbl_ram_estimate, &eval.ram_summary_line);
                             set_ctrl_text(ctrls.lbl_restart_impact, &eval.impact_summary_line);
-                            set_ctrl_text(
-                                ctrls.lbl_validation,
-                                "Draft valid — click Save or Apply.",
-                            );
+                            if !preview_running {
+                                set_ctrl_text(
+                                    ctrls.lbl_validation,
+                                    "Draft valid — click Save or Apply.",
+                                );
+                            }
                             let _ = EnableWindow(ctrls.btn_fit_bitrate, fit_opt.is_some());
                         }
                         Err(e) => {
                             if let Ok(mut st) = self.state.try_borrow_mut() {
                                 st.suggested_fit_bps = None;
-                                st.validation_tone = ValidationTone::Error;
+                                if !preview_running {
+                                    st.validation_tone = ValidationTone::Error;
+                                }
                             }
                             let _ = EnableWindow(ctrls.btn_fit_bitrate, false);
-                            set_ctrl_text(ctrls.lbl_validation, &format!("Budget error: {e}"));
+                            if !preview_running {
+                                set_ctrl_text(ctrls.lbl_validation, &format!("Budget error: {e}"));
+                            }
                         }
                     }
                 }
                 Err(e) => {
                     if let Ok(mut st) = self.state.try_borrow_mut() {
                         st.suggested_fit_bps = None;
-                        st.validation_tone = ValidationTone::Error;
+                        if !preview_running {
+                            st.validation_tone = ValidationTone::Error;
+                        }
                     }
                     let _ = EnableWindow(ctrls.btn_fit_bitrate, false);
-                    set_ctrl_text(ctrls.lbl_validation, &format!("Check setting: {e}"));
+                    if !preview_running {
+                        set_ctrl_text(ctrls.lbl_validation, &format!("Check setting: {e}"));
+                    }
                 }
             }
+        }
+    }
+
+    unsafe fn try_start_quality_preview(&self) {
+        unsafe {
+            let (already_running, ctrls, monitor_options, fps_options) = {
+                let Ok(st) = self.state.try_borrow() else {
+                    return;
+                };
+                (
+                    st.preview_running,
+                    st.ctrls,
+                    st.monitor_options.clone(),
+                    st.fps_options.clone(),
+                )
+            };
+            if already_running {
+                return;
+            }
+
+            // Validate drafted settings cleanly BEFORE spawning the 3s preview worker:
+            let draft = match self.collect_draft_from_controls() {
+                Ok((d, _)) => d,
+                Err(e) => {
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.validation_tone = ValidationTone::Error;
+                    }
+                    set_ctrl_text(ctrls.lbl_validation, &format!("Cannot run preview: {e}"));
+                    return;
+                }
+            };
+
+            // Note: preserve any session-only `gdi://` selection from `cmb_monitor` even though
+            // `collect_draft_from_controls` sanitizes non-persistent paths for TOML!
+            let mon_sel = SendMessageW(
+                ctrls.cmb_monitor,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let (mon_mode, mon_path) = monitor_options
+                .get(mon_sel.max(0) as usize)
+                .map(|o| (o.mode, o.device_path.clone()))
+                .unwrap_or((draft.monitor_mode, draft.monitor_device_path.clone()));
+
+            let preset_sel = SendMessageW(
+                ctrls.cmb_preset,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let out_preset = match preset_sel {
+                1 => OutputPreset::Uhd2160p,
+                2 => OutputPreset::Qhd1440p,
+                3 => OutputPreset::Fhd1080p,
+                4 => OutputPreset::Hd720p,
+                _ => OutputPreset::Native,
+            };
+
+            let fps_sel = SendMessageW(
+                ctrls.cmb_fps,
+                CB_GETCURSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0;
+            let fps = fps_options
+                .get(fps_sel.max(0) as usize)
+                .copied()
+                .unwrap_or(draft.fps);
+
+            let mbps_raw = read_ctrl_text(ctrls.edt_vbps_mbps);
+            let mbps: f64 = match mbps_raw.trim().parse::<f64>() {
+                Ok(v) if v.is_finite() && (1.0..=100.0).contains(&v) => v,
+                _ => {
+                    if let Ok(mut st) = self.state.try_borrow_mut() {
+                        st.validation_tone = ValidationTone::Error;
+                    }
+                    set_ctrl_text(
+                        ctrls.lbl_validation,
+                        "Cannot run preview: Video bitrate must be between 1.0 and 100.0 Mbps",
+                    );
+                    return;
+                }
+            };
+            let vbps = (mbps * 1_000_000.0).round() as u32;
+            let cursor = is_checked(ctrls.chk_cursor);
+
+            let req = QualityPreviewRequest {
+                monitor_mode: mon_mode,
+                monitor_device_path: mon_path,
+                game_exes: draft.game_exes,
+                output_preset: out_preset,
+                fps,
+                video_bitrate_bps: vbps,
+                capture_cursor: cursor,
+                duration: Duration::from_secs(3),
+                output_path: default_quality_preview_path(),
+            };
+
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.preview_running = true;
+                st.validation_tone = ValidationTone::Neutral;
+            }
+            let _ = EnableWindow(ctrls.btn_test_preview, false);
+            set_ctrl_text(
+                ctrls.lbl_validation,
+                "Recording 3s quality preview (move mouse/window to test motion)...",
+            );
+            let _ = self
+                .event_tx
+                .try_send(SettingsUiEvent::PreviewRequested(Box::new(req)));
+            self.wake.wake();
         }
     }
 
@@ -1902,13 +2248,14 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.theme.font_semibold,
                             st.ctrls.btn_ok,
                             st.ctrls.btn_fit_bitrate,
+                            st.ctrls.btn_test_preview,
                         )
                     });
-                    if let Some((dpi, fnorm, fsemi, btn_ok, btn_fit)) = snap_opt {
+                    if let Some((dpi, fnorm, fsemi, btn_ok, btn_fit, btn_preview)) = snap_opt {
                         let d = &*dis;
                         if d.CtlType == ODT_BUTTON {
                             let is_primary = d.hwndItem == btn_ok;
-                            let parent_bg = if d.hwndItem == btn_fit {
+                            let parent_bg = if d.hwndItem == btn_fit || d.hwndItem == btn_preview {
                                 CLR_CARD
                             } else {
                                 CLR_CANVAS
@@ -2005,6 +2352,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         let fg = match val_tone {
                             ValidationTone::Neutral => CLR_TEXT_SECONDARY,
                             ValidationTone::Success => CLR_STATUS_OK,
+                            ValidationTone::Warning => CLR_STATUS_WARN,
                             ValidationTone::Error => CLR_STATUS_ERR,
                         };
                         return apply_ctl_color(hdc, fg, CLR_CANVAS, br_canvas);
@@ -2065,7 +2413,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     if !ctrl_hwnd.0.is_null() {
                         let _ = InvalidateRect(Some(ctrl_hwnd), None, false);
                     }
-                    if ud.suppress_notifications.get() {
+                    if !ud.fully_initialized.get() || ud.suppress_notifications.get() {
                         return LRESULT(0);
                     }
                     match id {
@@ -2110,16 +2458,35 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         IDC_CMB_MONITOR => {
                             ud.mark_dirty(|d| d.monitor = true);
+                            ud.recalculate_bitrate_if_preset_active();
                             ud.refresh_live_preview();
                             return LRESULT(0);
                         }
                         IDC_CMB_PRESET => {
                             ud.mark_dirty(|d| d.output_preset = true);
+                            ud.recalculate_bitrate_if_preset_active();
                             ud.refresh_live_preview();
                             return LRESULT(0);
                         }
                         IDC_CMB_FPS => {
                             ud.mark_dirty(|d| d.fps = true);
+                            ud.recalculate_bitrate_if_preset_active();
+                            ud.refresh_live_preview();
+                            return LRESULT(0);
+                        }
+                        IDC_CMB_QUALITY => {
+                            let sel = SendMessageW(
+                                ctrls.cmb_quality,
+                                CB_GETCURSEL,
+                                Some(WPARAM(0)),
+                                Some(LPARAM(0)),
+                            )
+                            .0;
+                            let chosen = QualityPreset::from_dropdown_index(sel.max(0) as usize);
+                            if let Ok(mut st) = ud.state.try_borrow_mut() {
+                                st.selected_quality_preset = chosen;
+                            }
+                            ud.recalculate_bitrate_if_preset_active();
                             ud.refresh_live_preview();
                             return LRESULT(0);
                         }
@@ -2133,7 +2500,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
 
                 if code == EN_CHANGE {
-                    if ud.suppress_notifications.get() {
+                    if !ud.fully_initialized.get() || ud.suppress_notifications.get() {
                         return LRESULT(0);
                     }
                     if id == IDC_EDT_BUF_SECS {
@@ -2158,6 +2525,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     let matched_edit = match id {
                         IDC_EDT_VBPS_MBPS => {
                             ud.mark_dirty(|d| d.video_bitrate = true);
+                            ud.sync_quality_combo_from_typed_bitrate();
                             true
                         }
                         IDC_EDT_QUICK_SECS => {
@@ -2255,8 +2623,13 @@ unsafe extern "system" fn settings_wnd_proc(
                                     SuppressNotificationsGuard::enter(&ud.suppress_notifications);
                                 set_ctrl_text(ctrls.edt_vbps_mbps, &format!("{mbps:.1}"));
                             }
+                            ud.sync_quality_combo_from_typed_bitrate();
                             ud.refresh_live_preview();
                         }
+                        return LRESULT(0);
+                    }
+                    IDC_BTN_TEST_PREVIEW => {
+                        ud.try_start_quality_preview();
                         return LRESULT(0);
                     }
                     IDC_BTN_APPLY => {
@@ -2487,8 +2860,17 @@ impl SettingsWindow {
                 ctrls.cmb_preset = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_PRESET)?;
                 ctrls.lbl_fps = mk(w!("STATIC"), w!("FPS:"), lbl_style, 0)?;
                 ctrls.cmb_fps = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_FPS)?;
+                ctrls.lbl_quality = mk(w!("STATIC"), w!("Quality:"), lbl_style, 0)?;
+                ctrls.cmb_quality = mk(w!("COMBOBOX"), w!(""), cmb_style, IDC_CMB_QUALITY)?;
                 ctrls.lbl_vbps = mk(w!("STATIC"), w!("Video Mbps:"), lbl_style, 0)?;
                 ctrls.edt_vbps_mbps = mk(w!("EDIT"), w!("14"), edt_style, IDC_EDT_VBPS_MBPS)?;
+                ctrls.btn_test_preview = mk(
+                    w!("BUTTON"),
+                    w!("Test (3s)"),
+                    btn_style,
+                    IDC_BTN_TEST_PREVIEW,
+                )?;
+                ctrls.lbl_quality_hint = mk(w!("STATIC"), w!(""), lbl_style, 0)?;
                 ctrls.chk_cursor = mk(
                     w!("BUTTON"),
                     w!("Capture Mouse Cursor"),
@@ -2562,8 +2944,13 @@ impl SettingsWindow {
                     IDC_CHK_STARTUP,
                 )?;
 
-                // Footer:
-                ctrls.lbl_validation = mk(w!("STATIC"), w!(""), lbl_style, 0)?;
+                // Footer (2-line wrapping `SS_LEFT | SS_NOPREFIX` so conflict/warning hints never truncate):
+                ctrls.lbl_validation = mk(
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(STATIC_WRAP_NOPREFIX_STYLE),
+                    0,
+                )?;
                 ctrls.btn_ok = mk(w!("BUTTON"), w!("Save"), btn_style, IDOK.0 as usize)?;
                 ctrls.btn_apply = mk(w!("BUTTON"), w!("Apply"), btn_style, IDC_BTN_APPLY)?;
                 ctrls.btn_cancel = mk(w!("BUTTON"), w!("Cancel"), btn_style, IDCANCEL.0 as usize)?;
@@ -2573,6 +2960,7 @@ impl SettingsWindow {
                     ctrls.cmb_monitor,
                     ctrls.cmb_preset,
                     ctrls.cmb_fps,
+                    ctrls.cmb_quality,
                     ctrls.cmb_buf_preset,
                     ctrls.cmb_ram_mode,
                     ctrls.cmb_audio_mode,
@@ -2604,6 +2992,7 @@ impl SettingsWindow {
                 ] {
                     install_dark_checkbox_subclass(chk, CLR_CARD);
                 }
+                install_dark_button_subclass(ctrls.btn_test_preview, false, CLR_CARD);
                 install_dark_button_subclass(ctrls.btn_fit_bitrate, false, CLR_CARD);
                 install_dark_button_subclass(ctrls.btn_ok, true, CLR_CANVAS);
                 install_dark_button_subclass(ctrls.btn_apply, false, CLR_CANVAS);
@@ -2625,6 +3014,9 @@ impl SettingsWindow {
                     }
                     for &fps in &fps_options {
                         add_combo_item(ctrls.cmb_fps, &format!("{fps} FPS"));
+                    }
+                    for qp in QualityPreset::ALL_DROPDOWN {
+                        add_combo_item(ctrls.cmb_quality, qp.dropdown_label());
                     }
                     for label in [
                         "30 Seconds",
@@ -2664,6 +3056,9 @@ impl SettingsWindow {
 
                 ud.apply_fonts_and_layout(hwnd, dpi);
                 ud.write_config_to_controls(active_cfg, None);
+                if let Ok(mut st) = ud.state.try_borrow_mut() {
+                    st.dirty = SettingsDirtyFields::default();
+                }
                 ud.fully_initialized.set(true);
 
                 if visible {
@@ -2715,6 +3110,163 @@ impl SettingsWindow {
         }
     }
 
+    pub fn audio_mode_combo_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.cmb_audio_mode)
+        }
+    }
+
+    pub fn quality_combo_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.cmb_quality)
+        }
+    }
+
+    pub fn preset_combo_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.cmb_preset)
+        }
+    }
+
+    pub fn fps_combo_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.cmb_fps)
+        }
+    }
+
+    pub fn video_bitrate_edit_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state.try_borrow().ok().map(|st| st.ctrls.edt_vbps_mbps)
+        }
+    }
+
+    pub fn test_preview_button_hwnd(&self) -> Option<HWND> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            ud.state
+                .try_borrow()
+                .ok()
+                .map(|st| st.ctrls.btn_test_preview)
+        }
+    }
+
+    pub fn quality_hint_text_for_test(&self) -> Option<String> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            let lbl = ud
+                .state
+                .try_borrow()
+                .ok()
+                .map(|st| st.ctrls.lbl_quality_hint)?;
+            Some(read_ctrl_text(lbl))
+        }
+    }
+
+    pub fn trigger_test_preview_for_test(&self) {
+        if !self.is_alive() {
+            return;
+        }
+        unsafe {
+            let _ = SendMessageW(
+                self.hwnd,
+                WM_COMMAND,
+                Some(WPARAM(IDC_BTN_TEST_PREVIEW)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    /// Safely marshals the background 3-second quality preview result back onto `SettingsWindow`:
+    /// re-enables `Test (3s)` and displays either the green summary or the actionable error in the footer.
+    pub fn notify_preview_finished(&self, outcome: std::result::Result<&str, &str>) {
+        if !self.is_alive() {
+            return;
+        }
+        unsafe {
+            if let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd) {
+                let (btn_prev, lbl_val, msg) = {
+                    let Ok(mut st) = ud.state.try_borrow_mut() else {
+                        return;
+                    };
+                    st.preview_running = false;
+                    let msg = match outcome {
+                        Ok(ok_txt) => {
+                            st.validation_tone = ValidationTone::Success;
+                            ok_txt
+                        }
+                        Err(err_txt) => {
+                            st.validation_tone = ValidationTone::Error;
+                            err_txt
+                        }
+                    };
+                    (st.ctrls.btn_test_preview, st.ctrls.lbl_validation, msg)
+                };
+                let _ = EnableWindow(btn_prev, true);
+                set_ctrl_text(lbl_val, msg);
+            }
+        }
+    }
+
+    pub fn validation_text_for_test(&self) -> Option<String> {
+        if !self.is_alive() {
+            return None;
+        }
+        unsafe {
+            let ud = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd)?;
+            let lbl = ud
+                .state
+                .try_borrow()
+                .ok()
+                .map(|st| st.ctrls.lbl_validation)?;
+            Some(read_ctrl_text(lbl))
+        }
+    }
+
+    /// Displays an actionable non-blocking amber warning in the 2-line footer (e.g. startup shortcut conflict hint).
+    pub fn set_validation_warning(&self, warning_msg: &str) {
+        if !self.is_alive() {
+            return;
+        }
+        unsafe {
+            if let Some(ud) = clone_rc_userdata_from_hwnd::<SettingsWindowUserData>(self.hwnd) {
+                let lbl_val = {
+                    let Ok(mut st) = ud.state.try_borrow_mut() else {
+                        return;
+                    };
+                    st.validation_tone = ValidationTone::Warning;
+                    st.ctrls.lbl_validation
+                };
+                set_ctrl_text(lbl_val, warning_msg);
+            }
+        }
+    }
+
     pub fn trigger_apply_for_test(&self, close_on_success: bool) {
         if !self.is_alive() {
             return;
@@ -2750,12 +3302,24 @@ impl SettingsWindow {
         }
     }
 
-    /// Reports the outcome of an Apply / OK transaction back to the open window.
-    /// On error (e.g. OS hotkey conflict), keeps the window open and displays the rollback message!
+    /// Reports the outcome of an Apply / Save transaction back to the open window.
+    /// On error (e.g. newly edited OS hotkey conflict), keeps the window open and displays the non-truncated error.
     pub fn notify_apply_outcome(
         &self,
         accepted_cfg: Option<&FlashClipConfig>,
         status_msg: &str,
+        close_window: bool,
+    ) {
+        self.notify_apply_outcome_with_warning(accepted_cfg, status_msg, false, close_window);
+    }
+
+    /// Reports the outcome of an Apply / Save transaction with an explicit non-blocking `has_warning` flag
+    /// (amber `ValidationTone::Warning` when `accepted_cfg.is_some() && has_warning`).
+    pub fn notify_apply_outcome_with_warning(
+        &self,
+        accepted_cfg: Option<&FlashClipConfig>,
+        status_msg: &str,
+        has_warning: bool,
         close_window: bool,
     ) {
         if !self.is_alive() {
@@ -2780,7 +3344,11 @@ impl SettingsWindow {
                 if let Some(new_active) = accepted_cfg {
                     ud.write_config_to_controls(new_active, None);
                     if let Ok(mut st) = ud.state.try_borrow_mut() {
-                        st.validation_tone = ValidationTone::Success;
+                        st.validation_tone = if has_warning {
+                            ValidationTone::Warning
+                        } else {
+                            ValidationTone::Success
+                        };
                     }
                 } else if let Ok(mut st) = ud.state.try_borrow_mut() {
                     st.validation_tone = ValidationTone::Error;

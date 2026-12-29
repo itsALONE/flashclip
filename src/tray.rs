@@ -125,9 +125,11 @@ pub fn format_tray_phase_status_text(snap: &RuntimeStatusSnapshot) -> String {
     };
 
     let clean_source = if has_active_dims {
-        let redundant_suffix = format!(" ({}×{})", snap.source_width, snap.source_height);
+        let suffix_unicode = format!(" ({}×{})", snap.source_width, snap.source_height);
+        let suffix_ascii = format!(" ({}x{})", snap.source_width, snap.source_height);
         snap.source_label
-            .strip_suffix(&redundant_suffix)
+            .strip_suffix(&suffix_unicode)
+            .or_else(|| snap.source_label.strip_suffix(&suffix_ascii))
             .unwrap_or(&snap.source_label)
             .trim()
     } else {

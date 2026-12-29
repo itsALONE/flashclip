@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 static MF_TEST_LOCK: Mutex<()> = Mutex::new(());
+static UI_COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use crossbeam_channel::bounded;
 use windows::Win32::Foundation::LUID;
@@ -15,13 +16,18 @@ use flashclip::CaptureEngine;
 use flashclip::budget::suggest_fit_video_bitrate_bps;
 use flashclip::capture::{CapturedNv12Frame, create_d3d11_device};
 use flashclip::config::{
-    AudioMode, FlashClipConfig, MAX_VIDEO_BITRATE_BPS, MonitorMode, OutputPreset, parse_hotkey,
+    AudioMode, FlashClipConfig, MAX_VIDEO_BITRATE_BPS, MonitorMode, OutputPreset, QualityPreset,
+    format_capture_quality_guidance, infer_quality_preset, parse_hotkey, recommended_video_mbps,
 };
 use flashclip::control_window::{ControlWindow, ControlWindowEvent, HotkeyBindings};
-use flashclip::display::compute_output_dimensions;
+use flashclip::display::{DisplayCandidate, compute_output_dimensions};
 use flashclip::encoder::{
     AudioAacEncoder, HardwareH264Encoder, recommended_h264_output_buffer_bytes,
     select_h264_level_for_stream,
+};
+use flashclip::preview::{
+    QualityPreviewOutcome, default_quality_preview_path, format_preview_ready_summary,
+    write_video_only_preview_mp4_atomic,
 };
 use flashclip::recorder::{
     MEDIA_PACKET_QUEUE_CAP, ManualRecordRebaser, ManualRecorderWorker, RecorderWorkerCmd,
@@ -31,11 +37,14 @@ use flashclip::runtime::{
     AppMfGuard, ComThreadGuard, PauseReason, RuntimePhase, RuntimeStatusSnapshot, SupervisorCmd,
     UiEvent, active_mf_guard_count,
 };
+use flashclip::settings::{
+    SettingsUiEvent, SettingsWindow, live_settings_userdata_count, merge_dirty_settings_onto_live,
+};
 use flashclip::transcoder::probe_mp4_file;
 use flashclip::tray::{
     escape_win32_menu_text, format_tray_phase_status_text, resolve_menu_hotkey_label,
 };
-use flashclip::ui_theme::render_flashclip_tray_badge_rgba;
+use flashclip::ui_theme::{live_ui_subclass_state_count, render_flashclip_tray_badge_rgba};
 
 #[test]
 fn test_4k_2k_1080p_presets_toml_roundtrip_upscale_downscale_h264_levels_and_100mbps_budget() {
@@ -665,4 +674,622 @@ fn test_manual_disk_recording_idr_gating_timestamp_rebasing_epoch_roll_pause_and
     engine.stop_and_join();
 
     let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn test_settings_apply_with_unrelated_conflicted_hotkey_never_rebinds_or_blocks_audio_and_capture_saves()
+ {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CB_SETCURSEL, CBN_SELCHANGE, GetDlgCtrlID, SendMessageW, WM_COMMAND,
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!("fc_hk_diff_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+    let cfg_path = temp_dir.join("config.toml");
+
+    let (app_tx, _app_rx) = bounded::<ControlWindowEvent>(16);
+    let (ovl_tx, _ovl_rx) = bounded::<ControlWindowEvent>(16);
+    let app_win = ControlWindow::create(app_tx).unwrap();
+    let overlay_win = ControlWindow::create(ovl_tx).unwrap();
+
+    // Simulate NVIDIA Overlay occupying `Ctrl+Alt+Shift+F2`, `Ctrl+Alt+Shift+F3`, and `Ctrl+Alt+Shift+F4`
+    // (distinct from `F5..=F8` used in `test_4k_2k_1080p_presets...` so parallel tests never collide):
+    let hk_f2 = parse_hotkey("Ctrl+Alt+Shift+F2").unwrap();
+    let hk_f3 = parse_hotkey("Ctrl+Alt+Shift+F3").unwrap();
+    let hk_f4 = parse_hotkey("Ctrl+Alt+Shift+F4").unwrap();
+    unsafe {
+        RegisterHotKey(
+            Some(overlay_win.hwnd()),
+            0x4100,
+            hk_f2.modifiers,
+            hk_f2.vk.0 as u32,
+        )
+        .unwrap();
+        RegisterHotKey(
+            Some(overlay_win.hwnd()),
+            0x4101,
+            hk_f3.modifiers,
+            hk_f3.vk.0 as u32,
+        )
+        .unwrap();
+        RegisterHotKey(
+            Some(overlay_win.hwnd()),
+            0x4102,
+            hk_f4.modifiers,
+            hk_f4.vk.0 as u32,
+        )
+        .unwrap();
+    }
+
+    let mut cfg = FlashClipConfig {
+        quick_hotkey: "Ctrl+Alt+Shift+F1".to_string(),
+        full_hotkey: "Ctrl+Alt+Shift+F2".to_string(),
+        full_alias_hotkey: String::new(),
+        record_hotkey: "Ctrl+Alt+Shift+F3".to_string(),
+        audio_mode: AudioMode::ExcludeDiscord,
+        ..Default::default()
+    };
+
+    // 1. Startup binds free `Ctrl+Alt+Shift+F1` and records conflicted `F2`/`F3` non-blockingly:
+    let (mut hotkeys, init_warns) = HotkeyBindings::register_initial(app_win.hwnd(), &cfg);
+    assert_eq!(hotkeys.quick_label, "Ctrl+Alt+Shift+F1");
+    assert!(hotkeys.full_label.is_empty());
+    assert!(hotkeys.record_label.is_empty());
+    assert_eq!(
+        hotkeys.unregistered_configured_keys(),
+        vec![
+            "Ctrl+Alt+Shift+F2".to_string(),
+            "Ctrl+Alt+Shift+F3".to_string()
+        ]
+    );
+    assert_eq!(
+        init_warns,
+        vec![
+            "Conflict: Ctrl+Alt+Shift+F2, Ctrl+Alt+Shift+F3 in use by another app (e.g. NVIDIA Overlay)"
+                .to_string()
+        ]
+    );
+    let calls_after_startup = hotkeys.os_mutation_call_count();
+
+    // 2. Open real Win32 `SettingsWindow`, change ONLY `System Audio` -> `Include All Audio`, and click `Apply`:
+    let ui_serial = UI_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ud_before = live_settings_userdata_count();
+    let sub_before = live_ui_subclass_state_count();
+    let (sev_tx, sev_rx) = bounded::<SettingsUiEvent>(16);
+    let sw = SettingsWindow::open(
+        &cfg,
+        &[],
+        &[],
+        0,
+        sev_tx,
+        app_win.wake_handle(),
+        false, // hidden window in headless/automated test
+    )
+    .unwrap();
+    if let Some(w) = hotkeys.conflict_summary_warning() {
+        sw.set_validation_warning(&w);
+    }
+
+    let cmb_audio = sw.audio_mode_combo_hwnd().unwrap();
+    unsafe {
+        // Index 1 == "Include All Audio (Party / Friends)"
+        let _ = SendMessageW(cmb_audio, CB_SETCURSEL, Some(WPARAM(1)), Some(LPARAM(0)));
+        let cid = (GetDlgCtrlID(cmb_audio) & 0xFFFF) as usize;
+        let wp = WPARAM(((CBN_SELCHANGE as usize) << 16) | cid);
+        let _ = SendMessageW(
+            sw.hwnd(),
+            WM_COMMAND,
+            Some(wp),
+            Some(LPARAM(cmb_audio.0 as isize)),
+        );
+    }
+
+    sw.trigger_apply_for_test(false);
+    let ev = sev_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected ApplyRequested event");
+    match ev {
+        SettingsUiEvent::ApplyRequested {
+            draft,
+            dirty,
+            close_on_success,
+        } => {
+            assert!(!close_on_success);
+            assert!(dirty.audio_mode);
+            assert!(!dirty.quick_hotkey && !dirty.full_hotkey && !dirty.record_hotkey);
+
+            let mut merged = merge_dirty_settings_onto_live(&cfg, &draft, &dirty);
+            merged.validate_and_normalize().unwrap();
+            assert_eq!(merged.audio_mode, AudioMode::IncludeAll);
+
+            // CRITICAL ASSERTIONS:
+            // (a) `apply_config_diff` succeeds WITHOUT failing or rolling back on unchanged conflicted `F10`/`F9`!
+            // (b) ZERO Win32 `RegisterHotKey`/`UnregisterHotKey` calls executed (`os_mutation_call_count` unchanged)!
+            let diff_out = hotkeys
+                .apply_config_diff(&cfg, &merged)
+                .expect("Unchanged conflicted hotkeys must NEVER block saving audio settings");
+            assert_eq!(
+                hotkeys.os_mutation_call_count(),
+                calls_after_startup,
+                "Saving unrelated settings must execute ZERO Win32 hotkey unregister/re-register calls"
+            );
+            let warn_txt = diff_out
+                .conflict_warning
+                .expect("Expected non-blocking conflict warning");
+
+            cfg = merged;
+            cfg.save_to_atomic_with_fallback(&cfg_path, None).unwrap();
+            let status_note = format!("Settings saved · {warn_txt}");
+            sw.notify_apply_outcome_with_warning(Some(&cfg), &status_note, true, false);
+
+            // Verify footer displays the full unclipped message:
+            assert_eq!(sw.validation_text_for_test().unwrap(), status_note);
+        }
+        other => panic!("Unexpected SettingsUiEvent: {other:?}"),
+    }
+
+    // Confirm persisted `config.toml` has `audio_mode = "include_all"`:
+    let (reloaded_disk, _) = FlashClipConfig::load_or_create_at(&cfg_path).unwrap();
+    assert_eq!(reloaded_disk.audio_mode, AudioMode::IncludeAll);
+
+    // Confirm `Ctrl+Alt+Shift+F1` stayed continuously registered on `app_win` (overlay_win cannot steal it):
+    let hk_f1 = parse_hotkey("Ctrl+Alt+Shift+F1").unwrap();
+    assert!(
+        unsafe {
+            RegisterHotKey(
+                Some(overlay_win.hwnd()),
+                0x4109,
+                hk_f1.modifiers,
+                hk_f1.vk.0 as u32,
+            )
+        }
+        .is_err(),
+        "Working quick_hotkey must remain continuously bound without teardown gap"
+    );
+
+    // 3. Changing capture preset/FPS/bitrate (`4K @ 120 FPS @ 80 Mbps`) ALSO executes ZERO hotkey OS calls:
+    let mut cap_cfg = cfg.clone();
+    cap_cfg.output_preset = OutputPreset::Uhd2160p;
+    cap_cfg.fps = 120;
+    cap_cfg.video_bitrate_bps = 80_000_000;
+    assert!(hotkeys.apply_config_diff(&cfg, &cap_cfg).is_ok());
+    assert_eq!(hotkeys.os_mutation_call_count(), calls_after_startup);
+    cfg = cap_cfg;
+
+    // 4. Explicitly editing `quick_hotkey` (`Ctrl+Alt+Shift+F1` -> occupied `Ctrl+Alt+Shift+F4`) MUST reject & roll back `F1`:
+    let mut bad_edit_cfg = cfg.clone();
+    bad_edit_cfg.quick_hotkey = "Ctrl+Alt+Shift+F4".to_string();
+    let err = hotkeys
+        .apply_config_diff(&cfg, &bad_edit_cfg)
+        .expect_err("Explicitly editing a hotkey to an occupied key must fail");
+    assert_eq!(
+        format!("{err}"),
+        "Conflict: Ctrl+Alt+Shift+F4 is in use by another app (e.g. NVIDIA Overlay)"
+    );
+    assert_eq!(hotkeys.quick_label, "Ctrl+Alt+Shift+F1");
+    assert!(
+        unsafe {
+            RegisterHotKey(
+                Some(overlay_win.hwnd()),
+                0x4109,
+                hk_f1.modifiers,
+                hk_f1.vk.0 as u32,
+            )
+        }
+        .is_err(),
+        "Atomic diff rollback must restore working Ctrl+Alt+Shift+F1"
+    );
+
+    // 5. Explicitly clearing conflicted hotkeys (`""`) disables them cleanly with zero warnings & zero touch to `F5`:
+    let calls_before_clear = hotkeys.os_mutation_call_count();
+    let mut cleared_cfg = cfg.clone();
+    cleared_cfg.full_hotkey.clear();
+    cleared_cfg.record_hotkey.clear();
+    let clear_out = hotkeys
+        .apply_config_diff(&cfg, &cleared_cfg)
+        .expect("Clearing conflicted hotkeys to blank must succeed");
+    assert_eq!(clear_out.conflict_warning, None);
+    assert_eq!(
+        hotkeys.os_mutation_call_count(),
+        calls_before_clear,
+        "Clearing an already-unregistered hotkey needs zero Win32 calls and leaves F5 untouched"
+    );
+    cfg = cleared_cfg;
+
+    // 6. Clicking `Save` (`close_on_success = true`) closes `SettingsWindow` cleanly with zero leaks:
+    sw.notify_apply_outcome_with_warning(Some(&cfg), "Settings applied and saved.", false, true);
+    assert!(!sw.is_alive());
+    drop(sw);
+    assert_eq!(live_settings_userdata_count(), ud_before);
+    assert_eq!(live_ui_subclass_state_count(), sub_before);
+    drop(ui_serial);
+
+    unsafe {
+        let _ = UnregisterHotKey(Some(overlay_win.hwnd()), 0x4100);
+        let _ = UnregisterHotKey(Some(overlay_win.hwnd()), 0x4101);
+        let _ = UnregisterHotKey(Some(overlay_win.hwnd()), 0x4102);
+    }
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_smart_quality_presets_live_ui_sync_and_3s_video_preview_atomic_path() {
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, GetDlgCtrlID, GetWindowTextLengthW,
+        GetWindowTextW, SendMessageW, SetWindowTextW, WM_COMMAND,
+    };
+    use windows_core::HSTRING;
+
+    // 1. Exact bitrate recommendation table across 1080p / 2K / 4K x 30 / 60 / 120 FPS x all 4 auto presets:
+    let expected_table: &[((u32, u32), u32, [u32; 4])] = &[
+        // 1080p:
+        ((1920, 1080), 30, [6, 10, 16, 24]),
+        ((1920, 1080), 60, [10, 16, 24, 35]),
+        ((1920, 1080), 120, [16, 24, 38, 55]),
+        // 2K (1440p):
+        ((2560, 1440), 30, [10, 16, 24, 36]),
+        ((2560, 1440), 60, [16, 28, 42, 60]),
+        ((2560, 1440), 120, [26, 44, 65, 90]),
+        // 4K (2160p):
+        ((3840, 2160), 30, [20, 32, 48, 70]),
+        ((3840, 2160), 60, [35, 55, 75, 100]),
+        ((3840, 2160), 120, [50, 75, 95, 100]),
+    ];
+
+    for &((w, h), fps, [c, b, hi, u]) in expected_table {
+        assert_eq!(recommended_video_mbps(w, h, fps, QualityPreset::Compact), c);
+        assert_eq!(
+            recommended_video_mbps(w, h, fps, QualityPreset::Balanced),
+            b
+        );
+        assert_eq!(recommended_video_mbps(w, h, fps, QualityPreset::High), hi);
+        assert_eq!(recommended_video_mbps(w, h, fps, QualityPreset::Ultra), u);
+
+        // Inference round-trips every distinct preset cleanly:
+        assert_eq!(
+            infer_quality_preset(w, h, fps, c * 1_000_000),
+            QualityPreset::Compact
+        );
+        assert_eq!(
+            infer_quality_preset(w, h, fps, b * 1_000_000),
+            QualityPreset::Balanced
+        );
+        assert_eq!(
+            infer_quality_preset(w, h, fps, hi * 1_000_000),
+            QualityPreset::High
+        );
+        assert_eq!(
+            infer_quality_preset(w, h, fps, u * 1_000_000),
+            QualityPreset::Ultra
+        );
+    }
+
+    // 2. Smooth pixel-rate scaling for non-standard native resolutions (ultrawide 3440x1440, 720p, 8K clamp):
+    let uw_high = recommended_video_mbps(3440, 1440, 60, QualityPreset::High);
+    assert!(
+        (43..75).contains(&uw_high),
+        "Ultrawide 3440x1440 @ 60fps High ({uw_high} Mbps) must scale smoothly between 2K (42) and 4K (75)"
+    );
+    let hd_compact = recommended_video_mbps(1280, 720, 30, QualityPreset::Compact);
+    assert!(
+        (4..=6).contains(&hd_compact),
+        "720p30 Compact ({hd_compact} Mbps) must clamp within 4..=6 Mbps"
+    );
+    assert_eq!(
+        recommended_video_mbps(7680, 4320, 120, QualityPreset::Ultra),
+        100,
+        "Extreme resolutions must clamp cleanly at 100 Mbps"
+    );
+
+    // 3. Legacy `config.toml` without a preset field preserves exact `video_bitrate_bps` and infers preset / Custom:
+    let (legacy_custom, _) = FlashClipConfig::parse_and_migrate_str(
+        "schema_version = 2\nvideo_bitrate_bps = 14000000\nfps = 60\n",
+    )
+    .unwrap();
+    assert_eq!(legacy_custom.video_bitrate_bps, 14_000_000);
+    assert_eq!(
+        infer_quality_preset(2560, 1440, 60, legacy_custom.video_bitrate_bps),
+        QualityPreset::Custom
+    );
+    let (legacy_high, _) = FlashClipConfig::parse_and_migrate_str(
+        "schema_version = 2\nvideo_bitrate_bps = 42000000\nfps = 60\n",
+    )
+    .unwrap();
+    assert_eq!(
+        infer_quality_preset(2560, 1440, 60, legacy_high.video_bitrate_bps),
+        QualityPreset::High
+    );
+    assert_eq!(
+        format_capture_quality_guidance(2560, 1440, 60, 42_000_000, QualityPreset::High),
+        "2560×1440 @ 60 FPS · High (42 Mbps · ~315 MB/min · Great for fast gameplay)"
+    );
+
+    // 4. Interactive Win32 `SettingsWindow` sync + `Test (3s)` preview state machine:
+    let ui_serial = UI_COUNTER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (cw_tx, _cw_rx) = bounded::<ControlWindowEvent>(16);
+    let cw = ControlWindow::create(cw_tx).unwrap();
+    let (sev_tx, sev_rx) = bounded::<SettingsUiEvent>(16);
+
+    let mock_qhd_primary = DisplayCandidate {
+        hmonitor_raw: 0x1001,
+        gdi_name: r"\\.\DISPLAY1".to_string(),
+        friendly_name: "AW2725DF".to_string(),
+        device_path: r"\\?\DISPLAY#DEL42A0#5&12345&0&UID256".to_string(),
+        rect: RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        },
+        width: 2560,
+        height: 1440,
+        refresh_num: 60,
+        refresh_den: 1,
+        is_primary: true,
+        adapter_luid: LUID::default(),
+        target_id: 1,
+        hdr_capable: false,
+        hdr_active: false,
+        hdr_profile: None,
+    };
+
+    let ud_before = live_settings_userdata_count();
+    let sub_before = live_ui_subclass_state_count();
+    let sw = SettingsWindow::open(
+        &legacy_custom,
+        std::slice::from_ref(&mock_qhd_primary),
+        &[],
+        0,
+        sev_tx,
+        cw.wake_handle(),
+        false,
+    )
+    .unwrap();
+
+    let cmb_qual = sw.quality_combo_hwnd().unwrap();
+    let cmb_preset = sw.preset_combo_hwnd().unwrap();
+    let cmb_fps = sw.fps_combo_hwnd().unwrap();
+    let edt_vbps = sw.video_bitrate_edit_hwnd().unwrap();
+    let btn_preview = sw.test_preview_button_hwnd().unwrap();
+
+    let read_hwnd_str = |h| -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(h);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 2];
+            let n = GetWindowTextW(h, &mut buf);
+            String::from_utf16_lossy(&buf[..n.max(0) as usize])
+        }
+    };
+    let select_combo = |combo_hwnd, idx: usize| unsafe {
+        let _ = SendMessageW(combo_hwnd, CB_SETCURSEL, Some(WPARAM(idx)), Some(LPARAM(0)));
+        let cid = (GetDlgCtrlID(combo_hwnd) & 0xFFFF) as usize;
+        let wp = WPARAM(((CBN_SELCHANGE as usize) << 16) | cid);
+        let _ = SendMessageW(
+            sw.hwnd(),
+            WM_COMMAND,
+            Some(wp),
+            Some(LPARAM(combo_hwnd.0 as isize)),
+        );
+    };
+
+    // Legacy 14 Mbps on 2560x1440 @ 60fps opens as `Custom` (index 4) keeping `"14"` untouched:
+    assert_eq!(
+        unsafe { SendMessageW(cmb_qual, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 },
+        QualityPreset::Custom.dropdown_index() as isize
+    );
+    assert_eq!(read_hwnd_str(edt_vbps), "14");
+
+    // Selecting `High` (index 2) auto-fills `42` Mbps and updates the live guidance line:
+    select_combo(cmb_qual, QualityPreset::High.dropdown_index());
+    assert_eq!(read_hwnd_str(edt_vbps), "42");
+    assert_eq!(
+        sw.quality_hint_text_for_test().unwrap(),
+        "2560×1440 @ 60 FPS · High (42 Mbps · ~315 MB/min · Great for fast gameplay)"
+    );
+
+    // Changing Output Size -> `4K` (index 1) while `High` is active auto-recalculates `75` Mbps:
+    select_combo(cmb_preset, 1);
+    assert_eq!(read_hwnd_str(edt_vbps), "75");
+
+    // Changing FPS -> `120 FPS` (index 2) while `High` @ `4K` is active auto-recalculates `95` Mbps:
+    select_combo(cmb_fps, 2);
+    assert_eq!(read_hwnd_str(edt_vbps), "95");
+
+    // Manually typing `"33"` into `Video Mbps` switches `Quality` dropdown to `Custom` (index 4):
+    unsafe {
+        let h33 = HSTRING::from("33");
+        let _ = SetWindowTextW(edt_vbps, &h33);
+    }
+    assert_eq!(
+        unsafe { SendMessageW(cmb_qual, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 },
+        QualityPreset::Custom.dropdown_index() as isize
+    );
+
+    // Manually typing `"95"` back at `4K @ 120 FPS` switches `Quality` back to `High` (index 2):
+    unsafe {
+        let h95 = HSTRING::from("95");
+        let _ = SetWindowTextW(edt_vbps, &h95);
+    }
+    assert_eq!(
+        unsafe { SendMessageW(cmb_qual, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 },
+        QualityPreset::High.dropdown_index() as isize
+    );
+
+    // 5. `Test (3s)` preview validation & non-blocking state reset:
+    // Invalid bitrate (`999`) rejects immediately without disabling `Test (3s)`:
+    unsafe {
+        let h_bad = HSTRING::from("999");
+        let _ = SetWindowTextW(edt_vbps, &h_bad);
+    }
+    sw.trigger_test_preview_for_test();
+    assert!(unsafe { IsWindowEnabled(btn_preview).as_bool() });
+    assert!(
+        sw.validation_text_for_test()
+            .unwrap()
+            .starts_with("Cannot run preview:")
+    );
+    assert!(sev_rx.try_recv().is_err());
+
+    // Valid bitrate (`42`) disables `Test (3s)`, sets live status, emits `PreviewRequested`, and resets cleanly on finish:
+    unsafe {
+        let h_ok = HSTRING::from("42");
+        let _ = SetWindowTextW(edt_vbps, &h_ok);
+    }
+    sw.trigger_test_preview_for_test();
+    assert!(
+        !unsafe { IsWindowEnabled(btn_preview).as_bool() },
+        "Test (3s) button must be disabled while 3s preview is running"
+    );
+    assert!(
+        sw.validation_text_for_test()
+            .unwrap()
+            .contains("Recording 3s quality preview")
+    );
+    match sev_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Expected PreviewRequested event")
+    {
+        SettingsUiEvent::PreviewRequested(req) => {
+            assert_eq!(req.output_preset, OutputPreset::Uhd2160p);
+            assert_eq!(req.fps, 120);
+            assert_eq!(req.video_bitrate_bps, 42_000_000);
+            assert_eq!(req.duration, Duration::from_secs(3));
+            assert_eq!(req.output_path, default_quality_preview_path());
+        }
+        other => panic!("Unexpected SettingsUiEvent: {other:?}"),
+    }
+
+    let sample_outcome = QualityPreviewOutcome {
+        path: default_quality_preview_path(),
+        output_width: 2560,
+        output_height: 1440,
+        effective_fps: 60,
+        duration_secs: 3.0,
+        bytes: 15_700_000,
+        avg_mbps: 41.8,
+        frames_encoded: 180,
+    };
+    let summary = format_preview_ready_summary(&sample_outcome, true);
+    assert_eq!(
+        summary,
+        "Preview ready: 2560×1440 @ 60 FPS · 41.8 Mbps avg · 15.7 MB (opened in player)"
+    );
+    sw.notify_preview_finished(Ok(&summary));
+    assert!(
+        unsafe { IsWindowEnabled(btn_preview).as_bool() },
+        "Test (3s) button must re-enable after preview completion"
+    );
+    assert_eq!(sw.validation_text_for_test().unwrap(), summary);
+
+    // Error completion path ALSO re-enables `Test (3s)` cleanly:
+    sw.trigger_test_preview_for_test();
+    let _ = sev_rx.try_recv();
+    sw.notify_preview_finished(Err(
+        "Unsupported on GPU: 3840×2160 @ 120 FPS rejected by hardware H.264 encoder",
+    ));
+    assert!(unsafe { IsWindowEnabled(btn_preview).as_bool() });
+
+    drop(sw);
+    assert_eq!(live_settings_userdata_count(), ud_before);
+    assert_eq!(live_ui_subclass_state_count(), sub_before);
+    drop(ui_serial);
+
+    // 6. Atomic video-only temp MP4 preview writer (`write_video_only_preview_mp4_atomic`) —
+    //    verifies reusable temp file overwrite, zero audio track, playable MP4, and zero leftover `.partial.mp4`:
+    {
+        let _mf_serial = MF_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mf_before = active_mf_guard_count();
+        let preview_dir =
+            std::env::temp_dir().join(format!("fc_preview_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&preview_dir);
+        fs::create_dir_all(&preview_dir).unwrap();
+        let preview_target = preview_dir.join("quality_preview.mp4");
+
+        {
+            let _com = ComThreadGuard::init(COINIT_MULTITHREADED).unwrap();
+            let _mf = AppMfGuard::acquire().unwrap();
+
+            let width = 640u32;
+            let height = 360u32;
+            let fps = 30u32;
+            let frame_dur = HNS_PER_SEC / (fps as i64);
+            let mut v_enc = HardwareH264Encoder::new_for_adapter(
+                None,
+                LUID::default(),
+                true,
+                width,
+                height,
+                fps,
+                4_000_000,
+            )
+            .unwrap();
+
+            let mut encoded_video = Vec::new();
+            let nv12_size = (width as usize * height as usize * 3) / 2;
+            for idx in 0..45i64 {
+                let mut nv12 = vec![0x80u8; nv12_size];
+                for (y, px) in nv12
+                    .iter_mut()
+                    .take(width as usize * height as usize)
+                    .enumerate()
+                {
+                    *px = (24 + ((idx as usize * 7 + y) % 190)) as u8;
+                }
+                let pkts = v_enc
+                    .encode_frame(
+                        CapturedNv12Frame::CpuBuffer(nv12),
+                        10 * HNS_PER_SEC + idx * frame_dur,
+                    )
+                    .unwrap();
+                encoded_video.extend(pkts);
+            }
+            encoded_video.extend(v_enc.drain().unwrap());
+            let v_cfg = v_enc.video_codec_config();
+            v_enc.flush_and_shutdown();
+
+            // Write twice to the SAME `quality_preview.mp4` path to verify atomic in-place reuse:
+            let (out_path_1, bytes_1, dur_1) =
+                write_video_only_preview_mp4_atomic(&encoded_video, &v_cfg, &preview_target)
+                    .unwrap();
+            assert_eq!(out_path_1, preview_target);
+            assert!(bytes_1 > 0 && dur_1 >= 0.8);
+
+            let (out_path_2, bytes_2, _dur_2) =
+                write_video_only_preview_mp4_atomic(&encoded_video, &v_cfg, &preview_target)
+                    .unwrap();
+            assert_eq!(out_path_2, preview_target);
+            assert_eq!(bytes_2, bytes_1);
+
+            let probed = probe_mp4_file(&preview_target).expect("Preview MP4 must be playable");
+            assert_eq!((probed.width, probed.height), (width, height));
+            assert!(
+                !probed.has_audio,
+                "Video-only quality preview MP4 must contain zero audio tracks"
+            );
+
+            let entries: Vec<_> = fs::read_dir(&preview_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert_eq!(
+                entries.len(),
+                1,
+                "Reusable preview directory must contain ONLY quality_preview.mp4 (found {entries:?})"
+            );
+        }
+        assert_eq!(active_mf_guard_count(), mf_before);
+        let _ = fs::remove_dir_all(&preview_dir);
+    }
 }

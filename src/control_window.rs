@@ -359,9 +359,34 @@ struct ActiveSlot {
     registered: bool,
 }
 
-/// Manages Win32 global hotkeys (`0x1001..=0x1005`) on a `ControlWindow` with atomic rollback:
-/// if registering any requested shortcut in a new configuration fails (e.g. OS/other-app conflict),
-/// previous working bindings are automatically restored!
+/// Formats a concise, actionable conflict warning for one or more global shortcuts occupied by another app.
+pub fn format_hotkey_conflict_warning(keys: &[String]) -> Option<String> {
+    if keys.is_empty() {
+        return None;
+    }
+    if keys.len() == 1 {
+        Some(format!(
+            "Conflict: {} is in use by another app (e.g. NVIDIA Overlay)",
+            keys[0]
+        ))
+    } else {
+        Some(format!(
+            "Conflict: {} in use by another app (e.g. NVIDIA Overlay)",
+            keys.join(", ")
+        ))
+    }
+}
+
+/// Outcome of a diff-aware hotkey update when applying settings or reloading config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyDiffApplyOutcome {
+    /// Non-blocking warning summarizing any *unchanged* configured shortcuts that remain occupied by another app.
+    pub conflict_warning: Option<String>,
+}
+
+/// Manages Win32 global hotkeys (`0x1001..=0x1005`) on a `ControlWindow` with diff-aware updates and atomic rollback:
+/// unchanged bindings are never torn down or re-registered when saving unrelated settings, while explicitly edited
+/// conflicting shortcuts roll back cleanly to the previous working bindings.
 #[derive(Default)]
 pub struct HotkeyBindings {
     hwnd: Option<HWND>,
@@ -370,6 +395,7 @@ pub struct HotkeyBindings {
     alias: ActiveSlot,
     mic_mute: ActiveSlot,
     record: ActiveSlot,
+    os_mutation_calls: u64,
     pub quick_label: String,
     pub full_label: String,
     pub mic_mute_label: String,
@@ -383,6 +409,331 @@ impl HotkeyBindings {
         s.hwnd = Some(hwnd);
         let warnings = s.bind_best_effort(cfg);
         (s, warnings)
+    }
+
+    /// Total number of Win32 `RegisterHotKey` + `UnregisterHotKey` calls executed on this `HotkeyBindings` instance.
+    #[inline]
+    pub fn os_mutation_call_count(&self) -> u64 {
+        self.os_mutation_calls
+    }
+
+    /// Returns any non-empty configured shortcut strings that are currently not registered with Windows
+    /// (e.g. occupied by NVIDIA Overlay at startup).
+    pub fn unregistered_configured_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for slot in [
+            &self.quick,
+            &self.full,
+            &self.alias,
+            &self.mic_mute,
+            &self.record,
+        ] {
+            if !slot.registered && !slot.spec.is_empty() && !out.contains(&slot.spec) {
+                out.push(slot.spec.clone());
+            }
+        }
+        out
+    }
+
+    /// Concise summary warning for any configured shortcuts currently occupied by another application.
+    pub fn conflict_summary_warning(&self) -> Option<String> {
+        format_hotkey_conflict_warning(&self.unregistered_configured_keys())
+    }
+
+    /// Diff-aware hotkey update for `Settings -> Apply / Save` and `ReloadConfig`:
+    /// 1. Unchanged shortcut bindings (`prev == next`) are NEVER unregistered or re-registered with Windows.
+    /// 2. If an unchanged shortcut failed to register at startup (e.g. occupied by NVIDIA Overlay), it does NOT
+    ///    block or roll back saving unrelated audio/capture settings—instead it surfaces a non-blocking `conflict_warning`.
+    /// 3. Only shortcuts whose binding actually changed (`prev != next`) are unregistered/registered; if a newly edited
+    ///    shortcut conflicts with another app, ONLY the changed slots roll back to their previous state and an actionable
+    ///    `Err("Conflict: <Key> is in use by another app (e.g. NVIDIA Overlay)")` is returned.
+    pub fn apply_config_diff(
+        &mut self,
+        prev_cfg: &FlashClipConfig,
+        next_cfg: &FlashClipConfig,
+    ) -> Result<HotkeyDiffApplyOutcome> {
+        let Some(hwnd) = self.hwnd else {
+            bail!("HotkeyBindings has no target HWND");
+        };
+
+        let next_q = Self::parse_optional(&next_cfg.quick_hotkey)?;
+        let next_f = Self::parse_optional(&next_cfg.full_hotkey)?;
+        let next_a = Self::parse_optional(&next_cfg.full_alias_hotkey)?;
+        let next_m = Self::parse_optional(&next_cfg.mic_mute_hotkey)?;
+        let next_r = Self::parse_optional(&next_cfg.record_hotkey)?;
+
+        let prev_q = Self::parse_optional(&prev_cfg.quick_hotkey).ok().flatten();
+        let prev_f = Self::parse_optional(&prev_cfg.full_hotkey).ok().flatten();
+        let prev_a = Self::parse_optional(&prev_cfg.full_alias_hotkey)
+            .ok()
+            .flatten();
+        let prev_m = Self::parse_optional(&prev_cfg.mic_mute_hotkey)
+            .ok()
+            .flatten();
+        let prev_r = Self::parse_optional(&prev_cfg.record_hotkey).ok().flatten();
+
+        let q_changed = prev_q != next_q;
+        let f_changed = prev_f != next_f;
+        let a_changed = prev_a != next_a;
+        let m_changed = prev_m != next_m;
+        let r_changed = prev_r != next_r;
+
+        if !q_changed && !f_changed && !a_changed && !m_changed && !r_changed {
+            // Fast path: ZERO hotkey bindings changed — execute zero Win32 unregister/register calls!
+            return Ok(HotkeyDiffApplyOutcome {
+                conflict_warning: self.conflict_summary_warning(),
+            });
+        }
+
+        let old_q = self.quick.clone();
+        let old_f = self.full.clone();
+        let old_a = self.alias.clone();
+        let old_m = self.mic_mute.clone();
+        let old_r = self.record.clone();
+
+        // Phase A: Unregister ONLY changed slots that were previously registered in Windows
+        // (allows key swaps among changed slots while keeping unchanged working hotkeys untouched):
+        unsafe {
+            if q_changed && old_q.registered {
+                self.os_mutation_calls += 1;
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_QUICK);
+            }
+            if f_changed && old_f.registered {
+                self.os_mutation_calls += 1;
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL);
+            }
+            if a_changed && old_a.registered {
+                self.os_mutation_calls += 1;
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
+            }
+            if m_changed && old_m.registered {
+                self.os_mutation_calls += 1;
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE);
+            }
+            if r_changed && old_r.registered {
+                self.os_mutation_calls += 1;
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_RECORD);
+            }
+        }
+
+        // Phase B: Register ONLY changed non-empty slots:
+        let mut q_new_reg = false;
+        let mut f_new_reg = false;
+        let mut a_new_reg = false;
+        let mut m_new_reg = false;
+        let mut r_new_reg = false;
+        let mut conflict_key: Option<String> = None;
+
+        if q_changed && let Some(hk) = next_q {
+            self.os_mutation_calls += 1;
+            if unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32) }
+                .is_ok()
+            {
+                q_new_reg = true;
+            } else {
+                conflict_key = Some(next_cfg.quick_hotkey.trim().to_string());
+            }
+        }
+
+        if conflict_key.is_none()
+            && f_changed
+            && let Some(hk) = next_f
+        {
+            self.os_mutation_calls += 1;
+            if unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32) }
+                .is_ok()
+            {
+                f_new_reg = true;
+            } else {
+                conflict_key = Some(next_cfg.full_hotkey.trim().to_string());
+            }
+        }
+
+        if conflict_key.is_none()
+            && a_changed
+            && let Some(hk) = next_a
+        {
+            self.os_mutation_calls += 1;
+            if unsafe {
+                RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_ID_FULL_ALIAS,
+                    hk.modifiers,
+                    hk.vk.0 as u32,
+                )
+            }
+            .is_ok()
+            {
+                a_new_reg = true;
+            } else {
+                conflict_key = Some(next_cfg.full_alias_hotkey.trim().to_string());
+            }
+        }
+
+        if conflict_key.is_none()
+            && m_changed
+            && let Some(hk) = next_m
+        {
+            self.os_mutation_calls += 1;
+            if unsafe {
+                RegisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE, hk.modifiers, hk.vk.0 as u32)
+            }
+            .is_ok()
+            {
+                m_new_reg = true;
+            } else {
+                conflict_key = Some(next_cfg.mic_mute_hotkey.trim().to_string());
+            }
+        }
+
+        if conflict_key.is_none()
+            && r_changed
+            && let Some(hk) = next_r
+        {
+            self.os_mutation_calls += 1;
+            if unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID_RECORD, hk.modifiers, hk.vk.0 as u32) }
+                .is_ok()
+            {
+                r_new_reg = true;
+            } else {
+                conflict_key = Some(next_cfg.record_hotkey.trim().to_string());
+            }
+        }
+
+        if let Some(bad_key) = conflict_key {
+            // Roll back ONLY the changed slots we registered/unregistered; unchanged slots remained untouched!
+            unsafe {
+                if q_new_reg {
+                    self.os_mutation_calls += 1;
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_QUICK);
+                }
+                if f_new_reg {
+                    self.os_mutation_calls += 1;
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL);
+                }
+                if a_new_reg {
+                    self.os_mutation_calls += 1;
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_FULL_ALIAS);
+                }
+                if m_new_reg {
+                    self.os_mutation_calls += 1;
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE);
+                }
+                if r_new_reg {
+                    self.os_mutation_calls += 1;
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_RECORD);
+                }
+
+                let mut res_q = old_q;
+                let mut res_f = old_f;
+                let mut res_a = old_a;
+                let mut res_m = old_m;
+                let mut res_r = old_r;
+
+                if q_changed
+                    && res_q.registered
+                    && let Some(hk) = res_q.parsed
+                {
+                    self.os_mutation_calls += 1;
+                    res_q.registered =
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32)
+                            .is_ok();
+                }
+                if f_changed
+                    && res_f.registered
+                    && let Some(hk) = res_f.parsed
+                {
+                    self.os_mutation_calls += 1;
+                    res_f.registered =
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32)
+                            .is_ok();
+                }
+                if a_changed
+                    && res_a.registered
+                    && let Some(hk) = res_a.parsed
+                {
+                    self.os_mutation_calls += 1;
+                    res_a.registered = RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_ID_FULL_ALIAS,
+                        hk.modifiers,
+                        hk.vk.0 as u32,
+                    )
+                    .is_ok();
+                }
+                if m_changed
+                    && res_m.registered
+                    && let Some(hk) = res_m.parsed
+                {
+                    self.os_mutation_calls += 1;
+                    res_m.registered = RegisterHotKey(
+                        Some(hwnd),
+                        HOTKEY_ID_MIC_MUTE,
+                        hk.modifiers,
+                        hk.vk.0 as u32,
+                    )
+                    .is_ok();
+                }
+                if r_changed
+                    && res_r.registered
+                    && let Some(hk) = res_r.parsed
+                {
+                    self.os_mutation_calls += 1;
+                    res_r.registered =
+                        RegisterHotKey(Some(hwnd), HOTKEY_ID_RECORD, hk.modifiers, hk.vk.0 as u32)
+                            .is_ok();
+                }
+
+                self.quick = res_q;
+                self.full = res_f;
+                self.alias = res_a;
+                self.mic_mute = res_m;
+                self.record = res_r;
+            }
+            self.refresh_labels();
+            bail!("Conflict: {bad_key} is in use by another app (e.g. NVIDIA Overlay)");
+        }
+
+        if q_changed {
+            self.quick = ActiveSlot {
+                spec: next_cfg.quick_hotkey.trim().to_string(),
+                parsed: next_q,
+                registered: q_new_reg,
+            };
+        }
+        if f_changed {
+            self.full = ActiveSlot {
+                spec: next_cfg.full_hotkey.trim().to_string(),
+                parsed: next_f,
+                registered: f_new_reg,
+            };
+        }
+        if a_changed {
+            self.alias = ActiveSlot {
+                spec: next_cfg.full_alias_hotkey.trim().to_string(),
+                parsed: next_a,
+                registered: a_new_reg,
+            };
+        }
+        if m_changed {
+            self.mic_mute = ActiveSlot {
+                spec: next_cfg.mic_mute_hotkey.trim().to_string(),
+                parsed: next_m,
+                registered: m_new_reg,
+            };
+        }
+        if r_changed {
+            self.record = ActiveSlot {
+                spec: next_cfg.record_hotkey.trim().to_string(),
+                parsed: next_r,
+                registered: r_new_reg,
+            };
+        }
+
+        self.refresh_labels();
+        Ok(HotkeyDiffApplyOutcome {
+            conflict_warning: self.conflict_summary_warning(),
+        })
     }
 
     /// Transactional rebind used on config reload / settings apply:
@@ -556,59 +907,58 @@ impl HotkeyBindings {
             return Vec::new();
         };
         let mut warnings = Vec::new();
+        let mut conflicted = Vec::new();
 
-        if !cfg.quick_hotkey.trim().is_empty() {
-            match parse_hotkey(&cfg.quick_hotkey) {
+        let q_trim = cfg.quick_hotkey.trim();
+        if !q_trim.is_empty() {
+            match parse_hotkey(q_trim) {
                 Ok(hk) => {
-                    if unsafe {
+                    self.os_mutation_calls += 1;
+                    let ok = unsafe {
                         RegisterHotKey(Some(hwnd), HOTKEY_ID_QUICK, hk.modifiers, hk.vk.0 as u32)
                     }
-                    .is_ok()
-                    {
-                        self.quick = ActiveSlot {
-                            spec: cfg.quick_hotkey.trim().to_string(),
-                            parsed: Some(hk),
-                            registered: true,
-                        };
-                    } else {
-                        warnings.push(format!(
-                            "Shortcut '{}' is in use by another app",
-                            cfg.quick_hotkey
-                        ));
+                    .is_ok();
+                    self.quick = ActiveSlot {
+                        spec: q_trim.to_string(),
+                        parsed: Some(hk),
+                        registered: ok,
+                    };
+                    if !ok {
+                        conflicted.push(q_trim.to_string());
                     }
                 }
                 Err(e) => warnings.push(format!("Invalid quick_hotkey: {e}")),
             }
         }
 
-        if !cfg.full_hotkey.trim().is_empty() {
-            match parse_hotkey(&cfg.full_hotkey) {
+        let f_trim = cfg.full_hotkey.trim();
+        if !f_trim.is_empty() {
+            match parse_hotkey(f_trim) {
                 Ok(hk) => {
-                    if unsafe {
+                    self.os_mutation_calls += 1;
+                    let ok = unsafe {
                         RegisterHotKey(Some(hwnd), HOTKEY_ID_FULL, hk.modifiers, hk.vk.0 as u32)
                     }
-                    .is_ok()
-                    {
-                        self.full = ActiveSlot {
-                            spec: cfg.full_hotkey.trim().to_string(),
-                            parsed: Some(hk),
-                            registered: true,
-                        };
-                    } else {
-                        warnings.push(format!(
-                            "Shortcut '{}' is in use by another app",
-                            cfg.full_hotkey
-                        ));
+                    .is_ok();
+                    self.full = ActiveSlot {
+                        spec: f_trim.to_string(),
+                        parsed: Some(hk),
+                        registered: ok,
+                    };
+                    if !ok && !conflicted.iter().any(|k| k == f_trim) {
+                        conflicted.push(f_trim.to_string());
                     }
                 }
                 Err(e) => warnings.push(format!("Invalid full_hotkey: {e}")),
             }
         }
 
-        if !cfg.full_alias_hotkey.trim().is_empty() {
-            match parse_hotkey(&cfg.full_alias_hotkey) {
+        let a_trim = cfg.full_alias_hotkey.trim();
+        if !a_trim.is_empty() {
+            match parse_hotkey(a_trim) {
                 Ok(hk) => {
-                    if unsafe {
+                    self.os_mutation_calls += 1;
+                    let ok = unsafe {
                         RegisterHotKey(
                             Some(hwnd),
                             HOTKEY_ID_FULL_ALIAS,
@@ -616,70 +966,66 @@ impl HotkeyBindings {
                             hk.vk.0 as u32,
                         )
                     }
-                    .is_ok()
-                    {
-                        self.alias = ActiveSlot {
-                            spec: cfg.full_alias_hotkey.trim().to_string(),
-                            parsed: Some(hk),
-                            registered: true,
-                        };
-                    } else {
-                        warnings.push(format!(
-                            "Shortcut '{}' is in use by another app",
-                            cfg.full_alias_hotkey
-                        ));
+                    .is_ok();
+                    self.alias = ActiveSlot {
+                        spec: a_trim.to_string(),
+                        parsed: Some(hk),
+                        registered: ok,
+                    };
+                    if !ok && !conflicted.iter().any(|k| k == a_trim) {
+                        conflicted.push(a_trim.to_string());
                     }
                 }
                 Err(e) => warnings.push(format!("Invalid full_alias_hotkey: {e}")),
             }
         }
 
-        if !cfg.mic_mute_hotkey.trim().is_empty() {
-            match parse_hotkey(&cfg.mic_mute_hotkey) {
+        let m_trim = cfg.mic_mute_hotkey.trim();
+        if !m_trim.is_empty() {
+            match parse_hotkey(m_trim) {
                 Ok(hk) => {
-                    if unsafe {
+                    self.os_mutation_calls += 1;
+                    let ok = unsafe {
                         RegisterHotKey(Some(hwnd), HOTKEY_ID_MIC_MUTE, hk.modifiers, hk.vk.0 as u32)
                     }
-                    .is_ok()
-                    {
-                        self.mic_mute = ActiveSlot {
-                            spec: cfg.mic_mute_hotkey.trim().to_string(),
-                            parsed: Some(hk),
-                            registered: true,
-                        };
-                    } else {
-                        warnings.push(format!(
-                            "Shortcut '{}' is in use by another app",
-                            cfg.mic_mute_hotkey
-                        ));
+                    .is_ok();
+                    self.mic_mute = ActiveSlot {
+                        spec: m_trim.to_string(),
+                        parsed: Some(hk),
+                        registered: ok,
+                    };
+                    if !ok && !conflicted.iter().any(|k| k == m_trim) {
+                        conflicted.push(m_trim.to_string());
                     }
                 }
                 Err(e) => warnings.push(format!("Invalid mic_mute_hotkey: {e}")),
             }
         }
 
-        if !cfg.record_hotkey.trim().is_empty() {
-            match parse_hotkey(&cfg.record_hotkey) {
+        let r_trim = cfg.record_hotkey.trim();
+        if !r_trim.is_empty() {
+            match parse_hotkey(r_trim) {
                 Ok(hk) => {
-                    if unsafe {
+                    self.os_mutation_calls += 1;
+                    let ok = unsafe {
                         RegisterHotKey(Some(hwnd), HOTKEY_ID_RECORD, hk.modifiers, hk.vk.0 as u32)
                     }
-                    .is_ok()
-                    {
-                        self.record = ActiveSlot {
-                            spec: cfg.record_hotkey.trim().to_string(),
-                            parsed: Some(hk),
-                            registered: true,
-                        };
-                    } else {
-                        warnings.push(format!(
-                            "Shortcut '{}' is in use by another app",
-                            cfg.record_hotkey
-                        ));
+                    .is_ok();
+                    self.record = ActiveSlot {
+                        spec: r_trim.to_string(),
+                        parsed: Some(hk),
+                        registered: ok,
+                    };
+                    if !ok && !conflicted.iter().any(|k| k == r_trim) {
+                        conflicted.push(r_trim.to_string());
                     }
                 }
                 Err(e) => warnings.push(format!("Invalid record_hotkey: {e}")),
             }
+        }
+
+        if let Some(conflict_msg) = format_hotkey_conflict_warning(&conflicted) {
+            warnings.insert(0, conflict_msg);
         }
 
         self.refresh_labels();

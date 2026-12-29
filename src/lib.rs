@@ -10,6 +10,7 @@ pub mod display;
 pub mod encoder;
 pub mod mixer;
 pub mod muxer;
+pub mod preview;
 pub mod recorder;
 pub mod ring_buffer;
 pub mod runtime;

@@ -1,17 +1,22 @@
 # Changelog
 
-## [0.3.0] — 2026-12-28
+## [0.3.0] — 2026-12-29
 
-- **Windows 11 Dark Mode UI Redesign (`src/ui_theme.rs`, `src/settings.rs`, `src/trim.rs`, `src/tray.rs`):**
+- **Modern Windows 11 Dark Mode UI Overhaul (`src/ui_theme.rs`, `src/settings.rs`, `src/trim.rs`, `src/tray.rs`):**
   - Redesigned `FlashClip Settings`, `Clip Trimmer`, and native system tray popup menus with a cohesive high-contrast Windows 11 dark palette (`#111318` canvas, `#1A1D24` rounded section cards, `#14171D` inputs/dropdowns with `#3B82F6` focus rings, dark `uxtheme` scrollbars/popups, and `DWMWA_USE_IMMERSIVE_DARK_MODE` + `DWMWCP_ROUND` window chrome).
-  - Embedded procedural 4x4-supersampled dark app icons and status-colored tray squircle badges, fixed `&` accelerator escaping across card headers and Win32 tray labels, removed duplicate monitor dimensions in tray status text, and expanded Per-Monitor DPI v2 layouts so long monitor/policy strings never truncate.
-- **On-Demand Direct-to-Disk Manual Recording (`src/recorder.rs`, `src/lib.rs`, `src/control_window.rs`, `src/main.rs`):**
-  - Added start/stop manual MP4 recording (`Alt+F9` configurable `record_hotkey` + Tray `Start Recording` / `● Stop Recording (MM:SS)`) tapping already-encoded H.264/AAC packets from the single live GPU pipeline with zero extra encoder load and flat RAM usage.
+  - Embedded procedural 4x4-supersampled dark app icons and status-colored tray squircle badges, fixed `&` accelerator escaping across card headers and Win32 tray labels (`Audio && Privacy`), removed duplicate monitor dimensions in tray status text, displayed consistent `[F8]` / `[Alt+F10]` / `[Alt+F9]` shortcut badges, and expanded Per-Monitor DPI v2 layouts so long monitor/policy strings never truncate.
+- **Direct-to-Disk Manual Recording (`src/recorder.rs`, `src/lib.rs`, `src/control_window.rs`, `src/main.rs`):**
+  - Added start/stop manual MP4 recording (`Record Toggle`, default `Alt+F9` + Tray `Start Recording` / `● Stop Recording (MM:SS)`) tapping already-encoded H.264/AAC packets from the single live GPU pipeline with zero extra encoder load and flat RAM usage.
   - Gated recording start on the next IDR keyframe with 0-rebased monotonic timestamps, atomic `.partial.mp4` -> `FlashClip_Rec_YYYYMMDD_HHMMSS.mp4` publishing, reserved non-blocking control-command headroom, crimson recording tray badge, parallel `F8` / `Alt+F10` Instant Replay saves, and strict privacy/epoch segment rolling (`ExcludeDiscord`, `GameOnly`, `VideoOnly`, `mic_muted`, `SessionLocked`, `Manual Pause`).
 - **Explicit 4K / 2K / 1080p / 720p Presets, 120 FPS & 100 Mbps Ceiling (`src/config.rs`, `src/display.rs`, `src/encoder.rs`, `src/budget.rs`):**
   - Added explicit `4K (2160p — 3840×2160)`, `2K (1440p — 2560×1440)`, `1080p (1920×1080)`, `720p (1280×720)`, and `Native Display Resolution` presets with aspect-ratio-preserving even-dimension GPU upscaling and downscaling (retaining backwards compatibility with legacy `fit_1080p` / `fit_720p`).
-  - Added `30 / 60 / 120 FPS` selection with graceful hardware encoder FPS fallback (`120 -> 60 -> 30`), automatic H.264 Level `4.2..=5.2` + vendor auto-level MFT negotiation (`4 MiB` output buffer sizing for 4K), and raised the video bitrate ceiling to `100 Mbps`.
-  - Added integration and regression coverage in `tests/recording_and_4k.rs` and `tests/phase2_regressions.rs`.
+  - Added `30 / 60 / 120 FPS` selection with graceful hardware encoder FPS fallback (`120 -> 60 -> 30`), automatic H.264 Level `4.2..=5.2` + vendor auto-level MFT negotiation (`4 MiB` output buffer sizing for 4K), and raised the `Video Mbps` ceiling to `100 Mbps`.
+- **Smart `Quality` Presets & Non-Blocking `Test (3s)` Live Motion Preview (`src/config.rs`, `src/preview.rs`, `src/settings.rs`, `src/main.rs`):**
+  - Added smart `Quality` presets (`Compact`, `Balanced (Recommended)`, `High`, `Ultra`, `Custom`) inside the `Capture` card with automatic `(Monitor / Output Size, FPS)` bitrate recommendations, live `MB/min` disk-rate guidance, bidirectional manual-bitrate sync, and full backwards compatibility with legacy `config.toml` files.
+  - Added a non-blocking **`Test (3s)`** button that captures and hardware-encodes a 3-second video-only motion sample using the currently drafted capture settings into a reusable temp file (`%TEMP%\FlashClip\quality_preview.mp4`), opens it automatically in Windows' default video player, and reports measured resolution, FPS, average Mbps, and size (or an actionable GPU encoder error) without affecting the live replay pipeline or audio privacy.
+- **Diff-Aware, Non-Blocking Hotkey Registration (`src/control_window.rs`, `src/settings.rs`, `src/main.rs`):**
+  - Reworked `Settings -> Apply / Save` and `ReloadConfig` hotkey updates to diff against the active configuration: unchanged shortcuts are never torn down or re-registered, and externally occupied unchanged shortcuts (e.g., `Alt+F10` / `Alt+F9` held by NVIDIA Overlay) surface a concise 2-line amber warning without rolling back unrelated audio or capture edits.
+  - Added comprehensive integration and regression test coverage in `tests/recording_and_4k.rs` and `tests/phase2_regressions.rs` (`114` automated tests passing).
 
 ## [0.2.1] — 2026-12-28
 
